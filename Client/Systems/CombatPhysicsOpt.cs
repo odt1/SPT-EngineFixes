@@ -1,0 +1,464 @@
+using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using BepInEx.Logging;
+using EFT;
+using EFT.AssetsManager;
+using EFT.CameraControl;
+using EngineFixes.Config;
+using EngineFixes.Core;
+using HarmonyLib;
+using UnityEngine;
+
+namespace EngineFixes.Systems;
+
+/// <summary>
+/// Eliminates four recurring vanilla combat/world physics hotspots with zero local gameplay change:
+/// 1. ColliderExtrusion disabled-collider guard (lossless): skips Physics.OverlapSphereNonAlloc
+///    and Physics.ComputePenetration on disabled AI PlayerOverlapManager colliders.
+/// 2. Distant shell casing raycast cull: finishes and flags distant ejected shells for pool return
+///    beyond ShellPhysicsMaxDistance from the main camera.
+/// 3. LaserBeam.LateUpdate optimization: caches Default layer, shader property IDs, and transform
+///    pose, and throttles steady distant non-local laser raycasts to 1-in-3 frames while drawing
+///    both meshes from cached hit state.
+/// 4. VehicleBase.SnapToSurface distant BTR throttle: throttles distant/behind-camera surface-snap
+///    raycasts after initial spawn snap to every 4th FixedUpdate (12.5 Hz).
+/// </summary>
+internal static class CombatPhysicsOpt
+{
+    private const float LaserThrottleDistSqr = 60f * 60f;
+    private const float LaserScopedThrottleDistSqr = 120f * 120f;
+    private const float LaserMoveThresholdSqr = 0.01f;
+    private const float LaserDirDotThreshold = 0.9998f;
+    private const int LaserMaxStaleFrames = 4;
+
+    private const float VehicleBehindThrottleDistSqr = 150f * 150f;
+    private const float VehicleFarThrottleDistSqr = 200f * 200f;
+
+    // Pure value-type cache payload (zero Unity object references) inside a Boehm-ephemeron CWT.
+    private sealed class LaserState
+    {
+        public bool Valid;
+        public bool HasHit;
+        public Vector3 HitPoint;
+        public Quaternion PointRotation;
+        public Vector3 LastPos;
+        public Vector3 LastForward;
+        public int LastRaycastFrame;
+    }
+
+    // Verified against EFT 0.16.9.40743 (SPT 4.1.6) Assembly-CSharp.dll.
+    private static class Fields
+    {
+        internal static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr> ObjectCachedPtr =
+            AccessTools.FieldRefAccess<UnityEngine.Object, IntPtr>("m_CachedPtr");
+
+        internal static readonly AccessTools.FieldRef<ColliderExtrusion, int> ExtrusionNeighboursCount =
+            AccessTools.FieldRefAccess<ColliderExtrusion, int>("_neighboursCount");
+
+        internal static readonly AccessTools.FieldRef<ColliderExtrusion, Vector3> ExtrusionDepenetration =
+            AccessTools.FieldRefAccess<ColliderExtrusion, Vector3>("_depenetration");
+
+        internal static readonly AccessTools.FieldRef<LaserBeam, bool> LaserIsYourPlayer =
+            AccessTools.FieldRefAccess<LaserBeam, bool>("_isYourPlayer");
+
+        internal static readonly AccessTools.FieldRef<LaserBeam, Mesh?> LaserPointMesh =
+            AccessTools.FieldRefAccess<LaserBeam, Mesh?>("_pointMesh");
+
+        internal static readonly AccessTools.FieldRef<LaserBeam, Mesh?> LaserBeamMesh =
+            AccessTools.FieldRefAccess<LaserBeam, Mesh?>("_beamMesh");
+
+        internal static readonly AccessTools.FieldRef<LaserBeam, Light?> LaserLight =
+            AccessTools.FieldRefAccess<LaserBeam, Light?>("_light");
+
+        internal static readonly AccessTools.FieldRef<LaserBeam, MaterialPropertyBlock?> LaserBeamBlock =
+            AccessTools.FieldRefAccess<LaserBeam, MaterialPropertyBlock?>("_beamBlock");
+
+        internal static readonly AccessTools.FieldRef<LaserBeam, MaterialPropertyBlock?> LaserPointBlock =
+            AccessTools.FieldRefAccess<LaserBeam, MaterialPropertyBlock?>("_pointBlock");
+
+        internal static readonly AccessTools.FieldRef<VehicleBase, Vector3> VehiclePrevSnapPos =
+            AccessTools.FieldRefAccess<VehicleBase, Vector3>("_previousSnapPosition");
+    }
+
+    public static long DeadExtrusionsSkipped;
+    public static long ShellsCulled;
+    public static long LasersThrottled;
+    public static long VehicleSnapsThrottled;
+
+    private static bool _initialized;
+    private static int _defaultLayer;
+    private static int _laserDistId;
+    private static int _laserIntensityId;
+    private static int _laserSizeId;
+    private static int _laserMaxDistId;
+    private static int _vehicleSnapTick;
+    private static ConditionalWeakTable<LaserBeam, LaserState> _laserCache = new();
+
+    public static void Init(Harmony harmony, ManualLogSource log)
+    {
+        if (_initialized)
+            return;
+        _initialized = true;
+
+        try
+        {
+            // Validate every reflected field before attaching any Harmony hook.
+            RuntimeHelpers.RunClassConstructor(typeof(Fields).TypeHandle);
+
+            int layer = LayerMask.NameToLayer("Default");
+            _defaultLayer = layer >= 0 ? layer : 0;
+            _laserDistId = Shader.PropertyToID("_Distance");
+            _laserIntensityId = Shader.PropertyToID("_Intensity");
+            _laserSizeId = Shader.PropertyToID("_Size");
+            _laserMaxDistId = Shader.PropertyToID("_MaxDist");
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(
+                    typeof(ColliderExtrusion),
+                    nameof(ColliderExtrusion.Calculate),
+                    new[] { typeof(Vector3), typeof(Quaternion), typeof(float) }),
+                nameof(ColliderExtrusionCalculatePrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(
+                    typeof(ColliderExtrusion),
+                    nameof(ColliderExtrusion.RefreshNeighbours),
+                    new[] { typeof(Vector3), typeof(Vector3) }),
+                nameof(ColliderExtrusionRefreshNeighboursPrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(
+                    typeof(Shell),
+                    nameof(Shell.ActivatePhysics),
+                    new[] { typeof(Vector3), typeof(Vector3), typeof(Vector3), typeof(Vector3) }),
+                nameof(ShellActivatePhysicsPrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(LaserBeam), nameof(LaserBeam.LateUpdate), Type.EmptyTypes),
+                nameof(LaserBeamLateUpdatePrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.SnapToSurface), Type.EmptyTypes),
+                nameof(VehicleSnapToSurfacePrefix));
+
+            if (Settings.DetailedPatchLogging.Value)
+                log.LogInfo("[CombatPhysicsOpt] Installed 5 combat physics optimization hooks.");
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(CombatPhysicsOpt));
+        }
+    }
+
+    public static void OnRaidStart()
+    {
+        ResetState();
+    }
+
+    public static void OnRaidEnd()
+    {
+        ResetState();
+    }
+
+    public static void Shutdown()
+    {
+        ResetState();
+        _initialized = false;
+    }
+
+    private static void ResetState()
+    {
+        _laserCache = new ConditionalWeakTable<LaserBeam, LaserState>();
+        _vehicleSnapTick = 0;
+    }
+
+    private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName)
+    {
+        if (target == null)
+            throw new MissingMethodException($"Target method missing for {prefixName}.");
+        MethodInfo prefix = AccessTools.Method(typeof(CombatPhysicsOpt), prefixName)
+            ?? throw new MissingMethodException(typeof(CombatPhysicsOpt).FullName, prefixName);
+        harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAliveNative(UnityEngine.Object? obj) =>
+        obj is not null && Fields.ObjectCachedPtr(obj) != IntPtr.Zero;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsColliderInactive(Collider? col) =>
+        col is null
+        || Fields.ObjectCachedPtr(col) == IntPtr.Zero
+        || !col.enabled
+        || !col.gameObject.activeInHierarchy;
+
+    private static bool ColliderExtrusionCalculatePrefix(ColliderExtrusion __instance)
+    {
+        if (!RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
+            return true;
+
+        try
+        {
+            if (IsColliderInactive(__instance._collider))
+            {
+                Fields.ExtrusionDepenetration(__instance) = Vector3.zero;
+                Fields.ExtrusionNeighboursCount(__instance) = 0;
+                DeadExtrusionsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(ColliderExtrusionCalculatePrefix));
+        }
+
+        return true;
+    }
+
+    private static bool ColliderExtrusionRefreshNeighboursPrefix(ColliderExtrusion __instance)
+    {
+        if (!RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
+            return true;
+
+        try
+        {
+            if (IsColliderInactive(__instance._collider))
+            {
+                Fields.ExtrusionNeighboursCount(__instance) = 0;
+                DeadExtrusionsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(ColliderExtrusionRefreshNeighboursPrefix));
+        }
+
+        return true;
+    }
+
+    private static bool ShellActivatePhysicsPrefix(Shell __instance, Vector3 beginPoint)
+    {
+        if (!RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
+            return true;
+
+        try
+        {
+            float maxDist = Settings.ShellPhysicsMaxDistance.Value;
+            if (maxDist <= 0f)
+                return true;
+
+            if (!CameraManager.Exist)
+                return true;
+            CameraManager camMgr = CameraManager.Instance;
+            if (camMgr == null || camMgr.Camera is not { } cam || !IsAliveNative(cam))
+                return true;
+
+            Vector3 delta = beginPoint - cam.transform.position;
+            if (delta.sqrMagnitude <= maxDist * maxDist)
+                return true;
+
+            __instance.transform.position = beginPoint;
+            __instance.OnDone();
+            if (__instance.TryGetComponent<AmmoPoolObject>(out AmmoPoolObject ammoPool))
+                ammoPool.ShouldBeDestroyed = true;
+
+            ShellsCulled++;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(ShellActivatePhysicsPrefix));
+            return true;
+        }
+    }
+
+    private static bool LaserBeamLateUpdatePrefix(LaserBeam __instance)
+    {
+        if (!RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
+            return true;
+
+        try
+        {
+            if (Fields.LaserBeamMesh(__instance) is not { } beamMesh || !IsAliveNative(beamMesh)
+                || Fields.LaserPointMesh(__instance) is not { } pointMesh || !IsAliveNative(pointMesh)
+                || Fields.LaserLight(__instance) is not { } light || !IsAliveNative(light)
+                || Fields.LaserBeamBlock(__instance) is not { } beamBlock
+                || Fields.LaserPointBlock(__instance) is not { } pointBlock)
+            {
+                return true;
+            }
+
+            Transform tr = __instance.transform;
+            Vector3 pos = tr.position;
+            Quaternion rot = tr.rotation;
+            Vector3 forward = rot * Vector3.forward;
+
+            LaserState? state = null;
+            int frame = 0;
+
+            if (!Fields.LaserIsYourPlayer(__instance) && CameraManager.Exist)
+            {
+                CameraManager camMgr = CameraManager.Instance;
+                if (camMgr != null && camMgr.Camera is { } cam && IsAliveNative(cam))
+                {
+                    float threshSqr = (camMgr.OpticCameraManager?.IsAnyOpticCameraRendering ?? false)
+                        ? LaserScopedThrottleDistSqr
+                        : LaserThrottleDistSqr;
+                    if ((pos - cam.transform.position).sqrMagnitude > threshSqr)
+                    {
+                        frame = Time.frameCount;
+                        state = _laserCache.GetOrCreateValue(__instance);
+                        if (state.Valid
+                            && unchecked((uint)(frame + __instance.GetInstanceID())) % 3u != 0u
+                            && frame - state.LastRaycastFrame <= LaserMaxStaleFrames
+                            && (pos - state.LastPos).sqrMagnitude < LaserMoveThresholdSqr
+                            && Vector3.Dot(forward, state.LastForward) > LaserDirDotThreshold)
+                        {
+                            if (state.HasHit)
+                            {
+                                Graphics.DrawMesh(
+                                    pointMesh,
+                                    state.HitPoint,
+                                    state.PointRotation,
+                                    __instance.PointMaterial,
+                                    _defaultLayer,
+                                    null,
+                                    0,
+                                    pointBlock);
+                            }
+
+                            Graphics.DrawMesh(
+                                beamMesh,
+                                pos,
+                                rot,
+                                __instance.BeamMaterial,
+                                _defaultLayer,
+                                null,
+                                0,
+                                beamBlock);
+                            LasersThrottled++;
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            float maxDist = __instance.MaxDistance;
+            float rayStart = __instance.RayStart;
+            if (Physics.Raycast(pos + forward * rayStart, forward, out RaycastHit hitInfo, maxDist, __instance.Mask))
+            {
+                float frac = hitInfo.distance / maxDist;
+                float pointSize = Mathf.Lerp(__instance.PointSizeClose, __instance.PointSizeFar, frac);
+                float intensity = (1f - frac) * __instance.IntensityFactor;
+                beamBlock.SetFloat(_laserDistId, hitInfo.distance + rayStart);
+                beamBlock.SetFloat(_laserIntensityId, intensity);
+                pointBlock.SetFloat(_laserIntensityId, intensity);
+                pointBlock.SetFloat(_laserSizeId, pointSize);
+                pointBlock.SetFloat(_laserMaxDistId, maxDist);
+                Vector3 lightPos = hitInfo.point + (hitInfo.normal - forward).normalized * __instance.SurfaceOffsetForLight;
+                light.transform.SetPositionAndRotation(
+                    lightPos,
+                    Quaternion.Lerp(Quaternion.LookRotation(hitInfo.point - lightPos, Vector3.up), rot, 0.25f));
+                light.intensity = intensity * __instance.LightIntensity;
+                light.spotAngle = Mathf.Lerp(__instance.AngleCloseFar.x, __instance.AngleCloseFar.y, frac);
+                Quaternion pointRot = Quaternion.LookRotation(hitInfo.normal);
+                Graphics.DrawMesh(
+                    pointMesh,
+                    hitInfo.point,
+                    pointRot,
+                    __instance.PointMaterial,
+                    _defaultLayer,
+                    null,
+                    0,
+                    pointBlock);
+
+                if (state != null)
+                {
+                    state.Valid = true;
+                    state.HasHit = true;
+                    state.HitPoint = hitInfo.point;
+                    state.PointRotation = pointRot;
+                    state.LastPos = pos;
+                    state.LastForward = forward;
+                    state.LastRaycastFrame = frame;
+                }
+            }
+            else
+            {
+                light.intensity = 0f;
+                beamBlock.SetFloat(_laserDistId, maxDist);
+                beamBlock.SetFloat(_laserIntensityId, __instance.IntensityFactor);
+
+                if (state != null)
+                {
+                    state.Valid = true;
+                    state.HasHit = false;
+                    state.LastPos = pos;
+                    state.LastForward = forward;
+                    state.LastRaycastFrame = frame;
+                }
+            }
+
+            Graphics.DrawMesh(beamMesh, pos, rot, __instance.BeamMaterial, _defaultLayer, null, 0, beamBlock);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(LaserBeamLateUpdatePrefix));
+            return true;
+        }
+    }
+
+    private static bool VehicleSnapToSurfacePrefix(VehicleBase __instance)
+    {
+        if (!RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
+            return true;
+
+        try
+        {
+            // Always let the initial surface snap after spawn or reset complete.
+            if (Fields.VehiclePrevSnapPos(__instance) == Vector3.zero)
+                return true;
+
+            if (!CameraManager.Exist)
+                return true;
+            CameraManager camMgr = CameraManager.Instance;
+            if (camMgr == null || camMgr.Camera is not { } cam || !IsAliveNative(cam))
+                return true;
+
+            Transform camTr = cam.transform;
+            Vector3 toVehicle = __instance.transform.position - camTr.position;
+            float distSqr = toVehicle.sqrMagnitude;
+            if (distSqr <= VehicleBehindThrottleDistSqr)
+                return true;
+
+            bool behindCamera = Vector3.Dot(camTr.forward, toVehicle) < 0f;
+            if (!behindCamera)
+            {
+                if (distSqr <= VehicleFarThrottleDistSqr)
+                    return true;
+                if (camMgr.OpticCameraManager?.IsAnyOpticCameraRendering ?? false)
+                    return true;
+            }
+
+            if ((++_vehicleSnapTick & 3) != 0)
+            {
+                VehicleSnapsThrottled++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(VehicleSnapToSurfacePrefix));
+        }
+
+        return true;
+    }
+}

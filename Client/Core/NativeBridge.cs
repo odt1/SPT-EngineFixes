@@ -1,0 +1,160 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using BepInEx.Logging;
+
+namespace EngineFixes.Core;
+
+internal static class NativeBridge
+{
+    private const string DllName = "EngineFixesNative.dll";
+
+    public const uint CpuFeatureAvx2 = 1u << 0;
+    public const uint CpuFeatureSse41 = 1u << 1;
+    public const uint CpuFeaturePopcnt = 1u << 2;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryW(string lpLibFileName);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe int EngineFixesPatchBytesSafe(void* target, byte* bytes, UIntPtr len);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint EngineFixesCpuFeatures();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void EngineFixesClassifyLodCells(
+        int cellCount,
+        float* centers,
+        float* radii,
+        float* planes,
+        float eyeX, float eyeY, float eyeZ,
+        float showMargin, float hideMargin, float hideShare, float keepDist,
+        float* outNear,
+        byte* outFlags);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void EngineFixesClassifyOpticCells(
+        int cellCount,
+        float* centers,
+        float* radii,
+        float* planes,
+        float eyeX, float eyeY, float eyeZ,
+        float scopeMargin, float shadowKeepDist,
+        float* outNear,
+        byte* outFlags);
+
+    public static bool Available { get; private set; }
+    public static uint CpuFeatures { get; private set; }
+    public static bool HasAvx2 => (CpuFeatures & CpuFeatureAvx2) != 0;
+    public static bool HasSse41 => (CpuFeatures & CpuFeatureSse41) != 0;
+    public static bool HasPopcnt => (CpuFeatures & CpuFeaturePopcnt) != 0;
+
+    public static void Init(ManualLogSource log)
+    {
+        Available = false;
+        CpuFeatures = 0;
+
+        try
+        {
+            string? pluginDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            if (!string.IsNullOrEmpty(pluginDir))
+            {
+                string fullPath = Path.Combine(pluginDir, DllName);
+                if (File.Exists(fullPath))
+                {
+                    IntPtr h = LoadLibraryW(fullPath);
+                    if (h == IntPtr.Zero)
+                    {
+                        log.LogError($"[NativeBridge] LoadLibraryW failed for '{fullPath}' (Win32 error {Marshal.GetLastWin32Error()}).");
+                        return;
+                    }
+                }
+            }
+
+            CpuFeatures = EngineFixesCpuFeatures();
+            Available = true;
+            log.LogInfo($"[NativeBridge] Loaded {DllName}: AVX2={HasAvx2} SSE4.1={HasSse41} POPCNT={HasPopcnt}");
+        }
+        catch (Exception ex)
+        {
+            Available = false;
+            CpuFeatures = 0;
+            log.LogError($"[NativeBridge] Failed to initialize {DllName}: {ex.Message}");
+        }
+    }
+
+    public static unsafe bool PatchBytesSafe(IntPtr target, byte[] bytes)
+    {
+        if (!Available || target == IntPtr.Zero || bytes == null || bytes.Length == 0)
+            return false;
+
+        fixed (byte* p = bytes)
+        {
+            return EngineFixesPatchBytesSafe(target.ToPointer(), p, (UIntPtr)bytes.Length) != 0;
+        }
+    }
+
+    public static unsafe bool TryClassifyLodCells(
+        int cellCount,
+        float[] centers,
+        float[] radii,
+        float[] planes,
+        float eyeX, float eyeY, float eyeZ,
+        float showMargin, float hideMargin, float hideShare, float keepDist,
+        float[] outNear,
+        byte[] outFlags)
+    {
+        if (!Available || cellCount <= 0
+            || centers == null || radii == null || planes == null || outNear == null || outFlags == null
+            || centers.Length < cellCount * 3 || radii.Length < cellCount || planes.Length < 16
+            || outNear.Length < cellCount || outFlags.Length < cellCount)
+            return false;
+
+        fixed (float* pCenters = centers)
+        fixed (float* pRadii = radii)
+        fixed (float* pPlanes = planes)
+        fixed (float* pNear = outNear)
+        fixed (byte* pFlags = outFlags)
+        {
+            EngineFixesClassifyLodCells(
+                cellCount, pCenters, pRadii, pPlanes,
+                eyeX, eyeY, eyeZ,
+                showMargin, hideMargin, hideShare, keepDist,
+                pNear, pFlags);
+        }
+        return true;
+    }
+
+    public static unsafe bool TryClassifyOpticCells(
+        int cellCount,
+        float[] centers,
+        float[] radii,
+        float[] planes,
+        float eyeX, float eyeY, float eyeZ,
+        float scopeMargin, float shadowKeepDist,
+        float[] outNear,
+        byte[] outFlags)
+    {
+        if (!Available || cellCount <= 0
+            || centers == null || radii == null || planes == null || outNear == null || outFlags == null
+            || centers.Length < cellCount * 3 || radii.Length < cellCount || planes.Length < 16
+            || outNear.Length < cellCount || outFlags.Length < cellCount)
+            return false;
+
+        fixed (float* pCenters = centers)
+        fixed (float* pRadii = radii)
+        fixed (float* pPlanes = planes)
+        fixed (float* pNear = outNear)
+        fixed (byte* pFlags = outFlags)
+        {
+            EngineFixesClassifyOpticCells(
+                cellCount, pCenters, pRadii, pPlanes,
+                eyeX, eyeY, eyeZ,
+                scopeMargin, shadowKeepDist,
+                pNear, pFlags);
+        }
+        return true;
+    }
+}

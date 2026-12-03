@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Pure C# logic modules compiled directly for zero-Unity offline unit testing -->
+    <Compile Include="..\..\Client\Systems\MenuUiHelpers.cs" Link="Shared\MenuUiHelpers.cs" />
+    <Compile Include="..\..\Client\Systems\ShadowCullMath.cs" Link="Shared\ShadowCullMath.cs" />
+    <Compile Include="..\..\Client\Systems\PhysicsRateMath.cs" Link="Shared\PhysicsRateMath.cs" />
+    <Compile Include="..\..\Client\Systems\RaidGcMath.cs" Link="Shared\RaidGcMath.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\Native\EngineFixesNative.dll" CopyToOutputDirectory="PreserveNewest" Link="EngineFixesNative.dll" Condition="Exists('..\..\Native\EngineFixesNative.dll')" />
+  </ItemGroup>
+</Project>

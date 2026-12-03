@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <SptModKind>Client</SptModKind>
+    <SptPublicize>true</SptPublicize>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>EngineFixes</RootNamespace>
+    <AssemblyName>ODT-EngineFixes</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\Native\EngineFixesNative.dll" CopyToOutputDirectory="PreserveNewest" Link="EngineFixesNative.dll" Condition="Exists('..\Native\EngineFixesNative.dll')" />
+  </ItemGroup>
+</Project>

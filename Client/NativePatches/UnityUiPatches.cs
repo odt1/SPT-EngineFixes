@@ -1,0 +1,226 @@
+using System;
+using BepInEx.Logging;
+using EngineFixes.Config;
+using EngineFixes.Core;
+
+namespace EngineFixes.NativePatches;
+
+/// <summary>
+/// Stop-the-world native patches for UnityPlayer.dll UI::RectTransform and UI::Canvas hot paths
+/// (Unity 2022.3.43f1, RSDS BD9605D7A8BC4F21AF766D4707334ADC1), controlled by
+/// Settings.FastUnityUiPass:
+/// 1. RectReadBeforeWrite (in-place, RVA 0x673F90, 29B; tools/asm/ui_rect_read_before_write.s):
+///    Skips dirtying changeFlags cache lines on clean RectTransform nodes.
+/// 2. CanvasDedup (trampoline cave, RVA 0xEC879C -> 0xEC87DD, 65B; tools/asm/ui_canvas_dedup.s):
+///    Deduplicates 3 redundant UpdateAnchorPositionIfTransformChanged walks in
+///    UI::Canvas::UpdateCanvasRectTransform when anchorMin/anchorMax/pivot are unchanged.
+/// </summary>
+internal static class UnityUiPatches
+{
+    internal const long RectReadBeforeWriteRva = 0x673F90;
+
+    internal static readonly byte[] RectReadBeforeWriteOriginal =
+    {
+        0x48, 0x8B, 0x43, 0x48, 0x41, 0x8B, 0xF0, 0x48, 0x8B, 0x14, 0xF0, 0x48, 0x8D, 0x0C, 0xF0, 0x48,
+        0x8B, 0xC2, 0x49, 0x23, 0xC7, 0x48, 0x89, 0x01, 0x48, 0x85, 0xD5, 0x74, 0x45,
+    };
+
+    internal static readonly byte[] RectReadBeforeWriteReplacement =
+    {
+        0x48, 0x8B, 0x43, 0x48, 0x44, 0x89, 0xC6, 0x48, 0x8B, 0x14, 0xF0, 0x48, 0x85, 0xD5, 0x74, 0x52,
+        0x4C, 0x21, 0xFA, 0x48, 0x89, 0x14, 0xF0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    };
+
+    internal const long CanvasDedupRva = 0xEC879C;
+
+    internal static readonly byte[] CanvasDedupOriginal =
+    {
+        0x48, 0x8D, 0x15, 0xAD, 0x6C, 0xE3, 0x00, 0x48, 0x8B, 0xCE, 0xE8, 0x25, 0x2A, 0x18, 0xFF, 0x48,
+        0x8D, 0x15, 0x9E, 0x6C, 0xE3, 0x00, 0x48, 0x8B, 0xCE, 0xE8, 0xE6, 0x2A, 0x18, 0xFF, 0xF3, 0x44,
+        0x0F, 0x10, 0x1D, 0x51, 0x1C, 0xBD, 0x00, 0x48, 0x8D, 0x55, 0x40, 0x48, 0x8B, 0xCE, 0xC7, 0x45,
+        0x40, 0x00, 0x00, 0x00, 0x3F, 0xC7, 0x45, 0x44, 0x00, 0x00, 0x00, 0x3F, 0xE8, 0x63, 0x2C, 0x18,
+        0xFF,
+    };
+
+    internal static readonly byte[] CanvasDedupRoutine =
+    {
+        0x48, 0x8B, 0x86, 0xC8, 0x00, 0x00, 0x00, 0x48, 0x0B, 0x86, 0xD0, 0x00, 0x00, 0x00, 0x75, 0x43,
+        0x48, 0xB9, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x48, 0x39, 0x8E, 0xE8, 0x00, 0x00,
+        0x00, 0x75, 0x30, 0x48, 0x8B, 0x05, 0x76, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x48, 0x89, 0xF1, 0xBA,
+        0x01, 0x00, 0x00, 0x00, 0xFF, 0x15, 0x6E, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x5F, 0x00, 0x00,
+        0x00, 0xFF, 0x08, 0xB8, 0x00, 0x00, 0x00, 0x3F, 0x66, 0x44, 0x0F, 0x6E, 0xD8, 0xFF, 0x25, 0x7D,
+        0x00, 0x00, 0x00, 0x48, 0x8B, 0x15, 0x56, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0xFF, 0x15, 0x55,
+        0x00, 0x00, 0x00, 0x48, 0x8B, 0x15, 0x46, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0xFF, 0x15, 0x4D,
+        0x00, 0x00, 0x00, 0x48, 0xB8, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x3F, 0x66, 0x44, 0x0F,
+        0x6E, 0xD8, 0x48, 0x89, 0x45, 0x40, 0x48, 0x8D, 0x55, 0x40, 0x48, 0x89, 0xF1, 0xFF, 0x15, 0x35,
+        0x00, 0x00, 0x00, 0xFF, 0x25, 0x37, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    // Cave address slots: s_EnterCounter, UpdateAnchorPositionIfTransformChanged, Vector2f::zero,
+    // SetAnchorMin, SetAnchorMax, SetPivot, resume UpdateCanvasRectTransform+0x25D.
+    internal static readonly (int Offset, long Rva)[] CanvasDedupSlots =
+    {
+        (0xA0, 0x1CF9AAC),
+        (0xA8, 0x673E70),
+        (0xB0, 0x1CFF450),
+        (0xB8, 0x4B1D0),
+        (0xC0, 0x4B2A0),
+        (0xC8, 0x4B440),
+        (0xD0, 0xEC87DD),
+    };
+
+    private static NativePatchEngine.BytePatch? _rectPatch;
+    private static bool _rectFailed;
+
+    private static NativePatchEngine.BytePatch? _canvasPatch;
+    private static IntPtr _canvasCaveAddress;
+    private static bool _canvasFailed;
+
+    private static bool _ready;
+    private static bool _loggedOn;
+
+    internal static void Init(ManualLogSource log)
+    {
+        _ready = BuildVerifier.UnityPlayerMatched && BuildVerifier.UnityPlayerBase != IntPtr.Zero && NativeBridge.Available;
+        _rectFailed = false;
+        _canvasFailed = false;
+        _loggedOn = false;
+
+        if (!_ready && Settings.FastUnityUiPass != null)
+        {
+            string reason = !NativeBridge.Available
+                ? "EngineFixesNative.dll unavailable"
+                : "UnityPlayer.dll build mismatch";
+            RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
+        }
+    }
+
+    internal static void Apply(ManualLogSource log)
+    {
+        if (!_ready)
+            return;
+
+        IntPtr unityBase = BuildVerifier.UnityPlayerBase;
+        bool want = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastUnityUiPass);
+
+        SyncRect(unityBase, want, log);
+        SyncCanvas(unityBase, want, log);
+
+        int applied = (_rectPatch != null && _rectPatch.Applied ? 1 : 0)
+            + (_canvasPatch != null && _canvasPatch.Applied ? 1 : 0);
+
+        bool isOn = applied > 0;
+        if (isOn != _loggedOn)
+        {
+            _loggedOn = isOn;
+            log.LogInfo($"[UnityUiPatches] UI RectTransform & Canvas pass: {(isOn ? $"ON ({applied}/2)" : "OFF")}");
+        }
+    }
+
+    internal static void Shutdown(ManualLogSource log)
+    {
+        if (_canvasPatch != null && _canvasPatch.Applied)
+            _canvasPatch.SetEnabled(false, log);
+        if (_rectPatch != null && _rectPatch.Applied)
+            _rectPatch.SetEnabled(false, log);
+
+        _canvasPatch = null;
+        _canvasCaveAddress = IntPtr.Zero;
+        _canvasFailed = false;
+
+        _rectPatch = null;
+        _rectFailed = false;
+
+        _ready = false;
+        _loggedOn = false;
+    }
+
+    private static void SyncRect(IntPtr unityBase, bool enable, ManualLogSource log)
+    {
+        if (!enable)
+        {
+            if (_rectPatch != null && _rectPatch.Applied && _rectPatch.SetEnabled(false, log))
+                LogDetail(log, "Unity.UiRectReadBeforeWrite", RectReadBeforeWriteRva, IntPtr.Zero, enabled: false);
+            return;
+        }
+
+        if (_rectFailed)
+            return;
+
+        if (_rectPatch == null)
+        {
+            IntPtr target = new IntPtr(unityBase.ToInt64() + RectReadBeforeWriteRva);
+            if (!NativePatchEngine.VerifyBytes(target, RectReadBeforeWriteOriginal))
+            {
+                log.LogWarning($"[UnityUiPatches] Original byte mismatch for RectReadBeforeWrite at RVA 0x{RectReadBeforeWriteRva:X}; skipping.");
+                _rectFailed = true;
+                return;
+            }
+            _rectPatch = new NativePatchEngine.BytePatch("Unity.UiRectReadBeforeWrite", target, RectReadBeforeWriteOriginal, RectReadBeforeWriteReplacement);
+        }
+
+        if (!_rectPatch.Applied && _rectPatch.SetEnabled(true, log))
+            LogDetail(log, "Unity.UiRectReadBeforeWrite", RectReadBeforeWriteRva, IntPtr.Zero, enabled: true);
+    }
+
+    private static void SyncCanvas(IntPtr unityBase, bool enable, ManualLogSource log)
+    {
+        if (!enable)
+        {
+            if (_canvasPatch != null && _canvasPatch.Applied && _canvasPatch.SetEnabled(false, log))
+                LogDetail(log, "Unity.UiCanvasDedup", CanvasDedupRva, _canvasCaveAddress, enabled: false);
+            return;
+        }
+
+        if (_canvasFailed)
+            return;
+
+        if (_canvasPatch == null)
+        {
+            IntPtr target = new IntPtr(unityBase.ToInt64() + CanvasDedupRva);
+            if (!NativePatchEngine.VerifyBytes(target, CanvasDedupOriginal))
+            {
+                log.LogWarning($"[UnityUiPatches] Original byte mismatch for CanvasDedup at RVA 0x{CanvasDedupRva:X}; skipping.");
+                _canvasFailed = true;
+                return;
+            }
+
+            byte[] code = (byte[])CanvasDedupRoutine.Clone();
+            for (int i = 0; i < CanvasDedupSlots.Length; i++)
+            {
+                var (offset, rva) = CanvasDedupSlots[i];
+                NativePatchEngine.WriteUInt64(code, offset, unchecked((ulong)(unityBase.ToInt64() + rva)));
+            }
+
+            IntPtr caveAddr = NativePatchEngine.AllocateNearCave("Unity.UiCanvasDedup", target, code);
+            if (caveAddr == IntPtr.Zero)
+            {
+                log.LogError("[UnityUiPatches] Failed to allocate cave for CanvasDedup; skipping.");
+                _canvasFailed = true;
+                return;
+            }
+
+            _canvasCaveAddress = caveAddr;
+            byte[] jump = NativePatchEngine.MakeRel32Jump(target, caveAddr, CanvasDedupOriginal.Length);
+            _canvasPatch = new NativePatchEngine.BytePatch("Unity.UiCanvasDedup", target, CanvasDedupOriginal, jump);
+        }
+
+        if (!_canvasPatch.Applied && _canvasPatch.SetEnabled(true, log))
+            LogDetail(log, "Unity.UiCanvasDedup", CanvasDedupRva, _canvasCaveAddress, enabled: true);
+    }
+
+    private static void LogDetail(ManualLogSource log, string name, long rva, IntPtr cave, bool enabled)
+    {
+        bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
+        if (!detailed)
+            return;
+        if (enabled && cave != IntPtr.Zero)
+            log.LogInfo($"[UnityUiPatches] {name}: ON (RVA 0x{rva:X}, cave=0x{cave.ToInt64():X})");
+        else
+            log.LogInfo($"[UnityUiPatches] {name}: {(enabled ? "ON" : "OFF")} (RVA 0x{rva:X})");
+    }
+}

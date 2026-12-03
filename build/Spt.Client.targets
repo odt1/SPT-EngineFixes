@@ -1,0 +1,25 @@
+<Project>
+  <PropertyGroup>
+    <SptManagedDir>$(SptRoot)EscapeFromTarkov_Data\Managed\</SptManagedDir>
+    <SptDeployDir>$(SptRoot)BepInEx\plugins\$(SptModFolderName)\</SptDeployDir>
+    <SptPackageSubDir>BepInEx\plugins\$(SptModFolderName)\</SptPackageSubDir>
+    <DebugType Condition="'$(Configuration)' != 'Release'">portable</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <_SptManagedExclude Include="$(SptManagedDir)mscorlib.dll;$(SptManagedDir)netstandard.dll;$(SptManagedDir)System.dll;$(SptManagedDir)System.*.dll;$(SptManagedDir)Microsoft.*.dll;$(SptManagedDir)Mono.*.dll;$(SptManagedDir)Accessibility.dll;$(SptManagedDir)Novell.*.dll" />
+    <Reference Include="$(SptManagedDir)*.dll" Exclude="@(_SptManagedExclude)" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\core\BepInEx.dll" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\core\0Harmony.dll" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\plugins\spt\spt-*.dll" Private="false" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(SptPublicize)' == 'true'">
+    <SptPublicizeAssemblies Condition="'$(SptPublicizeAssemblies)' == ''">Assembly-CSharp</SptPublicizeAssemblies>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(SptPublicize)' == 'true'">
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" />
+    <Publicize Include="$(SptPublicizeAssemblies)" PublicizeTarget="All" PublicizeCompilerGenerated="false" IncludeOriginalAttributesAttribute="true" Strip="false" />
+  </ItemGroup>
+</Project>

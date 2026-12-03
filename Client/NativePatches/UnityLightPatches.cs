@@ -1,0 +1,271 @@
+using System;
+using BepInEx.Logging;
+using EngineFixes.Config;
+using EngineFixes.Core;
+
+namespace EngineFixes.NativePatches;
+
+/// <summary>
+/// Stop-the-world native patches for UnityPlayer.dll light culling loops (Unity 2022.3.43f1,
+/// RSDS BD9605D7A8BC4F21AF766D4707334ADC1), controlled by Settings.FastUnityLightLoops:
+/// 1. ComputeNeedsPerObjectLights loop hoist & lazy PPtr deref (RVA 0x40EDF2 -> 0x40EEEF;
+///    tools/asm/per_obj_lights.s)
+/// 2. FindActiveLights 3 duplicate EnsureLightDataTransformsUpToDate call NOPs + 4-wide bucket
+///    scan cave (RVAs 0x4006A9, 0x40080F, 0x40093E, 0x4006FC; tools/asm/find_active_lights.s)
+/// </summary>
+internal static class UnityLightPatches
+{
+    // 1. ComputeNeedsPerObjectLights (RVA 0x40EDF2 -> 0x40EEEF; tools/asm/per_obj_lights.s)
+    internal const long PerObjectLightsRva = 0x40EDF2;
+
+    internal static readonly byte[] PerObjectLightsOriginal =
+    {
+        0x44, 0x0F, 0xB6, 0x64, 0x24, 0x70, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    internal static readonly byte[] PerObjectLightsRoutine =
+    {
+        0x44, 0x0F, 0xB6, 0x64, 0x24, 0x70, 0x83, 0x7C, 0x24, 0x60, 0x04, 0x0F, 0x9E, 0xC0, 0x41, 0x08,
+        0xC4, 0x49, 0x8B, 0x7D, 0x00, 0x49, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF, 0xBA, 0xFE, 0xFF, 0x00,
+        0x00, 0x48, 0x8D, 0x46, 0x01, 0x4C, 0x39, 0xF0, 0x73, 0x0E, 0x0F, 0x18, 0x8F, 0x7C, 0x02, 0x00,
+        0x00, 0x0F, 0x18, 0x8F, 0xF0, 0x02, 0x00, 0x00, 0x89, 0xF5, 0x48, 0x8B, 0x9F, 0x58, 0x01, 0x00,
+        0x00, 0x45, 0x84, 0xE4, 0x74, 0x13, 0x0F, 0xB7, 0x87, 0xE4, 0x00, 0x00, 0x00, 0x66, 0x21, 0xD0,
+        0x66, 0x39, 0xD0, 0x0F, 0x85, 0xB6, 0x00, 0x00, 0x00, 0xF7, 0x87, 0xE8, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x03, 0x00, 0x74, 0x32, 0x4D, 0x85, 0xD2, 0x79, 0x28, 0x48, 0x8B, 0x05, 0xD7, 0x00, 0x00,
+        0x00, 0x48, 0x8B, 0x08, 0x48, 0x83, 0xC1, 0x38, 0xFF, 0x15, 0xD2, 0x00, 0x00, 0x00, 0x45, 0x31,
+        0xD2, 0x48, 0x85, 0xC0, 0x74, 0x07, 0x44, 0x8B, 0x90, 0xC0, 0x00, 0x00, 0x00, 0xBA, 0xFE, 0xFF,
+        0x00, 0x00, 0x45, 0x85, 0xD2, 0x7F, 0x78, 0x4C, 0x63, 0x87, 0xFC, 0x00, 0x00, 0x00, 0x31, 0xC9,
+        0x4D, 0x85, 0xC0, 0x7E, 0x37, 0x8B, 0x43, 0x08, 0x3D, 0xC4, 0x09, 0x00, 0x00, 0x7F, 0x60, 0x4C,
+        0x8B, 0x0B, 0x4D, 0x8B, 0x49, 0x10, 0x4D, 0x8B, 0x49, 0x38, 0x85, 0xC0, 0x79, 0x0B, 0x41, 0x8B,
+        0x41, 0x5C, 0x3D, 0xC4, 0x09, 0x00, 0x00, 0x7F, 0x46, 0x41, 0x83, 0x79, 0x50, 0xFF, 0x74, 0x3F,
+        0x48, 0xFF, 0xC1, 0x48, 0x83, 0xC3, 0x10, 0x4C, 0x39, 0xC1, 0x7C, 0xC9, 0x49, 0x8B, 0x4F, 0x08,
+        0x48, 0x89, 0xF0, 0x48, 0xC1, 0xE8, 0x05, 0x83, 0xE5, 0x1F, 0x44, 0x8B, 0x04, 0x81, 0x41, 0x0F,
+        0xB3, 0xE8, 0x44, 0x89, 0x04, 0x81, 0x48, 0xFF, 0xC6, 0x48, 0x81, 0xC7, 0x98, 0x01, 0x00, 0x00,
+        0x4C, 0x39, 0xF6, 0x0F, 0x82, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0x25, 0x49, 0x00, 0x00, 0x00, 0x49,
+        0x8B, 0x4F, 0x08, 0x48, 0x89, 0xF0, 0x48, 0xC1, 0xE8, 0x05, 0x83, 0xE5, 0x1F, 0x44, 0x8B, 0x04,
+        0x81, 0x41, 0x0F, 0xAB, 0xE8, 0x44, 0x89, 0x04, 0x81, 0x48, 0xFF, 0xC6, 0x48, 0x81, 0xC7, 0x98,
+        0x01, 0x00, 0x00, 0x4C, 0x39, 0xF6, 0x0F, 0x82, 0xE5, 0xFE, 0xFF, 0xFF, 0xFF, 0x25, 0x16, 0x00,
+        0x00, 0x00, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    internal static readonly (int Offset, long Rva)[] PerObjectLightsSlots =
+    {
+        (0x148, 0x1C917F0),
+        (0x150, 0x153410),
+        (0x158, 0x40EEEF),
+    };
+
+    // 2. FindActiveLights (3 duplicate call NOPs + 4-wide bucket scan cave; tools/asm/find_active_lights.s)
+    internal static readonly byte[] Nop5 = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
+
+    internal const long FindActiveLightsDup1Rva = 0x4006A9;
+    internal static readonly byte[] FindActiveLightsDup1Original = { 0xE8, 0xD2, 0x88, 0xF8, 0xFF };
+
+    internal const long FindActiveLightsDup2Rva = 0x40080F;
+    internal static readonly byte[] FindActiveLightsDup2Original = { 0xE8, 0x6C, 0x87, 0xF8, 0xFF };
+
+    internal const long FindActiveLightsDup3Rva = 0x40093E;
+    internal static readonly byte[] FindActiveLightsDup3Original = { 0xE8, 0x3D, 0x86, 0xF8, 0xFF };
+
+    internal const long FindActiveLightsScanRva = 0x4006FC;
+    internal static readonly byte[] FindActiveLightsScanOriginal =
+    {
+        0x48, 0x83, 0xC3, 0x10, 0x4C, 0x3B, 0xF3, 0x76, 0x11, 0x83, 0x3B, 0xFE, 0x72, 0x09, 0x48, 0x83,
+        0xC3, 0x10, 0x49, 0x3B, 0xDE, 0x72, 0xF2, 0x4C, 0x3B, 0xF3, 0x0F, 0x85, 0xE4, 0xFD, 0xFF, 0xFF,
+    };
+
+    internal static readonly byte[] FindActiveLightsScanRoutine =
+    {
+        0x48, 0x83, 0xC3, 0x10, 0x48, 0x8D, 0x43, 0x40, 0x4C, 0x39, 0xF0, 0x77, 0x2E, 0x83, 0x3B, 0xFE,
+        0x72, 0x39, 0x83, 0x7B, 0x10, 0xFE, 0x72, 0x11, 0x83, 0x7B, 0x20, 0xFE, 0x72, 0x11, 0x83, 0x7B,
+        0x30, 0xFE, 0x72, 0x11, 0x48, 0x89, 0xC3, 0xEB, 0xDB, 0x48, 0x83, 0xC3, 0x10, 0xEB, 0x1C, 0x48,
+        0x83, 0xC3, 0x20, 0xEB, 0x16, 0x48, 0x83, 0xC3, 0x30, 0xEB, 0x10, 0x4C, 0x39, 0xF3, 0x73, 0x5A,
+        0x83, 0x3B, 0xFE, 0x72, 0x06, 0x48, 0x83, 0xC3, 0x10, 0xEB, 0xF0, 0x48, 0x8D, 0x43, 0x10, 0x4C,
+        0x39, 0xF0, 0x73, 0x40, 0x83, 0x38, 0xFE, 0x72, 0x2A, 0x48, 0x83, 0xC0, 0x10, 0x4C, 0x39, 0xF0,
+        0x73, 0x32, 0x83, 0x38, 0xFE, 0x72, 0x1C, 0x48, 0x83, 0xC0, 0x10, 0x4C, 0x39, 0xF0, 0x73, 0x24,
+        0x83, 0x38, 0xFE, 0x72, 0x0E, 0x48, 0x83, 0xC0, 0x10, 0x4C, 0x39, 0xF0, 0x73, 0x16, 0x83, 0x38,
+        0xFE, 0x73, 0x11, 0x48, 0x8B, 0x48, 0x08, 0x48, 0x85, 0xC9, 0x74, 0x08, 0x0F, 0x18, 0x49, 0x30,
+        0x0F, 0x18, 0x49, 0x50, 0xFF, 0x25, 0x06, 0x00, 0x00, 0x00, 0xFF, 0x25, 0x08, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    internal static readonly (int Offset, long Rva)[] FindActiveLightsScanSlots =
+    {
+        (0xA0, 0x400500),
+        (0xA8, 0x40071C),
+    };
+
+    private sealed class LightPatchSlot
+    {
+        public readonly string Name;
+        public readonly long Rva;
+        public readonly byte[] Original;
+        public readonly byte[]? InlineReplacement;
+        public readonly byte[]? CaveRoutine;
+        public readonly (int Offset, long Rva)[] CaveSlots;
+
+        public NativePatchEngine.BytePatch? Patch;
+        public IntPtr CaveAddress;
+        public bool Failed;
+
+        public LightPatchSlot(string name, long rva, byte[] original, byte[] inlineReplacement)
+        {
+            Name = name;
+            Rva = rva;
+            Original = original;
+            InlineReplacement = inlineReplacement;
+            CaveSlots = Array.Empty<(int, long)>();
+        }
+
+        public LightPatchSlot(string name, long rva, byte[] original, byte[] caveRoutine, (int Offset, long Rva)[] caveSlots)
+        {
+            Name = name;
+            Rva = rva;
+            Original = original;
+            CaveRoutine = caveRoutine;
+            CaveSlots = caveSlots;
+        }
+
+        public void Sync(IntPtr unityBase, bool enable, ManualLogSource log)
+        {
+            if (!enable)
+            {
+                if (Patch != null && Patch.Applied)
+                {
+                    if (Patch.SetEnabled(false, log))
+                        LogState(log, enabled: false);
+                }
+                return;
+            }
+
+            if (Failed)
+                return;
+
+            if (Patch == null)
+            {
+                IntPtr target = new IntPtr(unityBase.ToInt64() + Rva);
+                if (!NativePatchEngine.VerifyBytes(target, Original))
+                {
+                    log.LogWarning($"[UnityLightPatches] Original byte mismatch for '{Name}' at RVA 0x{Rva:X}; skipping.");
+                    Failed = true;
+                    return;
+                }
+
+                byte[] patched;
+                if (InlineReplacement != null)
+                {
+                    patched = InlineReplacement;
+                }
+                else
+                {
+                    byte[] code = (byte[])CaveRoutine!.Clone();
+                    for (int i = 0; i < CaveSlots.Length; i++)
+                    {
+                        var (offset, slotRva) = CaveSlots[i];
+                        NativePatchEngine.WriteUInt64(code, offset, unchecked((ulong)(unityBase.ToInt64() + slotRva)));
+                    }
+
+                    IntPtr caveAddr = NativePatchEngine.AllocateNearCave(Name, target, code);
+                    if (caveAddr == IntPtr.Zero)
+                    {
+                        log.LogError($"[UnityLightPatches] Failed to allocate cave '{Name}'; skipping.");
+                        Failed = true;
+                        return;
+                    }
+
+                    CaveAddress = caveAddr;
+                    patched = NativePatchEngine.MakeRel32Jump(target, caveAddr, Original.Length);
+                }
+
+                Patch = new NativePatchEngine.BytePatch(Name, target, Original, patched);
+            }
+
+            if (!Patch.Applied)
+            {
+                if (Patch.SetEnabled(true, log))
+                    LogState(log, enabled: true);
+            }
+        }
+
+        public void Shutdown(ManualLogSource log)
+        {
+            if (Patch != null && Patch.Applied)
+                Patch.SetEnabled(false, log);
+            Patch = null;
+            CaveAddress = IntPtr.Zero;
+            Failed = false;
+        }
+
+        private void LogState(ManualLogSource log, bool enabled)
+        {
+            bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
+            if (!detailed)
+                return;
+            if (enabled && CaveAddress != IntPtr.Zero)
+                log.LogInfo($"[UnityLightPatches] {Name}: ON (RVA 0x{Rva:X}, cave=0x{CaveAddress.ToInt64():X})");
+            else
+                log.LogInfo($"[UnityLightPatches] {Name}: {(enabled ? "ON" : "OFF")} (RVA 0x{Rva:X})");
+        }
+    }
+
+    private static readonly LightPatchSlot[] Slots =
+    {
+        new("Unity.PerObjectLightsLoop", PerObjectLightsRva, PerObjectLightsOriginal, PerObjectLightsRoutine, PerObjectLightsSlots),
+        new("Unity.FindActiveLightsDup1", FindActiveLightsDup1Rva, FindActiveLightsDup1Original, Nop5),
+        new("Unity.FindActiveLightsDup2", FindActiveLightsDup2Rva, FindActiveLightsDup2Original, Nop5),
+        new("Unity.FindActiveLightsDup3", FindActiveLightsDup3Rva, FindActiveLightsDup3Original, Nop5),
+        new("Unity.FindActiveLightsScan", FindActiveLightsScanRva, FindActiveLightsScanOriginal, FindActiveLightsScanRoutine, FindActiveLightsScanSlots),
+    };
+
+    private static bool _ready;
+    private static bool _loggedOn;
+
+    internal static void Init(ManualLogSource log)
+    {
+        _ready = BuildVerifier.UnityPlayerMatched && BuildVerifier.UnityPlayerBase != IntPtr.Zero && NativeBridge.Available;
+        _loggedOn = false;
+
+        if (!_ready && Settings.FastUnityLightLoops != null)
+        {
+            string reason = !NativeBridge.Available
+                ? "EngineFixesNative.dll unavailable"
+                : "UnityPlayer.dll build mismatch";
+            RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
+        }
+    }
+
+    internal static void Apply(ManualLogSource log)
+    {
+        if (!_ready)
+            return;
+
+        IntPtr unityBase = BuildVerifier.UnityPlayerBase;
+        bool want = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastUnityLightLoops);
+
+        for (int i = 0; i < Slots.Length; i++)
+            Slots[i].Sync(unityBase, want, log);
+
+        int applied = 0;
+        for (int i = 0; i < Slots.Length; i++)
+        {
+            if (Slots[i].Patch != null && Slots[i].Patch!.Applied)
+                applied++;
+        }
+
+        bool isOn = applied > 0;
+        if (isOn != _loggedOn)
+        {
+            _loggedOn = isOn;
+            log.LogInfo($"[UnityLightPatches] Light culling loops: {(isOn ? $"ON ({applied}/{Slots.Length})" : "OFF")}");
+        }
+    }
+
+    internal static void Shutdown(ManualLogSource log)
+    {
+        for (int i = Slots.Length - 1; i >= 0; i--)
+            Slots[i].Shutdown(log);
+        _ready = false;
+        _loggedOn = false;
+    }
+}

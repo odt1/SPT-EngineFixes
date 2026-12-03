@@ -1,0 +1,11 @@
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+Spt.User.props
+tools/asm/*.o
+tools/asm/*.bin
+tools/asm/*.exe
+Native/*.o

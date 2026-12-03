@@ -1,0 +1,383 @@
+// Stop-the-world code patching and runtime SIMD feature detection for EngineFixes.
+//
+// EngineFixesPatchBytesSafe rewrites live code bytes (in Mono and UnityPlayer) while all
+// sibling threads in the process are suspended (converged via fixpoint snapshots) and verified
+// not to have RIP inside the patched byte range, avoiding torn instruction fetches or resuming
+// mid-instruction.
+//
+// EngineFixesCpuFeatures queries CPUID (and XCR0 via raw XGETBV bytes) using baseline x86-64
+// instructions only, so the DLL compiles without requiring -mavx2 or -mxsave.
+
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#include <cpuid.h>
+#endif
+
+#ifdef _WIN32
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT __attribute__((visibility("default")))
+#endif
+
+#ifdef _WIN32
+
+#define PATCH_MAX_ATTEMPTS 32
+#define PATCH_MAX_FIXPOINT 8
+#define PATCH_STACK_THREADS 256
+#define PATCH_INIT_THREADS 2048
+
+typedef struct
+{
+    DWORD tid;
+    HANDLE handle;
+    uint8_t suspended;
+} ThreadSlot;
+
+static void close_handles(ThreadSlot *slots, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        CloseHandle(slots[i].handle);
+}
+
+static int has_tid(const ThreadSlot *slots, size_t count, DWORD tid)
+{
+    for (size_t i = 0; i < count; i++)
+    {
+        if (slots[i].tid == tid)
+            return 1;
+    }
+    return 0;
+}
+
+EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t len)
+{
+    if (target == NULL || bytes == NULL || len == 0)
+        return 0;
+
+    uintptr_t start = (uintptr_t)target;
+    uintptr_t end = start + len;
+    if (end < start)
+        return 0;
+
+    DWORD selfPid = GetCurrentProcessId();
+    DWORD selfTid = GetCurrentThreadId();
+    HANDLE heap = GetProcessHeap();
+
+    // Pre-allocate before suspending any thread: never touch the process/CRT heap while any
+    // sibling thread is suspended (a suspended thread may hold the heap lock -> deadlock).
+    ThreadSlot stackSlots[PATCH_STACK_THREADS];
+    ThreadSlot *slots = stackSlots;
+    size_t capacity = PATCH_STACK_THREADS;
+    if (heap != NULL)
+    {
+        ThreadSlot *initial = (ThreadSlot *)HeapAlloc(heap, 0, PATCH_INIT_THREADS * sizeof(ThreadSlot));
+        if (initial != NULL)
+        {
+            slots = initial;
+            capacity = PATCH_INIT_THREADS;
+        }
+    }
+
+    int ok = 0;
+
+    for (int attempt = 0; attempt < PATCH_MAX_ATTEMPTS; attempt++)
+    {
+        size_t count = 0;
+        int busy = 0;
+        int needGrow = 0;
+        int fatal = 0;
+
+        // Fixpoint loop: snapshot, suspend newly discovered siblings, synchronize via
+        // GetThreadContext + check RIP, and re-snapshot until a fresh snapshot observes zero
+        // unsuspended sibling threads.
+        for (int pass = 0; pass < PATCH_MAX_FIXPOINT; pass++)
+        {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE)
+            {
+                if (GetLastError() == ERROR_BAD_LENGTH)
+                    busy = 1;
+                else
+                    fatal = 1;
+                break;
+            }
+
+            THREADENTRY32 te;
+            te.dwSize = sizeof(te);
+            if (!Thread32First(snap, &te))
+            {
+                CloseHandle(snap);
+                fatal = 1;
+                break;
+            }
+
+            size_t passStart = count;
+            int sawNew = 0;
+
+            do
+            {
+                if (te.dwSize >= offsetof(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID)
+                    && te.th32OwnerProcessID == selfPid
+                    && te.th32ThreadID != selfTid)
+                {
+                    if (has_tid(slots, count, te.th32ThreadID))
+                    {
+                        te.dwSize = sizeof(te);
+                        continue;
+                    }
+
+                    if (count == capacity)
+                    {
+                        needGrow = 1;
+                        busy = 1;
+                        break;
+                    }
+
+                    HANDLE h = OpenThread(
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                        FALSE,
+                        te.th32ThreadID);
+                    if (h == NULL)
+                    {
+                        if (GetLastError() != ERROR_INVALID_PARAMETER)
+                        {
+                            busy = 1;
+                            break;
+                        }
+
+                        // Thread naturally exited between snapshot and OpenThread.
+                        te.dwSize = sizeof(te);
+                        continue;
+                    }
+
+                    slots[count].tid = te.th32ThreadID;
+                    slots[count].handle = h;
+                    slots[count].suspended = 0;
+                    count++;
+                    sawNew = 1;
+                }
+
+                te.dwSize = sizeof(te);
+            } while (Thread32Next(snap, &te));
+
+            CloseHandle(snap);
+
+            if (busy)
+                break;
+
+            if (!sawNew)
+                break;
+
+            for (size_t i = passStart; i < count; i++)
+            {
+                if (SuspendThread(slots[i].handle) != (DWORD)-1)
+                {
+                    slots[i].suspended = 1;
+                }
+                else
+                {
+                    DWORD exitCode = 0;
+                    if (!GetExitCodeThread(slots[i].handle, &exitCode) || exitCode == STILL_ACTIVE)
+                    {
+                        busy = 1;
+                        break;
+                    }
+                }
+            }
+
+            if (busy)
+                break;
+
+            for (size_t i = passStart; i < count; i++)
+            {
+                if (!slots[i].suspended)
+                    continue;
+
+                _Alignas(16) CONTEXT ctx;
+                memset(&ctx, 0, sizeof(ctx));
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (!GetThreadContext(slots[i].handle, &ctx))
+                {
+                    busy = 1;
+                    break;
+                }
+
+                uintptr_t rip = (uintptr_t)ctx.Rip;
+                if (rip >= start && rip < end)
+                {
+                    busy = 1;
+                    break;
+                }
+            }
+
+            if (busy)
+                break;
+
+            if (pass + 1 == PATCH_MAX_FIXPOINT)
+            {
+                busy = 1;
+                break;
+            }
+        }
+
+        if (!fatal && !busy)
+        {
+            DWORD oldProtect = 0;
+            if (VirtualProtect(target, len, PAGE_EXECUTE_READWRITE, &oldProtect))
+            {
+                memcpy(target, bytes, len);
+                DWORD dummy = 0;
+                VirtualProtect(target, len, oldProtect, &dummy);
+                FlushInstructionCache(GetCurrentProcess(), target, len);
+                ok = 1;
+            }
+        }
+
+        for (size_t i = 0; i < count; i++)
+        {
+            if (slots[i].suspended)
+                ResumeThread(slots[i].handle);
+        }
+        close_handles(slots, count);
+
+        if (fatal || !busy)
+            break;
+
+        if (needGrow)
+        {
+            size_t newCap = capacity * 2;
+            if (heap == NULL || newCap < capacity || newCap > SIZE_MAX / sizeof(ThreadSlot))
+                break;
+
+            ThreadSlot *grown = (slots == stackSlots)
+                ? (ThreadSlot *)HeapAlloc(heap, 0, newCap * sizeof(ThreadSlot))
+                : (ThreadSlot *)HeapReAlloc(heap, 0, slots, newCap * sizeof(ThreadSlot));
+            if (grown == NULL)
+                break;
+
+            slots = grown;
+            capacity = newCap;
+        }
+        else if (attempt + 1 < PATCH_MAX_ATTEMPTS)
+        {
+            SwitchToThread();
+        }
+    }
+
+    if (slots != stackSlots)
+        HeapFree(heap, 0, slots);
+
+    return ok;
+}
+
+#else
+
+EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t len)
+{
+    if (target == NULL || bytes == NULL || len == 0)
+        return 0;
+
+    uintptr_t start = (uintptr_t)target;
+    uintptr_t end = start + len;
+    if (end < start)
+        return 0;
+
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0)
+        return 0;
+
+    uintptr_t pageMask = (uintptr_t)pageSize - 1u;
+    uintptr_t pageStart = start & ~pageMask;
+    uintptr_t span = end - pageStart;
+    if (span > UINTPTR_MAX - pageMask)
+        return 0;
+    size_t protLen = (size_t)((span + pageMask) & ~pageMask);
+
+    if (mprotect((void *)pageStart, protLen, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+        return 0;
+
+    memcpy(target, bytes, len);
+    __builtin___clear_cache((char *)target, (char *)target + len);
+    int restored = mprotect((void *)pageStart, protLen, PROT_READ | PROT_EXEC);
+    (void)restored;
+    return 1;
+}
+
+#endif
+
+#define ENGINEFIXES_CPU_AVX2   (1u << 0)
+#define ENGINEFIXES_CPU_SSE41  (1u << 1)
+#define ENGINEFIXES_CPU_POPCNT (1u << 2)
+
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+
+static uint64_t read_xcr0(void)
+{
+    uint32_t lo, hi;
+    __asm__ __volatile__(
+        ".byte 0x0f, 0x01, 0xd0"
+        : "=a"(lo), "=d"(hi)
+        : "c"(0u)
+    );
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+EXPORT uint32_t EngineFixesCpuFeatures(void)
+{
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __cpuid(0, eax, ebx, ecx, edx);
+    unsigned int maxLeaf = eax;
+    if (maxLeaf < 1u)
+        return 0;
+
+    __cpuid(1, eax, ebx, ecx, edx);
+    unsigned int ecx1 = ecx;
+
+    uint32_t features = 0;
+    if ((ecx1 & (1u << 19)) != 0)
+        features |= ENGINEFIXES_CPU_SSE41;
+    if ((ecx1 & (1u << 23)) != 0)
+        features |= ENGINEFIXES_CPU_POPCNT;
+
+    // AVX2 is safe only when OSXSAVE (leaf 1 ECX bit 27), AVX (leaf 1 ECX bit 28),
+    // XCR0 XMM+YMM state (bits 1..2), max basic leaf >= 7, and leaf 7.0 EBX bit 5 are all set.
+    const unsigned int avxMask = (1u << 27) | (1u << 28);
+    if (maxLeaf >= 7u && (ecx1 & avxMask) == avxMask)
+    {
+        if ((read_xcr0() & 0x6u) == 0x6u)
+        {
+            __cpuid_count(7, 0, eax, ebx, ecx, edx);
+            if ((ebx & (1u << 5)) != 0)
+                features |= ENGINEFIXES_CPU_AVX2;
+        }
+    }
+
+    return features;
+}
+
+#else
+
+EXPORT uint32_t EngineFixesCpuFeatures(void)
+{
+    return 0;
+}
+
+#endif

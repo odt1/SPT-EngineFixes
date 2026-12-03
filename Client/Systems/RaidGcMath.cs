@@ -1,0 +1,55 @@
+namespace EngineFixes.Systems;
+
+/// <summary>
+/// Pure C# decision math for raid GC pause headroom and bounded inventory incremental GC slices.
+/// Compiled into both EngineFixes.Client (netstandard2.1) and EngineFixes.Tests (net10.0).
+/// </summary>
+public static class RaidGcMath
+{
+    public const int MinHeadroomGb = 1;
+    public const int MaxHeadroomGb = 32;
+    public const long BytesPerMb = 1024L * 1024L;
+    public const long BytesPerGb = 1024L * 1024L * 1024L;
+
+    public static int ClampHeadroomGb(int gb)
+    {
+        if (gb < MinHeadroomGb)
+            return MinHeadroomGb;
+        if (gb > MaxHeadroomGb)
+            return MaxHeadroomGb;
+        return gb;
+    }
+
+    public static bool ShouldForceSafetyCollect(long currentBytes, long baselineBytes, int headroomGb)
+    {
+        long growth = currentBytes - baselineBytes;
+        if (growth <= 0L)
+            return false;
+
+        long limitBytes = (long)ClampHeadroomGb(headroomGb) * BytesPerGb;
+        return growth >= limitBytes;
+    }
+
+    public static bool ShouldRunInventorySlice(
+        long currentBytes,
+        long lastSliceBytes,
+        double nowSec,
+        double lastSliceSec,
+        int minGrowthMb,
+        int cooldownSec)
+    {
+        if (double.IsNaN(nowSec) || double.IsInfinity(nowSec))
+            return false;
+
+        long minGrowthBytes = minGrowthMb > 0 ? (long)minGrowthMb * BytesPerMb : 0L;
+        if (currentBytes - lastSliceBytes < minGrowthBytes)
+            return false;
+
+        double minCooldown = cooldownSec > 0 ? (double)cooldownSec : 0.0;
+        double elapsed = nowSec - lastSliceSec;
+        if (double.IsNaN(elapsed) || elapsed < minCooldown)
+            return false;
+
+        return true;
+    }
+}

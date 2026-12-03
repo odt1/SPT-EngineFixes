@@ -1,0 +1,6 @@
+<Project>
+  <!-- Copy to Spt.User.props (git-ignored) and set your local SPT install path. -->
+  <PropertyGroup>
+    <SptPath>C:\Games\SPT</SptPath>
+  </PropertyGroup>
+</Project>
