@@ -247,9 +247,9 @@ internal static class Settings
             62, new AcceptableValueRange<int>(0, 24576));
 
         MipStreamingRenderersPerFrame = BindAdvanced(config, SectionRendering,
-            "MipStreaming renderers processed per frame", 2048,
-            "QualitySettings.streamingMipmapsRenderersPerFrame. Vanilla default 512 takes 30-60 frames per pass on large maps; 2048-4096 reduces mip pop-in latency.",
-            61, new AcceptableValueRange<int>(512, 8192));
+            "MipStreaming renderers processed per frame", 512,
+            "QualitySettings.streamingMipmapsRenderersPerFrame. Runs synchronously on the Main Thread and scales CPU cost linearly (~0.25 ms/frame at 512 on Streets; 2048 costs ~1.0 ms/frame). Keep at 512 for best FPS.",
+            61, new AcceptableValueRange<int>(128, 4096));
 
         MipStreamingUploadTimeSliceMs = BindAdvanced(config, SectionRendering,
             "MipStreaming async upload time slice (ms)", 4,

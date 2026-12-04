@@ -27,8 +27,9 @@ namespace EngineFixes.Systems;
 /// 1. Dynamic VRAM-aware memory budget (never starved below nonStreamingTextureMemory + headroom,
 ///    never wiped back to 1024 MB on in-raid settings changes) and disables the leftover Unity debug
 ///    flag Texture.streamingTextureDiscardUnusedMips so Unity caches mips across camera turns.
-/// 2. Modern streaming throughput: raises streamingMipmapsRenderersPerFrame (512 -> 2048 default)
-///    and asyncUploadTimeSlice (2 -> 4 ms default), and applies configured buffer/IO counts at startup.
+/// 2. Modern streaming throughput: keeps streamingMipmapsRenderersPerFrame at 512 by default
+///    (TextureStreamingManager::UpdateRenderers scales linearly on the Main Thread), raises
+///    gameplay asyncUploadTimeSlice (2 -> 4 ms default), and applies configured buffer/IO counts at startup.
 /// 3. Protects the local player's active first-person weapon, attachments, and hands at Mip 0 via
 ///    refcounted Texture2D.loadAllMips so inconsistent EFT asset flags/metrics never blur held gear.
 /// 4. Overhauls ItemIconCreator and IconCreatorGraphicsSettings (fixes both vanilla icons and
@@ -120,6 +121,7 @@ internal static class MipStreamingFix
 
     // 0 = no worker running, 1 = our synchronized worker running, 2 = vanilla worker running.
     private static volatile int _quadTreeWorkerMode;
+    private static volatile bool _hasBuiltMultiLevelQuadTree;
 
     private static ManualLogSource? _log;
     private static bool _initialized;
@@ -152,6 +154,7 @@ internal static class MipStreamingFix
         _hasActiveMapBudgets = false;
         _activeSceneLoads = 0;
         _quadTreeWorkerMode = 0;
+        _hasBuiltMultiLevelQuadTree = false;
         _lastFirstPersonScanTime = 0f;
         _lastBudgetReconcileTime = 0f;
         _firstPersonDirty = false;
@@ -347,6 +350,11 @@ internal static class MipStreamingFix
                 harmony,
                 AccessTools.Method(typeof(TextureQuadTree), nameof(TextureQuadTree.UpdateTextureRequestedMipMapLevel), Type.EmptyTypes),
                 nameof(TextureQuadTreeUpdateMipPrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(TextureQuadTree), nameof(TextureQuadTree.GetMaxMipFactor), new[] { typeof(BoundingFrustum) }),
+                nameof(TextureQuadTreeGetMaxMipFactorPrefix));
 
             MethodInfo? quadTreeWorkThread = AccessTools.Method(typeof(TextureQuadTree), nameof(TextureQuadTree.WorkThread), new[] { typeof(object) });
             if (quadTreeWorkThread != null)
@@ -569,6 +577,7 @@ internal static class MipStreamingFix
         }
         TrackedWeaponPreviewControllers.Clear();
         _hasActiveMapBudgets = false;
+        _hasBuiltMultiLevelQuadTree = false;
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
         _activeSceneLoads = 0;
@@ -1743,23 +1752,34 @@ internal static class MipStreamingFix
             Monitor.Enter(TextureQuadTree._treesLock);
             try
             {
-                __instance.Bounds = initialized
-                    ? Rect.MinMaxRect(minX, minY, maxX, maxY)
-                    : default;
+                if (initialized)
+                {
+                    if (maxX - minX <= 1e-4f) { minX -= 0.5f; maxX += 0.5f; }
+                    if (maxY - minY <= 1e-4f) { minY -= 0.5f; maxY += 0.5f; }
+                    __instance.Bounds = Rect.MinMaxRect(minX, minY, maxX, maxY);
+                }
+                else
+                {
+                    __instance.Bounds = default;
+                }
 
-                if (infosList != null)
+                if (infosList != null && initialized)
                 {
                     for (int i = 0; i < infosList.Count; i++)
                     {
                         TextureQuadrantInfo info = infosList[i];
-                        if (info.maxSize <= 0f || float.IsNaN(info.maxSize) || float.IsInfinity(info.maxSize))
+                        if (info == null || info.maxSize <= 0f || float.IsNaN(info.maxSize) || float.IsInfinity(info.maxSize))
                             continue;
 
-                        __instance.Insert(info, new Rect
+                        Rect infoRect = new Rect
                         {
                             center = new Vector2(info.pos.x, info.pos.z),
                             size = new Vector2(info.maxSize, info.maxSize),
-                        });
+                        };
+                        if (infoRect.width <= 0f || infoRect.height <= 0f)
+                            continue;
+
+                        __instance.Insert(info, infoRect);
                     }
                 }
 
@@ -1771,7 +1791,11 @@ internal static class MipStreamingFix
                     __instance._textureHeight = texture.height;
                     __instance._name = texture.name;
                 }
-                (__instance.root as TextureTreeQuadrant)?.ComputeBounds();
+                if (__instance.root is TextureTreeQuadrant rootQuad)
+                {
+                    rootQuad.ComputeBounds();
+                    _hasBuiltMultiLevelQuadTree = true;
+                }
             }
             finally
             {
@@ -1904,6 +1928,98 @@ internal static class MipStreamingFix
         }
     }
 
+    /// <summary>
+    /// Zero-allocation, null-safe replacement for vanilla TextureTreeQuadrant.GetMaxMipFactor /
+    /// GetMaxPixelsSizeFactor. Vanilla GetMaxPixelsSizeFactor calls `foreach (... in GetDataList())`
+    /// without a null check (crashing with NullReferenceException on every non-leaf quadrant where
+    /// nodes == null), allocates a new List per visited quadrant, and divides the running maximum
+    /// by uvSpan on every loop iteration instead of per-decal.
+    /// </summary>
+    private static (float maxH, float maxV, float closestDist) EvaluateQuadTreeMaxMipFactor(
+        TextureTreeQuadrant? root,
+        BoundingFrustum? frustum)
+    {
+        if (root == null || frustum == null)
+            return (0f, 0f, 0f);
+        if (frustum.GetBoxIntersection(ref root._bounds) == BoundingFrustum.IntersectionType.Disjoint)
+            return (0f, 0f, 0f);
+
+        float maxH = 0f;
+        float maxV = 0f;
+        float closestDist = float.MaxValue;
+        AccumulateQuadrantMipFactor(root, frustum, ref maxH, ref maxV, ref closestDist);
+        if (maxH == 0f && maxV == 0f)
+            return (0f, 0f, 0f);
+        return (maxH, maxV, closestDist);
+    }
+
+    private static void AccumulateQuadrantMipFactor(
+        TextureTreeQuadrant quad,
+        BoundingFrustum frustum,
+        ref float maxH,
+        ref float maxV,
+        ref float closestDist)
+    {
+        if (frustum.GetBoxIntersection(ref quad._bounds) == BoundingFrustum.IntersectionType.Disjoint)
+            return;
+
+        if (quad.topLeft is TextureTreeQuadrant tl)
+            AccumulateQuadrantMipFactor(tl, frustum, ref maxH, ref maxV, ref closestDist);
+        if (quad.topRight is TextureTreeQuadrant tr)
+            AccumulateQuadrantMipFactor(tr, frustum, ref maxH, ref maxV, ref closestDist);
+        if (quad.bottomLeft is TextureTreeQuadrant bl)
+            AccumulateQuadrantMipFactor(bl, frustum, ref maxH, ref maxV, ref closestDist);
+        if (quad.bottomRight is TextureTreeQuadrant br)
+            AccumulateQuadrantMipFactor(br, frustum, ref maxH, ref maxV, ref closestDist);
+
+        List<QuadNode<TextureQuadrantInfo>>? nodes = quad.nodes;
+        if (nodes == null)
+            return;
+
+        Vector3 camPos = frustum.Position;
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            TextureQuadrantInfo? data = nodes[i]?.Node;
+            if (data == null)
+                continue;
+
+            MipStreamingMath.AccumulateDecalPixelsFactor(
+                camPos.x - data.pos.x,
+                camPos.y - data.pos.y,
+                camPos.z - data.pos.z,
+                data.maxSize,
+                data.uvStartEnd.x,
+                data.uvStartEnd.y,
+                data.uvStartEnd.z,
+                data.uvStartEnd.w,
+                ref maxH,
+                ref maxV,
+                ref closestDist);
+        }
+    }
+
+    private static bool TextureQuadTreeGetMaxMipFactorPrefix(
+        TextureQuadTree __instance,
+        BoundingFrustum frustum,
+        ref (float, float, float) __result)
+    {
+        if (!IsActiveAndStreaming() && _quadTreeWorkerMode != 1 && !_hasBuiltMultiLevelQuadTree)
+            return true;
+
+        try
+        {
+            __result = __instance != null
+                ? EvaluateQuadTreeMaxMipFactor(__instance.root as TextureTreeQuadrant, frustum)
+                : (0f, 0f, 0f);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixMipStreaming, ex, nameof(TextureQuadTreeGetMaxMipFactorPrefix));
+            return true;
+        }
+    }
+
     private static bool TextureQuadTreeWorkThreadPrefix(object p)
     {
         if (!IsActiveAndStreaming())
@@ -1959,15 +2075,19 @@ internal static class MipStreamingFix
                 {
                     float nearHeight = frustum.GetNearHeight();
                     int count = TextureQuadTree._trees.Count;
-                    if (count > 0 && nearHeight > 0f)
+                    if (count > 0 && !float.IsNaN(nearHeight) && !float.IsInfinity(nearHeight) && nearHeight > 1e-4f)
                     {
                         sleepAfterPassMs = Math.Max(TextureQuadTree.ThreadSleepTime, TextureQuadTree.ThreadMinSleepTime);
                         foreach (TextureQuadTree tree2 in TextureQuadTree._trees)
                         {
                             if (TextureQuadTree._terminateToken.IsCancellationRequested)
                                 break;
+                            if (tree2 == null || tree2._results == null)
+                                continue;
 
-                            (float hFactor, float vFactor, float closestDist) = tree2.GetMaxMipFactor(frustum);
+                            (float hFactor, float vFactor, float closestDist) = EvaluateQuadTreeMaxMipFactor(
+                                tree2.root as TextureTreeQuadrant,
+                                frustum);
                             lock (tree2._results)
                             {
                                 if (!tree2._results.TryGetValue(camKey, out TextureQuadTree.ThreadResults? tr))
@@ -1976,10 +2096,16 @@ internal static class MipStreamingFix
                                     tree2._results[camKey] = tr;
                                 }
 
-                                if (hFactor != 0f && vFactor != 0f)
+                                if (hFactor > 0f && vFactor > 0f)
                                 {
                                     float pixH = hFactor * scaleH / nearHeight;
                                     float pixV = vFactor * scaleV / nearHeight;
+                                    if (float.IsNaN(pixH) || float.IsInfinity(pixH) || float.IsNaN(pixV) || float.IsInfinity(pixV))
+                                    {
+                                        tr.requestedMipMapLevel = 100;
+                                        continue;
+                                    }
+
                                     tr.pixelsHBuf = pixH;
                                     tr.pixelsVBuf = pixV;
                                     tr.closestDist = closestDist;
@@ -2035,7 +2161,7 @@ internal static class MipStreamingFix
     private static bool TextureQuadTreeDisposePrefix(TextureQuadTree __instance)
     {
         int mode = _quadTreeWorkerMode;
-        if (mode == 0 && !IsActiveAndStreaming())
+        if (mode == 0 && !IsActiveAndStreaming() && !_hasBuiltMultiLevelQuadTree)
             return true;
 
         try
@@ -2060,6 +2186,7 @@ internal static class MipStreamingFix
 
             if (shouldStopThread)
             {
+                _hasBuiltMultiLevelQuadTree = false;
                 CancellationTokenSource? cts;
                 Thread? worker;
                 lock (QuadTreeUpdateParamsLock)

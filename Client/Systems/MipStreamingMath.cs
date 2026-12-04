@@ -198,6 +198,55 @@ internal static class MipStreamingMath
         if (y1 > maxY) maxY = y1;
     }
 
+    /// <summary>
+    /// Accumulates horizontal/vertical screen-space pixel factors and closest distance for one
+    /// TextureQuadTree decal entry. Fixes two vanilla TextureTreeQuadrant.GetMaxPixelsSizeFactor
+    /// bugs: dividing the accumulated max by uvSpan on every loop iteration (exponential blow-up
+    /// instead of max(acc, (maxSize / dist) / uvSpan)) and dividing by zero on degenerate UV spans.
+    /// </summary>
+    public static void AccumulateDecalPixelsFactor(
+        float dx,
+        float dy,
+        float dz,
+        float maxSize,
+        float uvMinX,
+        float uvMinY,
+        float uvMaxX,
+        float uvMaxY,
+        ref float maxHPixelsFactor,
+        ref float maxVPixelsFactor,
+        ref float closestDist)
+    {
+        if (float.IsNaN(maxSize) || float.IsInfinity(maxSize) || maxSize <= 0f)
+            return;
+
+        float sqrMag = dx * dx + dy * dy + dz * dz;
+        if (float.IsNaN(sqrMag) || float.IsInfinity(sqrMag))
+            return;
+
+        float dist = sqrMag > 0.001f ? (float)Math.Sqrt(sqrMag) : 1f;
+        if (dist < closestDist)
+            closestDist = dist;
+
+        float sizeOverDist = maxSize / dist;
+        float uvW = Math.Abs(uvMaxX - uvMinX);
+        float uvH = Math.Abs(uvMaxY - uvMinY);
+
+        if (!float.IsNaN(uvW) && !float.IsInfinity(uvW) && uvW > 1e-4f)
+        {
+            float h = sizeOverDist / uvW;
+            if (h > maxHPixelsFactor)
+                maxHPixelsFactor = h;
+        }
+
+        if (!float.IsNaN(uvH) && !float.IsInfinity(uvH) && uvH > 1e-4f)
+        {
+            float v = sizeOverDist / uvH;
+            if (v > maxVPixelsFactor)
+                maxVPixelsFactor = v;
+        }
+    }
+
     private static float Clamp(float v, float min, float max)
     {
         if (v < min) return min;

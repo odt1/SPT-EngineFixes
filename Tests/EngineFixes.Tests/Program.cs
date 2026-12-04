@@ -726,8 +726,10 @@ internal static class Program
         CheckM(asmCSharp, "TextureQuadTree", "Insert", 2, new[] { "infosList", "texture" });
         CheckM(asmCSharp, "TextureQuadTree", "SetThreadParams", 4, new[] { "camera", "frustum", "maxScreenHScale", "maxScreenVScale" });
         CheckM(asmCSharp, "TextureQuadTree", "UpdateTextureRequestedMipMapLevel", 0);
+        CheckM(asmCSharp, "TextureQuadTree", "GetMaxMipFactor", 1, new[] { "frustum" });
         CheckM(asmCSharp, "TextureQuadTree", "WorkThread", 1, new[] { "p" });
         CheckM(asmCSharp, "TextureQuadTree", "Dispose", 0);
+        CheckF(asmCSharp, "TextureTreeQuadrant", "_bounds");
         CheckF(asmCSharp, "TextureQuadTree", "_texture");
         CheckF(asmCSharp, "TextureQuadTree", "_results");
         CheckF(asmCSharp, "TextureQuadTree", "_trees");
@@ -937,5 +939,31 @@ internal static class Program
         Assert(init && minX == -12f && maxX == -8f && minY == 18f && maxY == 22f, "first decal rect");
         MipStreamingMath.ExpandBoundsRect(ref init, ref minX, ref minY, ref maxX, ref maxY, 30f, -5f, -6f);
         Assert(init && minX == -12f && maxX == 33f && minY == -8f && maxY == 22f, "union of two decals");
+
+        // 6. Decal quadtree pixel-factor accumulation (fixes vanilla / uvSpan loop blow-up & div0)
+        {
+            float maxH = 0f, maxV = 0f, closest = float.MaxValue;
+            // 10 identical decals with uvSpan = 0.25 at dist = 2m, maxSize = 1m -> factor must stay 2.0 (not 2 * 4^9!)
+            for (int k = 0; k < 10; k++)
+            {
+                MipStreamingMath.AccumulateDecalPixelsFactor(
+                    0f, 0f, 2f, 1f, 0f, 0f, 0.25f, 0.5f,
+                    ref maxH, ref maxV, ref closest);
+            }
+            Assert(Math.Abs(maxH - 2.0f) < 1e-4f, $"no exponential uvW blow-up (got {maxH})");
+            Assert(Math.Abs(maxV - 1.0f) < 1e-4f, $"no exponential uvH blow-up (got {maxV})");
+            Assert(Math.Abs(closest - 2.0f) < 1e-4f, $"closest dist 2.0 (got {closest})");
+
+            // Degenerate zero-UV, negative maxSize, NaN, and near-zero distance (< sqrt(0.001) clamps dist to 1.0)
+            MipStreamingMath.AccumulateDecalPixelsFactor(0f, 0f, 1f, 10f, 0.5f, 0.5f, 0.5f, 0.5f, ref maxH, ref maxV, ref closest);
+            Assert(Math.Abs(maxH - 2.0f) < 1e-4f && Math.Abs(maxV - 1.0f) < 1e-4f, "zero UV span ignored safely");
+
+            MipStreamingMath.AccumulateDecalPixelsFactor(0f, 0f, 0f, -5f, 0f, 0f, 1f, 1f, ref maxH, ref maxV, ref closest);
+            MipStreamingMath.AccumulateDecalPixelsFactor(float.NaN, 0f, 0f, 5f, 0f, 0f, 1f, 1f, ref maxH, ref maxV, ref closest);
+            Assert(Math.Abs(closest - 1.0f) < 1e-4f, $"closest updated to 1.0 from zero-UV decal, unaffected by invalid (got {closest})");
+
+            MipStreamingMath.AccumulateDecalPixelsFactor(0.01f, 0f, 0f, 3f, 0.75f, 0.5f, 0.25f, 0.0f, ref maxH, ref maxV, ref closest);
+            Assert(Math.Abs(maxH - 6.0f) < 1e-4f && Math.Abs(maxV - 6.0f) < 1e-4f, $"inverted UV span + close clamp -> 6.0 (got {maxH}, {maxV})");
+        }
     }
 }
