@@ -29,7 +29,9 @@ namespace EngineFixes.Systems;
 ///    flag Texture.streamingTextureDiscardUnusedMips so Unity caches mips across camera turns.
 /// 2. Modern streaming throughput: keeps streamingMipmapsRenderersPerFrame at 512 by default
 ///    (TextureStreamingManager::UpdateRenderers scales linearly on the Main Thread), raises
-///    gameplay asyncUploadTimeSlice (2 -> 4 ms default), and applies configured buffer/IO counts at startup.
+///    gameplay asyncUploadTimeSlice (2 -> 4 ms default), and auto-manages asyncUploadBufferSize
+///    (32/64/128 MB from system RAM or explicit F12 override) and streamingMipmapsMaxFileIORequests
+///    (1024 auto or explicit F12 override), completely overriding EFT's menu sliders while active.
 /// 3. Protects the local player's active first-person weapon, attachments, and hands at Mip 0 via
 ///    refcounted Texture2D.loadAllMips so inconsistent EFT asset flags/metrics never blur held gear.
 /// 4. Overhauls ItemIconCreator and IconCreatorGraphicsSettings (fixes both vanilla icons and
@@ -132,6 +134,7 @@ internal static class MipStreamingFix
     private static bool _capturedInitialUploadConfig;
     private static int _initialAsyncUploadBufferSize = 16;
     private static int _initialMaxFileIORequests = 1024;
+    private static int _activeTargetUploadBufferMb = 64;
     private static bool _lastObservedStreamingActive;
     private static bool _hasActiveMapBudgets;
     private static Vector4 _activeMapBudgets = new(1024f, 1024f, 1024f, 1024f);
@@ -153,6 +156,7 @@ internal static class MipStreamingFix
         _log = log;
         _appliedStreamingOverrides = false;
         _capturedInitialUploadConfig = false;
+        _activeTargetUploadBufferMb = 64;
         _lastObservedStreamingActive = QualitySettings.streamingMipmapsActive;
         _hasActiveMapBudgets = false;
         _activeSceneLoads = 0;
@@ -301,7 +305,17 @@ internal static class MipStreamingFix
                 AccessTools.Method(typeof(IconCreatorGraphicsSettings), nameof(IconCreatorGraphicsSettings.ResetRequestedMip), new[] { typeof(GameObject) }),
                 nameof(IconGraphicsResetRequestedMipPrefix));
 
-            // 3. Camera StreamingController, OpticCameraManager, and WeaponPreviewCamera sync
+            // 3. Camera StreamingController, OpticCameraManager, WeaponPreviewCamera, and buffer/IO slider intercepts
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(CameraManager), nameof(CameraManager.SetMipStreamingBufferSize), new[] { typeof(int) }),
+                nameof(SetMipStreamingBufferSizePrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(CameraManager), nameof(CameraManager.SetMipStreamingIOCount), new[] { typeof(int) }),
+                nameof(SetMipStreamingIOCountPrefix));
+
             PatchPostfix(
                 harmony,
                 AccessTools.Method(typeof(CameraManager), nameof(CameraManager.method_3), Type.EmptyTypes),
@@ -643,8 +657,8 @@ internal static class MipStreamingFix
         Texture.streamingTextureDiscardUnusedMips = false;
         _appliedStreamingOverrides = true;
 
-        // Reconcile EFT menu buffer/IO sliders and gameplay upload slice whenever no scene preset load is boosting them
-        // (catches TarkovApplication's post-load finally block restoring Unity's boot-time 4 MB buffer in Main Menu/Hideout).
+        // Reconcile auto/override upload buffer, IO queue depth, and gameplay upload slice whenever no scene preset
+        // load is boosting them (catches TarkovApplication's post-load finally block restoring Unity's boot-time 4 MB buffer).
         if (Volatile.Read(ref _activeSceneLoads) <= 0)
             SyncGameplayUploadSettings();
     }
@@ -655,20 +669,17 @@ internal static class MipStreamingFix
         if (QualitySettings.asyncUploadTimeSlice != uploadSlice)
             QualitySettings.asyncUploadTimeSlice = uploadSlice;
 
-        if (Singleton<SettingsManager>.Instantiated)
-        {
-            GraphicsSettingsGroup? group = Singleton<SettingsManager>.Instance?.Graphics?.Settings;
-            if (group != null)
-            {
-                int bufMb = Mathf.Clamp(group.MipStreamingBufferSize.Value, 16, 64);
-                if (QualitySettings.asyncUploadBufferSize != bufMb)
-                    QualitySettings.asyncUploadBufferSize = bufMb;
+        int bufMb = MipStreamingMath.ComputeUploadBufferMb(
+            SystemInfo.systemMemorySize,
+            Settings.MipStreamingUploadBufferMb.Value);
+        _activeTargetUploadBufferMb = bufMb;
+        if (QualitySettings.asyncUploadBufferSize != bufMb)
+            QualitySettings.asyncUploadBufferSize = bufMb;
 
-                int ioCount = Mathf.Clamp(group.MipStreamingIOCount.Value, 256, 4096);
-                if (QualitySettings.streamingMipmapsMaxFileIORequests != ioCount)
-                    QualitySettings.streamingMipmapsMaxFileIORequests = ioCount;
-            }
-        }
+        int ioCount = MipStreamingMath.ComputeMaxFileIoRequests(
+            Settings.MipStreamingMaxIoRequests.Value);
+        if (QualitySettings.streamingMipmapsMaxFileIORequests != ioCount)
+            QualitySettings.streamingMipmapsMaxFileIORequests = ioCount;
     }
 
     private static void ApplyModernStreamingSettings(bool forceLog)
@@ -711,10 +722,20 @@ internal static class MipStreamingFix
             }
 
             QualitySettings.streamingMipmapsRenderersPerFrame = VanillaRenderersPerFrame;
+            _activeTargetUploadBufferMb = 64;
             if (Volatile.Read(ref _activeSceneLoads) <= 0)
             {
                 QualitySettings.asyncUploadTimeSlice = VanillaAsyncUploadTimeSliceMs;
-                if (_capturedInitialUploadConfig && !CameraManager.Exist)
+                if (CameraManager.Exist && Singleton<SettingsManager>.Instantiated)
+                {
+                    GraphicsSettingsGroup? group = Singleton<SettingsManager>.Instance?.Graphics?.Settings;
+                    if (group != null)
+                    {
+                        QualitySettings.asyncUploadBufferSize = group.MipStreamingBufferSize.Value;
+                        QualitySettings.streamingMipmapsMaxFileIORequests = group.MipStreamingIOCount.Value;
+                    }
+                }
+                else if (_capturedInitialUploadConfig)
                 {
                     QualitySettings.asyncUploadBufferSize = _initialAsyncUploadBufferSize;
                     QualitySettings.streamingMipmapsMaxFileIORequests = _initialMaxFileIORequests;
@@ -1305,6 +1326,42 @@ internal static class MipStreamingFix
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.FixMipStreaming, ex, nameof(SdModeRevertPostfix));
+        }
+    }
+
+    private static bool SetMipStreamingBufferSizePrefix()
+    {
+        try
+        {
+            if (!IsActiveAndStreaming())
+                return true;
+
+            if (Volatile.Read(ref _activeSceneLoads) <= 0)
+                SyncGameplayUploadSettings();
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixMipStreaming, ex, nameof(SetMipStreamingBufferSizePrefix));
+            return true;
+        }
+    }
+
+    private static bool SetMipStreamingIOCountPrefix()
+    {
+        try
+        {
+            if (!IsActiveAndStreaming())
+                return true;
+
+            if (Volatile.Read(ref _activeSceneLoads) <= 0)
+                SyncGameplayUploadSettings();
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixMipStreaming, ex, nameof(SetMipStreamingIOCountPrefix));
+            return true;
         }
     }
 

@@ -14,6 +14,13 @@ internal static class MipStreamingMath
     public const float NonStreamingHeadroomMb = 1024f;
     public const float MaxVramCeilingFraction = 0.80f;
 
+    public const int MinUploadBufferMb = 16;
+    public const int MaxUploadBufferMb = 512;
+    public const int AutoUploadBufferFallbackMb = 64;
+    public const int MinMaxFileIoRequests = 256;
+    public const int MaxMaxFileIoRequests = 4096;
+    public const int AutoMaxFileIoRequests = 1024;
+
     /// <summary>
     /// Computes a VRAM-aware Unity Texture2D streaming budget in MB.
     /// Unity's QualitySettings.streamingMipmapsMemoryBudget counts BOTH nonStreamingTextureMemory
@@ -67,6 +74,38 @@ internal static class MipStreamingMath
             target = ceiling;
 
         return Clamp(target, MinBudgetMb, MaxBudgetMb);
+    }
+
+    /// <summary>
+    /// Computes QualitySettings.asyncUploadBufferSize (CPU RAM staging ring buffer in MB),
+    /// completely overriding EFT's 16-64 MB menu slider while MipStreamingFix is active.
+    /// Auto (0) scales from usable system RAM (with headroom below exact powers of two):
+    /// <14 GB -> 32 MB, 14-27.9 GB (16 GB systems) -> 64 MB, >=28 GB (32+ GB systems) -> 128 MB.
+    /// </summary>
+    public static int ComputeUploadBufferMb(int systemRamMb, int explicitBufferMb)
+    {
+        if (explicitBufferMb > 0)
+            return Clamp(explicitBufferMb, MinUploadBufferMb, MaxUploadBufferMb);
+
+        if (systemRamMb <= 0)
+            return AutoUploadBufferFallbackMb;
+        if (systemRamMb >= 28672)
+            return 128;
+        if (systemRamMb >= 14336)
+            return 64;
+        return 32;
+    }
+
+    /// <summary>
+    /// Computes QualitySettings.streamingMipmapsMaxFileIORequests, completely overriding EFT's
+    /// 256-1024 disk usage intensity slider while MipStreamingFix is active. Auto (0) uses 1024.
+    /// </summary>
+    public static int ComputeMaxFileIoRequests(int explicitIoRequests)
+    {
+        if (explicitIoRequests > 0)
+            return Clamp(explicitIoRequests, MinMaxFileIoRequests, MaxMaxFileIoRequests);
+
+        return AutoMaxFileIoRequests;
     }
 
     /// <summary>

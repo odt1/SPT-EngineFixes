@@ -49,6 +49,8 @@ internal static class Settings
     public static ConfigEntry<int> MipStreamingMemoryBudgetMb = null!;
     public static ConfigEntry<int> MipStreamingRenderersPerFrame = null!;
     public static ConfigEntry<int> MipStreamingUploadTimeSliceMs = null!;
+    public static ConfigEntry<int> MipStreamingUploadBufferMb = null!;
+    public static ConfigEntry<int> MipStreamingMaxIoRequests = null!;
     public static ConfigEntry<bool> ProtectFirstPersonWeaponMips = null!;
     public static ConfigEntry<float> OpticCameraMipBiasOffset = null!;
     public static ConfigEntry<bool> SortOpaqueByMaterial = null!;
@@ -256,15 +258,25 @@ internal static class Settings
             "QualitySettings.asyncUploadTimeSlice during gameplay (vanilla default 2 ms). Higher values upload streamed mips faster on modern SSDs and GPUs.",
             60, new AcceptableValueRange<int>(2, 16));
 
+        MipStreamingUploadBufferMb = BindAdvanced(config, SectionRendering,
+            "MipStreaming async upload buffer (MB, 0 for auto)", 0,
+            "QualitySettings.asyncUploadBufferSize in MB (completely overrides EFT's 16-64 MB menu slider while active). Leave at 0 to auto-scale from system RAM (32 MB <16 GB, 64 MB 16-31 GB, 128 MB 32+ GB; doubled temporarily during scene loads).",
+            59, new AcceptableValueRange<int>(0, 512));
+
+        MipStreamingMaxIoRequests = BindAdvanced(config, SectionRendering,
+            "MipStreaming max file IO requests (0 for auto)", 0,
+            "QualitySettings.streamingMipmapsMaxFileIORequests (completely overrides EFT's 256-1024 disk usage intensity slider while active). Leave at 0 for auto (1024, Unity default).",
+            58, new AcceptableValueRange<int>(0, 4096));
+
         ProtectFirstPersonWeaponMips = BindAdvanced(config, SectionRendering,
             "Keep first-person weapon and hands at Mip 0", true,
             "Pins streaming textures on the local player active held weapon, attachments, and first-person hands at Mip 0 via refcounted loadAllMips so inconsistent asset flags and metrics never blur held gear.",
-            59);
+            57);
 
         OpticCameraMipBiasOffset = BindAdvanced(config, SectionRendering,
             "Optic camera MipStreaming bias offset", 0.0f,
             "Additional StreamingController.streamingMipmapBias offset applied to the PiP OpticCamera (positive values reduce scoped VRAM spikes, 0 keeps native sharpness).",
-            58, new AcceptableValueRange<float>(-1.0f, 2.0f));
+            56, new AcceptableValueRange<float>(-1.0f, 2.0f));
 
         SortOpaqueByMaterial = BindAdvanced(config, SectionRendering,
             "Sort opaque level geometry by material", true,

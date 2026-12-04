@@ -705,6 +705,8 @@ internal static class Program
         CheckM(asmCSharp, "EFT.SDModeController", "ApplySDModeSettings", 0);
         CheckM(asmCSharp, "EFT.SDModeController", "RevertSDModeSettings", 0);
         CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "IncreaseStreamingMipMapBias", 1);
+        CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "SetMipStreamingBufferSize", 1);
+        CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "SetMipStreamingIOCount", 1);
         CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "method_3", 0);
         CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "_streamingController");
         CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "_sSAA");
@@ -965,5 +967,23 @@ internal static class Program
             MipStreamingMath.AccumulateDecalPixelsFactor(0.01f, 0f, 0f, 3f, 0.75f, 0.5f, 0.25f, 0.0f, ref maxH, ref maxV, ref closest);
             Assert(Math.Abs(maxH - 6.0f) < 1e-4f && Math.Abs(maxV - 6.0f) < 1e-4f, $"inverted UV span + close clamp -> 6.0 (got {maxH}, {maxV})");
         }
+
+        // 7. Upload buffer size (RAM-scaled auto + explicit override) and max file IO requests
+        Assert(MipStreamingMath.ComputeUploadBufferMb(8192, 0) == 32, "8 GB RAM auto -> 32 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(12288, 0) == 32, "12 GB RAM auto -> 32 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(16100, 0) == 64, "16 GB usable RAM auto -> 64 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(24576, 0) == 64, "24 GB RAM auto -> 64 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(32512, 0) == 128, "32 GB usable RAM auto -> 128 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 0) == 128, "64 GB usable RAM auto -> 128 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(0, 0) == MipStreamingMath.AutoUploadBufferFallbackMb, "unknown RAM fallback -> 64 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 32) == 32, "explicit 32 MB overrides 64 GB auto");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 4) == MipStreamingMath.MinUploadBufferMb, "explicit min clamp -> 16 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 9999) == MipStreamingMath.MaxUploadBufferMb, "explicit max clamp -> 512 MB");
+
+        Assert(MipStreamingMath.ComputeMaxFileIoRequests(0) == MipStreamingMath.AutoMaxFileIoRequests, "auto IO -> 1024");
+        Assert(MipStreamingMath.ComputeMaxFileIoRequests(-10) == MipStreamingMath.AutoMaxFileIoRequests, "neg IO -> 1024");
+        Assert(MipStreamingMath.ComputeMaxFileIoRequests(512) == 512, "explicit 512 overrides auto 1024");
+        Assert(MipStreamingMath.ComputeMaxFileIoRequests(64) == MipStreamingMath.MinMaxFileIoRequests, "explicit min clamp -> 256");
+        Assert(MipStreamingMath.ComputeMaxFileIoRequests(99999) == MipStreamingMath.MaxMaxFileIoRequests, "explicit max clamp -> 4096");
     }
 }
