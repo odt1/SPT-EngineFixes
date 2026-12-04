@@ -1,36 +1,123 @@
 # SPT-EngineFixes
 
+<p align="center">
+  <img src="media/logo.jpg" alt="EngineFixes" width="400">
+</p>
+
 Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1.6 (`EscapeFromTushonka.exe`).
 
 **EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
 
-## Select highlights that were fixed, buckle up
+## Select highlights that were fixed, buckle up:
 
 - Brute-forcing ~200,000 shadow-casting objects every call in the game's `MainThread` to draw a table in an apartment 2 km away from you is *quite* a creative decision from a realism standpoint, but I'm just a casual, what do I know. You needed to scan only 149 btw.
 - You thought that your bleeding-edge CPU with AVX2/SSE2 instructions would help you get more out of Tushonka? Well, *now* it will.
-- Some *unnamed-game-company* didn't work around managing the BTR driver's intrusive thoughts about jumping over literally every fence in the whole digital world every frame. Now he is properly medicated. (And your own PMC also stopped firing 41 raycasts per frame into completely flat ground just to verify it isn't a vaultable fence.)
+- Some *unnamed-game-company* didn't bother managing the BTR driver's intrusive thoughts about jumping over literally every fence in the whole digital world every frame. Now he is properly medicated. (And your own PMC also stopped firing 41 raycasts per frame into completely flat ground just to verify it isn't a vaultable fence.)
 - The garbage collector was slamming the emergency brakes across your entire CPU every single time a piece of data moved millions of times a second, just to put a sticky note on it saying "check this later" - even when the sticky note was already there. Taught it how to read.
 - The sun in Tushonka is a true tryhard - it forced the engine to re-paint 68,478 distant shadows onto a massive 4K canvas every minute on an infinite loop. While remaining stationary. Gave it a calendar and told it to take a nap.
-- Every time a thread waited on a Unity job, it ran `strlen` + `BootConfig` lookup + `sscanf` + `double` division inside the job-wait spin loop on every single wait (~4–8% of the `MainThread`) looking for a `"job-system-wait-spin-time-ns"` value. The value was never there.
+- Every time a thread waited on a Unity job, it ran `strlen` + `boot.config` lookup + `sscanf` + `double` division inside the job-wait spin loop on every single wait (~4-8% of the `MainThread`) looking for a `"job-system-wait-spin-time-ns"` value. The value was never there.
 - Bots are very heavy to run in Tushonka!!1! True, especially when they bash their dumb invisible heads against world origin `(0, 0, 0)` every frame saturating the physics loop.
 - Every single spent shell casing bouncing around in a scav shootout 180 meters away was still simulating full raycast bounce physics so it could authentically ricochet off a curb. Realism.
 - Even 20 minutes deep into a raid, the hidden background videos were still silently decoding the entire time, just in case you missed the main-menu vibes. Pause was issued.
-- Compiling Linux from scratch was stopped every time when opening a trader or clicking around your stash. There was an O(N²) lister, just saying. 
+- Stopped compiling Linux from scratch every time you open a trader or click around your stash. There was an O(N²) listener, just saying.
 - Every single frame, your PMC was allocating fresh memory just to check whether an underbarrel grenade launcher had magically sprouted onto your rifle since the last frame. Spoiler: it hadn't.
-- Unity was running heavy square-root math across 125,000 props on Streets to calculate exact camera distances - including marked invisible. Banned trigonometry for ghosts.
-- The HUD acted as a bipolar interior designer: 80% of the time, it forced Unity to tear down the entire UI and re-measure every pixel on your screen-only to put every icon back in the exact same spot... 4-byte fix.
-- Full-screen bleeding, death fade, heat distortion, and grayscale post-FX shaders happily kept running even when you were healthy, alive, and not standing in fire. Made them not.
+- Unity was running heavy square-root math across 125,000 props on Streets to calculate exact camera distances - including ones marked invisible. Banned trigonometry for ghosts.
+- The HUD acted as an OCD interior designer: 80% of the time, it forced Unity to tear down the entire UI and re-measure every pixel on your screen - only to put every icon back in the exact same spot... 4-byte fix.
+- Bleeding, death fade, heat distortion, and grayscale full-screen post-FX shaders happily kept running even when you were healthy, alive, and not standing in fire. Made them not.
 - Thermal scopes flipped volumetric lighting off - except the volumetric renderer forgot to check the switch, ran the entire depth downsample and light pass anyway, and threw the result in the trash.
 - Apparently, texture streaming in Tushonka was configured by flipping a coin on every single rifle part. AND thanks to a native Unity bug, if a scav 150 meters away happens to be holding the same optic as the one pressed literally against your eyeball, the engine overwrites your gun's distance with his - deciding "oh cool, this scope is a block and a half away, delete its textures first." *Tactical wireless texture theft.*
-- On top of that, turning on `MipStreaming` left a Unity debug flag switched on that threw textures out of VRAM the second you turned your head, gave modern GPUs a 2016-era 1 GB budget, and blurred weapon icons and inspect previews every time an icon refreshed. *Next-gen photorealism.* Fixed the whole stack (including the Unity engine bug). In short - you can now actually **play with High textures ON** and not explode your PC. 
+- On top of that, turning on `MipStreaming` left a Unity debug flag switched on that threw textures out of VRAM the second you turned your head, gave modern GPUs a 2016-era 1 GB budget, and blurred weapon icons and inspect previews every time an icon refreshed. *Next-gen photorealism.* Fixed and modernized the whole stack (including the Unity engine bug). In short - you can now actually play with **High textures ON and MipStreaming** and not explode your PC. (The game's own `MIP Streaming` checkbox in Graphics settings stays the master switch - turn it ON in-game for the ~5-6 GB VRAM savings, and EngineFixes handles the budget, staging buffer, and disk queue automatically.)
 - Before drawing a frame, Unity checked whether every light in the map had moved - and then re-checked three more times in the exact same frame, just in case a bolted-down streetlamp decided to go for a walk in the last 0.002 milliseconds.
 - And the best part? The moment you look through a scope, the game proudly ran that *exact same* 200,000-object shadow scan mentioned above *twice* per frame. For **extra** realism.
+
+<details>
+<summary><strong>Boring and serious complete list of changes:</strong></summary>
+
+### 1. Engine Core Optimizations (CPU)
+
+Low-level speedups inside the game's core engine binaries (`UnityPlayer.dll` and `mono-2.0-bdwgc.dll`) using modern CPU vector instructions (AVX2/SSE2). Exact build hashes and target bytes are verified before patching; anything that does not match is safely skipped with zero visual or gameplay changes.
+
+- **Speed up script memory tracking**: Checks whether a memory region is already marked for cleanup before taking a CPU-wide lock, and removes dead checks that never trigger in this engine build.
+- **Skip unused script thread checks**: Returns immediately from four empty thread-pausing checkpoint stubs for a mode this Windows engine build does not use.
+- **Speed up engine visibility and AI obstacle loops**: Vectorizes visibility scans, removes thread locks on animation script checks, reads light counts directly, and fast-skips stationary AI pathing obstacles while moving doors and obstacles still update immediately.
+- **Speed up object detail distance math**: Uses AVX2/SSE2 vector math to skip hidden object groups in bulk and avoids slow square-root distance calculations across tens of thousands of props while producing the exact same detail levels.
+- **Speed up material and shader lookups**: Searches material property lists 8 at a time with AVX2/SSE2 and removes CPU memory-forwarding stalls across rendering and background worker threads.
+- **Speed up active light scanning**: Scans map lights 4 at a time and eliminates three redundant per-frame light position checks.
+- **Stop unnecessary HUD layout rebuilds**: Checks whether a UI element actually moved before marking it for redraw (~80% of HUD updates) and deduplicates redundant multi-pass canvas layout work.
+- **Cache engine thread wait timer & job worker threads**: Reads the job-wait spin duration once at startup instead of re-reading and parsing `boot.config` on every wait (burning 4-8% of main CPU thread time). Exposes live-tunable spin time (default `-1` = `500 us`) and background job worker thread count (`0` = game default).
+
+### 2. Visibility, Lighting, and Shadows (CPU + GPU)
+
+Skips wasted work on off-screen, hidden, and out-of-range props, lights, and shadows while keeping nearby visuals, visible shadows, and zoomed scopes intact.
+
+- **Skip detail updates for distant and off-screen objects**: Partitions static map objects into a grid and skips per-frame detail math for objects behind you or far past view/shadow range while preserving visible shadows and zoomed scope views.
+- **Speed up visibility and light range checks**: Rewrites the internal visibility manager to process only objects whose state actually changed and spreads distant light range checks cleanly across frames.
+- **Speed up map light and lamp updates**: Replaces slow per-frame scanning of every map light and breakable lamp with compact fast lists that skip unchanged lights.
+- **Skip out-of-range hidden shadow meshes**: Disables invisible shadow-only helper meshes while outside your Shadows Visibility distance (or on unused layers) and re-enables them smoothly before you get close, plus an optional tiny shadow-helper cutoff (default `0.5 m`; set `0` for 100% vanilla clutter shadows).
+- **Pause distant terrain shadow redraws when still**: Pauses the continuous ~68,000-object 4K distant horizon shadow rebuild loop once warmup completes until you move far enough (default `120 m`) or the sun moves enough (default `1.0 deg`).
+
+### 3. Graphics, Textures, and Raid Fixes (CPU + GPU + VRAM)
+
+Lossless graphics bug fixes, wasted GPU pass skips, memory leak fixes, and a complete Texture MipStreaming overhaul.
+
+- **Fix and modernize Texture MipStreaming**: Strictly honors the game's own `MIP Streaming` checkbox in Graphics settings (completely dormant when OFF). Replaces tiny 1-3.8 GB hardcoded map budgets with VRAM-aware auto sizing (default `55%` VRAM, floored above non-streaming textures + 1 GB headroom, capped at `80%`), stops discarding cached textures on head turns, fixes the native Unity engine bug where distant bots overwrote your held weapon's texture priority, pins your held weapon/attachments/hands at full detail, fixes blurry item icons and Inspect window pops, fixes upscaler mip bias with an optional scope sharpness offset, fixes decal quadtree crashes and leaks, and automatically manages the RAM staging buffer (`32/64/128 MB` by system RAM) and disk read queue (`1024`) with `0 = Auto` overrides in F12. Saves ~5-6 GB VRAM on Streets with High textures.
+- **Pause hidden main-menu background videos in raid**: Pauses hidden animated main-menu video players while you are in raid and resumes them when returning to menu.
+- **Skip off-screen ambient lighting and fix raid leaks**: Skips ambient lighting setup on non-drawing cameras, fixes bot visual reference leaks, cleans up stale spawn delay timers, and puts landed airdrop physics bodies to sleep.
+- **Skip inactive screen effects and finished shadow blends**: Skips fullscreen post-processing passes (bleeding overlay, death fade, grayscale, heat distortion) while their intensity is zero, and stops sampling two distant shadow maps once a transition finishes.
+- **Skip unused light beams and fix scope lighting textures**: Skips volumetric light passes when turned off (such as in thermal scopes) or when zero light beams intersect your view, and stops scope cameras from allocating unused textures or destroying shared ones.
+- **Group solid world geometry by material**: Orders solid world draws by material/shader on the main raid camera to reduce CPU render-state switching overhead.
+- **Disable shadows on other characters' muzzle flashes**: Keeps muzzle flash glow and light illumination intact while disabling real-time shadows cast by bots' and other characters' gunfire (your own gun is untouched).
+- **Cache sky cloud drawing commands**: Reuses sky-cloud camera command lookups instead of searching every frame, refreshing automatically when resolution or graphics quality changes.
+
+### 4. Physics and Movement (CPU)
+
+Collision search improvements, vaulting bug fixes, combat physics trims, and an opt-in raid physics cap.
+
+- **Use finer map collision grid**: Divides the map's collision search area into a finer `16x16` grid on raid load so bullets, bots, and movement test far fewer unrelated nearby shapes with identical hit registration.
+- **Skip unused collision trigger checks**: Disables unused physics trigger overlap checks between hit-collider layers, automatically detecting any installed mod that listens to physics triggers and disabling itself safely if needed.
+- **Fix excessive vaulting obstacle scans**: Stops AI bots from running player auto-vault scans, eliminates ~41 wasted flat-ground obstacle scans per frame, stops scanning while airborne/prone/standing still, fixes a stuck vault key after Alt-Tab, and limits auto-vault scans to `20 Hz` (configurable). Automatically yields if `BetterClimbing` is installed.
+- **Fix dead bot colliders, laser spam, and BTR physics**: Ignores disabled bot collision shapes parked at world origin `(0, 0, 0)`, limits spent shell casing ground-bounce physics to `25 m` (configurable, `0` = vanilla), caches laser lookups and throttles distant non-local lasers, and reduces out-of-view BTR ground-height checks.
+- **Cap raid physics simulation at 60 Hz** *(opt-in, OFF by default)*: Holds raid physics at a steady 60 steps/sec whenever FPS is above 60 instead of stepping every rendered frame, passing straight through below 60 FPS.
+
+### 5. Memory and Stutter Reduction (CPU + RAM + Frame Pacing)
+
+Cuts per-frame throwaway memory and provides optional mid-raid garbage collection control.
+
+- **Keep GC paused during raids (high-RAM PCs)** *(opt-in, OFF by default)*: Keeps automatic garbage collection paused during raids to eliminate mid-firefight GC stutters on 32 GB+ RAM PCs, protected by a built-in RAM check, a RAM-growth safety valve (default `4 GB`), and optional capped `20 ms` incremental cleanup slices when opening inventory (default `512 MB` min growth, `45 s` cooldown). Always restores normal GC on raid exit.
+- **Reuse encrypted network connection buffers**: Reuses 16 KB HTTPS buffers in place when talking to the local SPT server instead of allocating fresh ones on every request.
+- **Reuse empty mod overlay layout memory**: Resets and reuses untouched empty `OnGUI` layout groups in place to reduce continuous per-frame memory churn from installed mods.
+- **Remove redundant per-frame memory allocations**: Eliminates small per-frame throwaway objects (underbarrel grenade launcher checks, empty string checks, ambient shadow helpers, Hideout/world ticks).
+
+### 6. Menu and UI Performance (Menu/UI CPU)
+
+Cuts max menu freezes by over 55% and drops menu memory churn by ~50-80%.
+
+- **Speed up item ID parsing and trader category checks**: Replaces allocating 24-character hex parsing with a zero-allocation reader and an instant lookup table for trader categories.
+- **Speed up loading item data from server**: Caches item property layouts and reuses JSON data readers safely per thread when loading stash, traders, and flea market results.
+- **Fix wishlist slowdown when browsing many items**: Replaces the quadratic listener chain that froze large stashes and traders with a fast direct list.
+- **Speed up item category and handbook lookups**: Walks parent Handbook categories with zero throwaway memory and caches non-matching lookups.
+- **Speed up stash, flea, and trader filter tabs**: Caches type checks, indexes Handbook filter tabs for instant lookup, and skips redundant button refreshes.
+- **Skip redundant trader and wishlist icon redraws**: Checks whether text, icon size, transparency, or visibility actually changed before rewriting it, and combines multi-pass visibility checks into one pass.
+- **Speed up bag and rig size calculations**: Reuses a single scratch list with direct slot checks when hovering or dragging modded weapons, rigs, and foldable stocks.
+- **Speed up UI event listeners in menus**: Upgrades five high-churn menu notifications (examine, selection, closing, screen resize, and general bindings) from slow list-copying chains to fast direct lists.
+
+### 7. Troubleshooting and Benchmarks
+
+- **Disable all fixes (A/B test)**: Live-disables every optimization (except pausing hidden menu videos) and restores vanilla engine code and settings for instant ON vs OFF FPS comparison or troubleshooting. Always resets to OFF on game restart.
+- **Write detailed startup diagnostics to log**: Writes native patch addresses, build verification hashes, and MipStreaming budget details to `BepInEx/LogOutput.log` for bug reports.
+
+</details>
 
 > Want the full list of fixes, x86-64 code caves, safety guarantees, benchmarks, and build instructions? Head over to [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
 ## Credits
 
-Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with *a ton* of custom measured new patches and fixes bolted on top.
+Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with *a ton* of custom new features and fixes bolted on top.
+
+## Disclaimer!
+
+> [!WARNING]
+> This is a highly experimental deep RE autopsy performed live on this running ~~mess of an~~ engine with extreme code modifications and some assembly sprinkled on top. And while I tried to make it safe, test and optimize it to the best of my ability and *my* specific configuration, **IT IS EXPECTED** that some things might break for one reason or the other. Hit that issue button if it happens. Try changing settings in `F12` menu, they are there for a reason. Run [Telemetry](https://github.com/odt1/SPT-Telemetry) alongside (it's *extremely* light) and attach a 60-second last recording report with `F10` + your logs. Thank you, we are besties now <3
 
 ## Installation
 
@@ -42,15 +129,15 @@ Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mo
 
 Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak things live without restarting:
 
-- **Standard view** keeps it clean: one master switch per optimization category plus the handful of high-impact knobs you might actually care about (`Job worker threads`, opt-in `Cap raid physics simulation at 60 Hz`, opt-in `Keep GC paused during raids (high-RAM PCs)`, and `Disable all fixes (A/B test)` so you can toggle the entire mod off mid-raid and watch your FPS tank in real time).
-- **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 63 individual fix toggles and tuning sliders if you like tinkering.
+- **Standard view** keeps it clean: one master switch per optimization category plus the handful of high-impact knobs you might actually care about (`Job worker threads (0 for game default)`, `Fix and modernize Texture MipStreaming`, opt-in `Cap raid physics simulation at 60 Hz`, opt-in `Keep GC paused during raids (high-RAM PCs)`, and `Disable all fixes (A/B test)` so you can toggle the entire mod off mid-raid and watch your FPS tank in real time).
+- **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 65 settings, individual fix toggles, and tuning sliders if you like tinkering.
 
 > **High-RAM tip (32 GB+)**: Enabling `Keep GC paused during raids` eliminates mid-firefight garbage collection stutters completely. It comes with an automatic heap-growth safety valve (default `4 GB`) and bounded `20 ms` incremental cleanup slices when you open your inventory, so your RAM never runs away.
 
 ## Compatibility
 
 - **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`. Apparently with no zooming bots issues.
-- **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist). Also yields vaulting automatically if `BetterClimbing` is installed, and pairs with `SPT-Dynamic-External-Resolution` (DERP) for scope-in / PiP rendering.
+- **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist).
 - **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
 
 ## Technical Details & Benchmarks
