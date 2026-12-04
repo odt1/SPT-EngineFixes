@@ -2,7 +2,7 @@
 
 Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1.6 (`EscapeFromTushonka.exe`).
 
-**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (`135 -> 198` on *Streets* without bots on my rig), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry).
+**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry).
 
 ## Select highlights that were fixed, buckle up
 
@@ -14,12 +14,15 @@ Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1
 - Every time a thread waited on a Unity job, it ran `strlen` + `BootConfig` lookup + `sscanf` + `double` division inside the job-wait spin loop on every single wait (~4–8% of the `MainThread`) looking for a `"job-system-wait-spin-time-ns"` value. The value was never there.
 - Bots are very heavy to run in Tushonka!!1! True, especially when they bash their dumb invisible heads against world origin `(0, 0, 0)` every frame saturating the physics loop.
 - Every single spent shell casing bouncing around in a scav shootout 180 meters away was still simulating full raycast bounce physics so it could authentically ricochet off a curb. Realism.
-- Even 20 minutes deep into a raid, the hidden background videos were still silently decoding the entire time, just in case you missed the main-menu vibes. Pause was pressed.
-- Compiling Linux from scratch was stopped every time when opening a trader or clicking around your stash.
+- Even 20 minutes deep into a raid, the hidden background videos were still silently decoding the entire time, just in case you missed the main-menu vibes. Pause was issued.
+- Compiling Linux from scratch was stopped every time when opening a trader or clicking around your stash. There was an O(N²) lister, just saying. 
 - Every single frame, your PMC was allocating fresh memory just to check whether an underbarrel grenade launcher had magically sprouted onto your rifle since the last frame. Spoiler: it hadn't.
+- Unity was running heavy square-root math across 125,000 props on Streets to calculate exact camera distances - including marked invisible. Banned trigonometry for ghosts.
 - The HUD acted as a bipolar interior designer: 80% of the time, it forced Unity to tear down the entire UI and re-measure every pixel on your screen-only to put every icon back in the exact same spot... 4-byte fix.
 - Full-screen bleeding, death fade, heat distortion, and grayscale post-FX shaders happily kept running even when you were healthy, alive, and not standing in fire. Made them not.
+- When you aimed through a thermal scope, `ThermalVision` flipped volumetric lighting OFF - except the volumetric renderer forgot to check the switch, ran the entire depth downsample and light pass anyway, and threw the result in the trash. Even when zero volumetric lights were anywhere on screen, it still ran full blur/upsample passes on empty black buffers, while the scope camera also blew away its own shared render textures and allocated full-screen ones instead. Fixed all four.
 - Before drawing a frame, Unity checked whether every light in the map had moved - and then re-checked three more times in the exact same frame, just in case a bolted-down streetlamp decided to go for a walk in the last 0.002 milliseconds.
+- Every single frame, Unity walked thousands of bolted-down `NavMeshObstacle` props across the map doing transform math for `CrowdManager` agents that don't even exist in Tushonka. Now clean stationary obstacles fly past in a prefetched fast-skip loop while moving doors and carving stay untouched.
 - And the best part? The moment you look through a scope, the game proudly ran that *exact same* 200,000-object shadow scan mentioned above *twice* per frame. For **extra** realism.
 
 
@@ -27,7 +30,7 @@ Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1
 
 ## Credits
 
-Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (thank you **morphox**!) and cleanly re-implemented from binary/decomp ground truth.
+Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth.
 
 ## Installation
 
@@ -40,13 +43,13 @@ Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mo
 Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak things live without restarting:
 
 - **Standard view** keeps it clean: one master switch per optimization category plus the handful of high-impact knobs you might actually care about (`Job worker threads`, opt-in `Cap raid physics simulation at 60 Hz`, opt-in `Keep GC paused during raids (high-RAM PCs)`, and `Disable all fixes (A/B test)` so you can toggle the entire mod off mid-raid and watch your FPS tank in real time).
-- **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 55 individual fix toggles and tuning sliders if you like tinkering.
+- **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 56 individual fix toggles and tuning sliders if you like tinkering.
 
 > **High-RAM tip (32 GB+)**: Enabling `Keep GC paused during raids` eliminates mid-firefight garbage collection stutters completely. It comes with an automatic heap-growth safety valve (default `4 GB`) and bounded `20 ms` incremental cleanup slices when you open your inventory, so your RAM never runs away.
 
 ## Compatibility
 
-- **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`.
+- **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`. (With no zooming bots issues).
 - **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist). Also yields vaulting automatically if `BetterClimbing` is installed, and pairs with `SPT-Dynamic-External-Resolution` (DERP) for scope-in / PiP rendering.
 - **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
 
