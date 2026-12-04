@@ -8,7 +8,7 @@ namespace EngineFixes.Core;
 /// <summary>
 /// Clean-room in-memory PE IMAGE_DEBUG_DIRECTORY (CodeView RSDS) verifier.
 /// Reads directly from the mapped module image via GetModuleHandleW with explicit SizeOfImage
-/// bounds checking — zero disk I/O and zero LOH byte-array allocations.
+/// bounds checking - zero disk I/O and zero LOH byte-array allocations.
 /// </summary>
 internal static class BuildVerifier
 {

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks MonoRuntimePatches.GcDirty: its GcDirtyOriginal matches mono-2.0-bdwgc.dll at RVA 0x4E5490,
 # its GcDirtyPatched matches the assembled 25-byte read-before-CAS fast path, and the replacement
-# executes cleanly on a fake GC_dirty_inner targeting a 32768-word dirty bitmap — both in a
+# executes cleanly on a fake GC_dirty_inner targeting a 32768-word dirty bitmap - both in a
 # single-thread exhaustive 64-bit check and an 8-thread concurrent stress test with periodic
 # stop-the-world bitmap resets. Works on Windows MSYS2 UCRT64 and Linux x86-64 (needs as, objcopy,
 # nm, gcc, python3/python).

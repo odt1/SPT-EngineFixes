@@ -5,7 +5,7 @@
 # Stock mono_gc_wbarrier_set_field builds a stack frame, reads Win32 TLS via gs:[0x30] to look up
 # MonoThreadInfo*, checks mono_threads_suspend_policy_hidden_dont_modify (RVA 0xA15FC0) twice
 # (always 1 = PREEMPTIVE on Unity Mono), stores *field_ptr = value, checks GC_incremental
-# (RVA 0x74DCA4), and calls GC_dirty_inner(field_ptr) unconditionally — even when value == NULL
+# (RVA 0x74DCA4), and calls GC_dirty_inner(field_ptr) unconditionally - even when value == NULL
 # (e.g. Unity icall ScriptingObjectPtr glue) or the 4 KB page's dirty bit is already set.
 #
 # In-place replacement at RVA 0x1C5560..0x1C55CA (107 bytes, zero incoming branches from >= 0x1C55CB):

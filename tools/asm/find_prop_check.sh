@@ -77,7 +77,7 @@ cat > "$t/harness.S" <<'EOF'
 # regs_out layout (34 qwords = 272 bytes):
 #   [0..7]  : rbx, rbp, rsi, rdi, r12, r13, r14, r15
 #   [8]     : rsp delta (must be 0)
-#   [9]     : rdx after call (must equal sign/zero-ext nameId in edx — LTCG preservation)
+#   [9]     : rdx after call (must equal sign/zero-ext nameId in edx - LTCG preservation)
 #   [10..13]: xmm0 (lo, hi), xmm1 (lo, hi) (LTCG preservation, e.g. UI::Canvas::BatchRequiresClipping)
 #   [14..33]: xmm6..xmm15 (lo, hi each, Win64 non-volatile)
 .globl call_fp

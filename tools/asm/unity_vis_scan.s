@@ -26,7 +26,7 @@
     .text
 
 # ---------------------------------------------------------------------------
-# SSE2 variant (16 bytes per iteration) — baseline x86-64, no CPUID needed
+# SSE2 variant (16 bytes per iteration) - baseline x86-64, no CPUID needed
 # ---------------------------------------------------------------------------
     .globl ef_vis_scan_sse2
     .globl ef_vis_scan_sse2_exit_slot
@@ -117,7 +117,7 @@ ef_vis_scan_sse2_exit_slot:
 ef_vis_scan_sse2_end:
 
 # ---------------------------------------------------------------------------
-# AVX2 variant (32 bytes per iteration) — gated on CPUID+OSXSAVE AVX2
+# AVX2 variant (32 bytes per iteration) - gated on CPUID+OSXSAVE AVX2
 # ---------------------------------------------------------------------------
     .p2align 4
     .globl ef_vis_scan_avx2
