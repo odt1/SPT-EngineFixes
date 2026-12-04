@@ -136,7 +136,7 @@ Key telemetry counters verified on *Streets* (including Ultra Max `4`-cascade / 
 
 ### 4.2 `MipStreamingFix` + `UnityMipStreamingPatch` Bracketed A/B (*Streets*, High Textures, EFT MipStreaming ON)
 
-Isolated 5-phase interleaved A/B sweeps (`mipstreaming_ab` preset, toggling only `Fix and modernize MipStreaming`, `100%` confound PASS, `0` errors across all live stop-the-world `Unity.MipDistSq` transitions):
+Isolated 5-phase interleaved A/B sweeps (`mipstreaming_ab` preset, toggling only `Fix and modernize Texture MipStreaming`, `100%` confound PASS, `0` errors across all live stop-the-world `Unity.MipDistSq` transitions):
 
 | Scenario | Run | `MipStreamingFix` ON (`Base_0/1/2` p50) | `MipStreamingFix` OFF (`OFF_1/2` p50) | Frame Delta (95% CI, ON vs OFF) | CPU Busy Δ | p95 Δ | Quality / VRAM State |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -197,14 +197,14 @@ Verified **`0.000 MB/s`** on every targeted allocator in `ODT-EngineFixes 0.13.0
 EngineFixes exposes **7 sections** (`65` config entries, zero forbidden BepInEx key characters):
 
 - **Standard (visible by default)**:
-  - `1. Native Runtime Patches`: `Enable native runtime patches` (`true`), `Job worker threads (0 for game default)` (`0`).
-  - `2. Culling and Shadows`: `Enable culling and shadow optimizations` (`true`).
-  - `3. Rendering and Raid Fixes`: `Enable rendering and raid fixes` (`true`), `Fix and modernize MipStreaming` (`true`).
-  - `4. Physics and Movement`: `Enable physics and movement optimizations` (`true`), `Cap raid physics simulation at 60 Hz` (`false`).
-  - `5. Memory and GC`: `Enable memory and allocation optimizations` (`true`), `Keep GC paused during raids (high-RAM PCs)` (`false`).
-  - `6. Menu and UI Performance`: `Enable menu and UI optimizations` (`true`).
-  - `7. Diagnostics and A/B`: `Disable all fixes (A/B test)` (`false`, always resets to `false` on launch).
-- **Advanced (`IsAdvanced = true`)**: Individual toggle switches and tuning knobs for every native patch group, `JobWaitSpinUs` (`-1..1000`), `ShadowProxyMinSize` (`0..1.5 m`), `DistantShadow` idle move/sun thresholds (`120 m` / `1.0°`), MipStreaming budget/throughput/1P-protection/optic-bias knobs (`55%` VRAM auto / explicit MB / `512` rpf / `4 ms` slice / `0 = Auto` upload buffer MB / `0 = Auto` max IO requests / `ProtectFirstPersonWeaponMips` / `OpticCameraMipBiasOffset`), `AutoVaultScanHz` (`20`), `ShellPhysicsMaxDistance` (`25 m`), `RaidGcHeadroomGb` (`4 GB`), `InventoryGcMinGrowthMb` (`512 MB`) / cooldown (`45 s`), all 8 Menu/UI sub-fixes, and `Log detailed patch status`.
+  - `1. Engine Core Optimizations`: `Enable core engine speedups` (`true`), `Job worker threads (0 for game default)` (`0`).
+  - `2. Visibility, Lighting, and Shadows`: `Enable visibility, lighting, and shadow optimizations` (`true`).
+  - `3. Graphics, Textures, and Raid Fixes`: `Enable graphics and raid bug fixes` (`true`), `Fix and modernize Texture MipStreaming` (`true`).
+  - `4. Physics and Movement`: `Enable physics and movement fixes` (`true`), `Cap raid physics simulation at 60 Hz` (`false`).
+  - `5. Memory and Stutter Reduction`: `Enable memory and stutter reductions` (`true`), `Keep GC paused during raids (high-RAM PCs)` (`false`).
+  - `6. Menu and UI Performance`: `Enable menu, stash, and trader speedups` (`true`).
+  - `7. Troubleshooting and Benchmarks`: `Disable all fixes (A/B test)` (`false`, always resets to `false` on launch).
+- **Advanced (`IsAdvanced = true`)**: Individual toggle switches and tuning knobs for every core engine patch group, `JobWaitSpinUs` (`-1..1000`), `ShadowProxyMinSize` (`0..1.5 m`), `DistantShadow` idle move/sun thresholds (`120 m` / `1.0°`), MipStreaming budget/throughput/1P-protection/optic-bias knobs (`55%` VRAM auto / explicit MB / `512` rpf / `4 ms` slice / `0 = Auto` upload buffer MB / `0 = Auto` max IO requests / `ProtectFirstPersonWeaponMips` / `OpticCameraMipBiasOffset`), `AutoVaultScanHz` (`20`), `ShellPhysicsMaxDistance` (`25 m`), `RaidGcHeadroomGb` (`4 GB`), `InventoryGcMinGrowthMb` (`512 MB`) / cooldown (`45 s`), all 8 Menu/UI sub-fixes, and `Write detailed startup diagnostics to log`.
 
 ---
 
