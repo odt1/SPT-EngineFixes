@@ -43,6 +43,7 @@ internal static class Settings
     public static ConfigEntry<bool> PauseHiddenMenuVideos = null!;
     public static ConfigEntry<bool> FixAmbientAndSpawnLeaks = null!;
     public static ConfigEntry<bool> TrimIdleGpuPasses = null!;
+    public static ConfigEntry<bool> OptimizeVolumetricLights = null!;
     public static ConfigEntry<bool> SortOpaqueByMaterial = null!;
     public static ConfigEntry<bool> DisableOtherMuzzleShadows = null!;
     public static ConfigEntry<bool> CacheCloudCommandBuffers = null!;
@@ -118,7 +119,7 @@ internal static class Settings
 
         FastUnityCoreLoops = BindAdvanced(config, SectionNative,
             "Faster Unity culling and renderer loops", true,
-            "SIMD visibility flag scans (SceneAfterCullingOutputReady, NotifyInvisible), lockless IsStateMachineBehaviour check, O(1) LightManager count, and zero-NavMeshAgent obstacle skips.",
+            "SIMD visibility flag scans (SceneAfterCullingOutputReady, NotifyInvisible), lockless IsStateMachineBehaviour check, O(1) LightManager count, and prefetched stationary NavMeshObstacle fast-skip with stale crowd handle cleanup.",
             70);
 
         FastUnityLodLoopV2 = BindAdvanced(config, SectionNative,
@@ -217,6 +218,11 @@ internal static class Settings
             "Skip completed distant shadow blends and idle screen effects", true,
             "Disables DistantShadow dual-map blend sampling once the blend finishes and skips idle BloodOnScreen, DeathFade, Grayscale, and DistortCameraFX fullscreen blits.",
             70);
+
+        OptimizeVolumetricLights = BindAdvanced(config, SectionRendering,
+            "Optimize volumetric light passes and render textures", true,
+            "Skips VolumetricLightRenderer pre-pass and post-render GPU passes when IsOn is false (e.g. thermals) or no volumetric lights intersect the camera frustum, stops optic cameras from allocating unused quarter-res RTs in Half mode, and prevents Update from destroying shared static optic RTs.",
+            65);
 
         SortOpaqueByMaterial = BindAdvanced(config, SectionRendering,
             "Sort opaque level geometry by material", true,

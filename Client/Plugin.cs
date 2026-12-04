@@ -81,6 +81,7 @@ public sealed class Plugin : BaseUnityPlugin
         LightSystemsOpt.Init(_harmony, Logger);
         ShadowCasterCuller.Init(_harmony, Logger);
         RaidFixes.Init(_harmony, Logger);
+        VolumetricLightOpt.Init(_harmony, Logger);
         PhysicsFixes.Init(_harmony, Logger);
         VaultingPerfOpt.Init(_harmony, Logger);
         CombatPhysicsOpt.Init(_harmony, Logger);
@@ -256,6 +257,7 @@ public sealed class Plugin : BaseUnityPlugin
         LightSystemsOpt.OnRaidEnd();
         ShadowCasterCuller.OnRaidEnd();
         RaidFixes.OnRaidEnd();
+        VolumetricLightOpt.OnRaidEnd();
         PhysicsFixes.OnRaidEnd();
         VaultingPerfOpt.OnRaidEnd();
         CombatPhysicsOpt.OnRaidEnd();
@@ -286,6 +288,7 @@ public sealed class Plugin : BaseUnityPlugin
         LightSystemsOpt.Apply();
         ShadowCasterCuller.Apply();
         RaidFixes.Apply();
+        VolumetricLightOpt.Apply();
         PhysicsFixes.Apply();
         RaidGcController.Apply();
     }
@@ -369,6 +372,7 @@ public sealed class Plugin : BaseUnityPlugin
             CombatPhysicsOpt.Shutdown();
             VaultingPerfOpt.Shutdown();
             PhysicsFixes.Shutdown();
+            VolumetricLightOpt.Shutdown();
             RaidFixes.Shutdown();
             ShadowCasterCuller.Shutdown();
             LightSystemsOpt.Shutdown();

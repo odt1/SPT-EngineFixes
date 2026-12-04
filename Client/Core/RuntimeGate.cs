@@ -28,6 +28,7 @@ internal static class RuntimeGate
     public static volatile bool GateReuseEmptyGuiLayout;
     public static volatile bool GateTrimVanillaFrameAllocs;
     public static volatile bool GateCacheCloudCommandBuffers;
+    public static volatile bool GateOptimizeVolumetricLights;
     public static volatile bool GateFastMongoIdParse;
     public static volatile bool GateFastItemDeserializer;
     public static volatile bool GateFastWishlistEvents;
@@ -110,6 +111,7 @@ internal static class RuntimeGate
         GateReuseEmptyGuiLayout = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseEmptyGuiLayout);
         GateTrimVanillaFrameAllocs = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.TrimVanillaFrameAllocs);
         GateCacheCloudCommandBuffers = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.CacheCloudCommandBuffers);
+        GateOptimizeVolumetricLights = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.OptimizeVolumetricLights);
 
         GateFastMongoIdParse = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastMongoIdParse);
         GateFastItemDeserializer = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastItemDeserializer);
@@ -205,6 +207,7 @@ internal static class RuntimeGate
         GateReuseEmptyGuiLayout = false;
         GateTrimVanillaFrameAllocs = false;
         GateCacheCloudCommandBuffers = false;
+        GateOptimizeVolumetricLights = false;
         GateFastMongoIdParse = false;
         GateFastItemDeserializer = false;
         GateFastWishlistEvents = false;

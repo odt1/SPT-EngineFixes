@@ -80,6 +80,7 @@ internal static class Program
         Run("ShadowCullMath distances, hysteresis & layers", TestShadowCullMath);
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
+        Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
         Run("Native CPUID & OSXSAVE feature detection", TestNativeCpuFeatures);
         Run("Native PatchBytesSafe multi-threaded stress (250 cycles)", TestNativePatchBytesSafeStress);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
@@ -619,7 +620,40 @@ internal static class Program
         CheckM(asmCSharp, "DistantShadow", "InvalidateRenderers", 0);
         CheckM(asmCSharp, "DistantShadow", "Update", 0);
 
-        // RaidFixes
+        // RaidFixes & VolumetricLightOpt
+        CheckM(asmCSharp, "VolumetricLightRenderer", "CreateOpticVolumetricRenderTexture", 1);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "RecreateRTsIfNeeded", 0);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "Update", 0);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "OnPreRender", 0);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "SetOpticTextures", 0);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "CreateVolumetricRenderTextures", 0);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "InitPrePass", 0);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "UpdateMaterialParameters", 0);
+        CheckM(asmCSharp, "VolumetricLightRenderer", "InitPostRenderPass", 0);
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_lights");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_camera");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_ssaa");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_globalCommandBuffer");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "commandBuffer_1");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_currentResolution");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_opticTexturesInited");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_opticTexturesUsedSize");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_isNeedToRecreateRT");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "_isNeedToRecreateOpticRT");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_0");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_1");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_2");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_3");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_4");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_5");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_6");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_7");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_8");
+        CheckF(asmCSharp, "VolumetricLightRenderer", "renderTexture_9");
+        CheckM(asmCSharp, "VolumetricLight", "VolumetricLightPreRender", 2);
+        CheckF(asmCSharp, "VolumetricLight", "_light");
+        CheckF(asmCSharp, "VolumetricLight", "_commandBuffer");
+
         CheckM(asmCSharp, "AmbientLight", "method_1", 0);
         CheckM(asmCSharp, "BotCreatorClient", "SwitchBotVisual", 2);
         CheckM(asmCSharp, "EFT.SpawnDelaysService", "Dispose", 0);
@@ -695,5 +729,57 @@ internal static class Program
         CheckF(asmCSharp, "EFT.InventoryLogic.ItemContext", "_onDisposed");
 
         Console.WriteLine($"       Verified {checkedCount} critical EFT/Unity/SPT PE metadata targets against live DLLs");
+    }
+
+    private static void TestVolumetricLightMath()
+    {
+        // Orthographic box frustum: x in [-10, 10], y in [-10, 10], z in [0, 100] (inward normals).
+        float[] boxPlanes =
+        {
+            1f, 0f, 0f, 10f,    // x >= -10
+           -1f, 0f, 0f, 10f,    // x <= 10
+            0f, 1f, 0f, 10f,    // y >= -10
+            0f,-1f, 0f, 10f,    // y <= 10
+            0f, 0f, 1f, 0f,     // z >= 0
+            0f, 0f,-1f, 100f,   // z <= 100
+        };
+
+        // Point lights: inside, touching boundary with +1 m margin, strictly outside, zero/negative range, NaN
+        Assert(VolumetricLightMath.IsPointLightVisible(boxPlanes, 0f, 0f, 50f, 5f), "center point visible");
+        Assert(VolumetricLightMath.IsPointLightVisible(boxPlanes, 0f, 0f, -5.5f, 5f), "point touching near plane (+1m margin) visible");
+        Assert(!VolumetricLightMath.IsPointLightVisible(boxPlanes, 0f, 0f, -7.0f, 5f), "point behind near plane culled");
+        Assert(!VolumetricLightMath.IsPointLightVisible(boxPlanes, 20f, 0f, 50f, 5f), "point right of frustum culled");
+        Assert(!VolumetricLightMath.IsPointLightVisible(boxPlanes, 0f, 0f, 110f, 5f), "point beyond far plane culled");
+        Assert(!VolumetricLightMath.IsPointLightVisible(boxPlanes, 0f, 0f, 50f, 0f), "zero range point culled");
+        Assert(!VolumetricLightMath.IsPointLightVisible(boxPlanes, 0f, 0f, 50f, float.NaN), "NaN range point culled");
+
+        // Spot lights: pointing into frustum from behind near plane, pointing away behind camera, wide angle, far off side
+        Assert(VolumetricLightMath.IsSpotLightVisible(boxPlanes, 0f, 0f, -15f, 0f, 0f, 1f, 30f, 45f), "spot behind camera shining forward into frustum visible");
+        Assert(!VolumetricLightMath.IsSpotLightVisible(boxPlanes, 0f, 0f, -15f, 0f, 0f, -1f, 10f, 45f), "spot behind camera shining away culled");
+        Assert(!VolumetricLightMath.IsSpotLightVisible(boxPlanes, 40f, 0f, 50f, 1f, 0f, 0f, 10f, 30f), "spot far right shining away culled");
+        Assert(VolumetricLightMath.IsSpotLightVisible(boxPlanes, 18f, 0f, 50f, -1f, 0f, 0f, 20f, 40f), "spot right of frustum shining in visible");
+        Assert(VolumetricLightMath.IsSpotLightVisible(boxPlanes, 0f, 0f, -500f, 0f, 0f, -1f, 10f, 178f), "near-180 deg spot stays conservatively visible");
+        Assert(!VolumetricLightMath.IsSpotLightVisible(boxPlanes, 0f, 0f, 50f, 0f, 0f, 1f, 0f, 45f), "zero range spot culled");
+        Assert(!VolumetricLightMath.IsSpotLightVisible(boxPlanes, 0f, 0f, 50f, 0f, 0f, 1f, 20f, 0f), "zero angle spot culled");
+
+        // Verify bounding sphere strictly encloses spotlight apex and base rim across angles 5..170 deg
+        for (int deg = 5; deg <= 170; deg += 15)
+        {
+            float range = 25f;
+            float halfRad = (deg + VolumetricLightMath.SpotAnglePaddingDeg) * 0.5f * (MathF.PI / 180f);
+            float rimR = range * MathF.Tan((deg + 1f) * 0.5f * (MathF.PI / 180f));
+            // Place a tiny frustum right around the base rim point (rimR, 0, range)
+            float[] rimFrustum =
+            {
+                1f, 0f, 0f, -(rimR - 0.1f),
+               -1f, 0f, 0f,  (rimR + 0.1f),
+                0f, 1f, 0f,  0.1f,
+                0f,-1f, 0f,  0.1f,
+                0f, 0f, 1f, -(range - 0.1f),
+                0f, 0f,-1f,  (range + 0.1f),
+            };
+            Assert(VolumetricLightMath.IsSpotLightVisible(rimFrustum, 0f, 0f, 0f, 0f, 0f, 1f, range, deg),
+                $"spot cone base rim must remain visible at {deg} deg (halfRad={halfRad:F2})");
+        }
     }
 }
