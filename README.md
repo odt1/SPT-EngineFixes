@@ -2,7 +2,7 @@
 
 Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1.6 (`EscapeFromTushonka.exe`).
 
-**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry).
+**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
 
 ## Select highlights that were fixed, buckle up
 
@@ -20,17 +20,17 @@ Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1
 - Unity was running heavy square-root math across 125,000 props on Streets to calculate exact camera distances - including marked invisible. Banned trigonometry for ghosts.
 - The HUD acted as a bipolar interior designer: 80% of the time, it forced Unity to tear down the entire UI and re-measure every pixel on your screen-only to put every icon back in the exact same spot... 4-byte fix.
 - Full-screen bleeding, death fade, heat distortion, and grayscale post-FX shaders happily kept running even when you were healthy, alive, and not standing in fire. Made them not.
-- When you aimed through a thermal scope, `ThermalVision` flipped volumetric lighting OFF - except the volumetric renderer forgot to check the switch, ran the entire depth downsample and light pass anyway, and threw the result in the trash. Even when zero volumetric lights were anywhere on screen, it still ran full blur/upsample passes on empty black buffers, while the scope camera also blew away its own shared render textures and allocated full-screen ones instead. Fixed all four.
+- Thermal scopes flipped volumetric lighting off - except the volumetric renderer forgot to check the switch, ran the entire depth downsample and light pass anyway, and threw the result in the trash.
+- Apparently, texture streaming in Tushonka was configured by flipping a coin on every single rifle part. AND thanks to a native Unity bug, if a scav 150 meters away happens to be holding the same optic as the one pressed literally against your eyeball, the engine overwrites your gun's distance with his - deciding "oh cool, this scope is a block and a half away, delete its textures first." *Tactical wireless texture theft.*
+- On top of that, turning on `MipStreaming` left a Unity debug flag switched on that threw textures out of VRAM the second you turned your head, gave modern GPUs a 2016-era 1 GB budget, and blurred weapon icons and inspect previews every time an icon refreshed. *Next-gen photorealism.* Fixed the whole stack (including the Unity engine bug). In short - you can now actually **play with High textures ON** and not explode your PC. 
 - Before drawing a frame, Unity checked whether every light in the map had moved - and then re-checked three more times in the exact same frame, just in case a bolted-down streetlamp decided to go for a walk in the last 0.002 milliseconds.
-- Every single frame, Unity walked thousands of bolted-down `NavMeshObstacle` props across the map doing transform math for `CrowdManager` agents that don't even exist in Tushonka. Now clean stationary obstacles fly past in a prefetched fast-skip loop while moving doors and carving stay untouched.
 - And the best part? The moment you look through a scope, the game proudly ran that *exact same* 200,000-object shadow scan mentioned above *twice* per frame. For **extra** realism.
-
 
 > Want the full list of fixes, x86-64 code caves, safety guarantees, benchmarks, and build instructions? Head over to [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
 ## Credits
 
-Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth.
+Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with *a ton* of custom measured new patches and fixes bolted on top.
 
 ## Installation
 
@@ -43,13 +43,13 @@ Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mo
 Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak things live without restarting:
 
 - **Standard view** keeps it clean: one master switch per optimization category plus the handful of high-impact knobs you might actually care about (`Job worker threads`, opt-in `Cap raid physics simulation at 60 Hz`, opt-in `Keep GC paused during raids (high-RAM PCs)`, and `Disable all fixes (A/B test)` so you can toggle the entire mod off mid-raid and watch your FPS tank in real time).
-- **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 56 individual fix toggles and tuning sliders if you like tinkering.
+- **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 63 individual fix toggles and tuning sliders if you like tinkering.
 
 > **High-RAM tip (32 GB+)**: Enabling `Keep GC paused during raids` eliminates mid-firefight garbage collection stutters completely. It comes with an automatic heap-growth safety valve (default `4 GB`) and bounded `20 ms` incremental cleanup slices when you open your inventory, so your RAM never runs away.
 
 ## Compatibility
 
-- **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`. (With no zooming bots issues).
+- **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`. Apparently with no zooming bots issues.
 - **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist). Also yields vaulting automatically if `BetterClimbing` is installed, and pairs with `SPT-Dynamic-External-Resolution` (DERP) for scope-in / PiP rendering.
 - **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
 

@@ -9,11 +9,11 @@ This document is the under-the-hood companion to [README.md](../README.md). Ever
 Patching a live multi-threaded Unity + Mono game engine without causing mystery crashes 40 minutes into a raid requires strict guardrails. EngineFixes enforces seven non-negotiable invariants:
 
 1. **In-Memory PE RSDS Build Verification (`Client/Core/BuildVerifier.cs`)**: Reads the PE `IMAGE_DEBUG_DIRECTORY` (`RSDS` CodeView record) straight from the already-mapped `UnityPlayer.dll` and `mono-2.0-bdwgc.dll` module bases via `GetModuleHandleW` (zero disk reads, zero 37 MB LOH spikes). Native patches refuse to touch a single byte unless exact PDB GUID + Age match (`UnityPlayer.dll` `BD9605D7A8BC4F21AF766D4707334ADC1`, `mono-2.0-bdwgc.dll` `84118EDF9E7A43D6B39AAD583715AA2F1`) **and** every target site matches its exact expected prologue bytes.
-2. **Stop-the-World Atomic Code Patching (`Native/patchmem.c` -> `EngineFixesNative.dll`)**: Every single native patch and restore (36 patch sites across Mono and UnityPlayer, zero exceptions) goes through `EngineFixesPatchBytesSafe`: a `TH32CS_SNAPTHREAD` fixpoint suspend loop with 16-byte-aligned `CONTEXT.Rip` safety checking, `FlushInstructionCache`, and MSYS2 UCRT64 compilation (imports `KERNEL32.dll` + UCRT api-sets only, zero `msvcrt.dll`). Stress-tested offline across 250 concurrent patch/restore cycles and `4.43 billion` live thread invocations with `0` torn instructions.
-3. **Zero Hand-Assembled Machine Code (`tools/asm/`)**: Every x86-64 code cave is assembled from GAS `.s` source via `as --64`, bounded by `*_end` symbols, validated byte-for-byte against the C# byte arrays and runtime binaries, and executed inside a native C behavioral/ABI/SIMD harness (`17/17` passing). AVX2 paths are gated on CPUID + `xgetbv(0)` OSXSAVE with SSE2 fallbacks.
+2. **Stop-the-World Atomic Code Patching (`Native/patchmem.c` -> `EngineFixesNative.dll`)**: Every single native patch and restore (37 patch sites across Mono and UnityPlayer, zero exceptions) goes through `EngineFixesPatchBytesSafe`: a `TH32CS_SNAPTHREAD` fixpoint suspend loop with 16-byte-aligned `CONTEXT.Rip` safety checking, `FlushInstructionCache`, and MSYS2 UCRT64 compilation (imports `KERNEL32.dll` + UCRT api-sets only, zero `msvcrt.dll`). Stress-tested offline across 250 concurrent patch/restore cycles and `4.43 billion` live thread invocations with `0` torn instructions.
+3. **Zero Hand-Assembled Machine Code (`tools/asm/`)**: Every x86-64 code cave and inline patch is assembled from GAS `.s` source via `as --64`, bounded by `*_end` symbols, validated byte-for-byte against the C# byte arrays and runtime binaries, and executed inside a native C behavioral/ABI/SIMD harness (`18/18` passing). AVX2 paths are gated on CPUID + `xgetbv(0)` OSXSAVE with SSE2 fallbacks.
 4. **Thread-Safe Gating & Failure Isolation (`Client/Core/RuntimeGate.cs`)**: Hot worker-thread patches read dedicated `volatile bool` gates synced on the main thread. Any unexpected runtime failure records atomically in a lock-free `ConcurrentDictionary`, flips its gate off immediately, logs the exception, and defers teardown/notification to the main thread. Hideout scenes (`HideoutGameWorld` / `NarrateGameWorld`) are latched at `GameWorld.Awake()` so raid-only systems stay dormant in Hideout.
 5. **Mono `gshared` & Unity Fake-Null Discipline**: Never Harmony-patches two closed reference-type instantiations of the same generic class (`ComponentSystem<T, TS>` is driven externally; the sole generic patch `BaseHandbook<HandbookNode>.IsChildOf` takes `object? __instance`). Never retains Unity `Object`/`Camera`/`Renderer`/`LODGroup`/`Player` references in static collections across raids (preventing Mono's post-raid `Resources.UnloadUnusedAssets` liveness crash), and never stores self-capturing closures inside `ConditionalWeakTable` values (Mono Boehm ephemeron cycle rule).
-6. **Symmetrical Teardown & Live A/B Support (`Plugin.OnDestroy` + `Disable all fixes`)**: Every raid system resets cleanly on raid exit, and toggling `Disable all fixes (A/B test)` (or unloading) restores all 36 native patch sites, `JobsUtility.JobWorkerCount`, `GarbageCollector.GCMode`, `Camera.opaqueSortMode`, `Physics.IgnoreLayerCollision`, `Camera.onPreCull` handlers, `AppDomain.AssemblyLoad`, volumetric optic RTs, and live single-bridge event owners. Executable caves stay mapped safely while Unity job worker threads remain alive.
+6. **Symmetrical Teardown & Live A/B Support (`Plugin.OnDestroy` + `Disable all fixes`)**: Every raid system resets cleanly on raid exit, and toggling `Disable all fixes (A/B test)` (or unloading) restores all 37 native patch sites, `JobsUtility.JobWorkerCount`, `GarbageCollector.GCMode`, `Camera.opaqueSortMode`, `Physics.IgnoreLayerCollision`, `Camera.onPreCull` handlers, `AppDomain.AssemblyLoad`, volumetric optic RTs, MipStreaming settings/camera biases/texture pins, and live single-bridge event owners. Executable caves stay mapped safely while Unity job worker threads remain alive.
 7. **Zero Silent Mod Conflicts**: Aborts cleanly with zero patches if `Smoothie` is present; auto-yields vaulting to `BetterClimbing`; scans loaded assemblies (and future `AssemblyLoad` events) for third-party `IPhysicsTrigger`/`OnTrigger*` listeners and auto-yields `SkipUnusedHitTriggers` if found (e.g. `tarkin.doordash.PlayerDamager`). Exposes `NativePatchEngine.GetActiveCaves()` so `ODT-Telemetry` symbolizes every `NativeCave!EngineFixes:*` frame in ETW profiles automatically.
 
 ---
@@ -22,7 +22,7 @@ Patching a live multi-threaded Unity + Mono game engine without causing mystery 
 
 ### 2.1 Native Runtime Patches (`Client/NativePatches/`)
 
-**36 byte-patch sites** backed by **19 executable code caves**, all toggleable live via F12:
+**37 byte-patch sites** backed by **19 executable code caves**, all toggleable live via F12:
 
 | Module | Binary & Scope | What the Engine Was Doing -> What EngineFixes Does |
 |---|---|---|
@@ -33,6 +33,7 @@ Patching a live multi-threaded Unity + Mono game engine without causing mystery 
 | **`UnityLightPatches`** | `UnityPlayer.dll` (5 sites) | **1. `ComputeNeedsPerObjectLights`**: hoisted PPtr lookup, running pointer with `prefetcht0`, `customRenderQueue` pre-check, single `Shader*` load. **2–5. `FindActiveLights`**: removes 3 redundant `EnsureLightDataTransformsUpToDate` calls and replaces the inner scan with a 4-wide sparse bucket walk with `Light*` prefetch. |
 | **`UnityUiPatches`** | `UnityPlayer.dll` (`0x673F90`, `0xEC879C`, 2 sites) | **1. `UI::RectTransform::UpdateAnchorPositionIfTransformChanged`**: inline read-before-write guard skipping layout dirtying when coordinates didn't actually change (~80% of HUD writes). **2. `UI::Canvas::UpdateCanvasRectTransform`**: deduplicates the redundant 3-pass anchor/pivot walk. Cut `UpdateAnchorPositionIfTransformChanged` CPU samples by `56–61%`. |
 | **`UnityJobWaitPatch`** | `UnityPlayer.dll` (`0x57970E`, 1 site) + `JobsUtility` | Replaces Unity's per-wait `strlen` + `BootConfig` lookup + `sscanf` + `double` division for `"job-system-wait-spin-time-ns"` inside `ujob_wait_for` with a cached QPC tick budget cell (`kernel32!QueryPerformanceFrequency`) and 8× `PAUSE` backoff. Live-tunable via `JobWaitSpinUs` (`-1` = Unity `500 us` default, `0` = immediate sleep, `1..1000` = explicit us), plus optional `JobsUtility.JobWorkerCount` override (`0` = game default). |
+| **`UnityMipStreamingPatch`** | `UnityPlayer.dll` (`0x66953B`, 1 site, 13 B inline) | Fixes Unity 2022.3's `TextureStreamingUpdateCamera+0x2BB` bug where per-texture `distSq` was unconditionally overwritten by the last renderer visited instead of taking `min(old_distSq, new_distSq)`. Prevents distant bots or props sharing a texture with a close first-person weapon attachment from pushing the held attachment to the back of `TextureStreamingAdjustWithBudget`'s eviction sort. Zero code cave required. |
 
 ### 2.2 Culling, Lighting & Shadow Systems (`Client/Systems/`)
 
@@ -43,7 +44,14 @@ Patching a live multi-threaded Unity + Mono game engine without causing mystery 
 - **`ShadowCasterCuller` + `ShadowCullMath`**: Splits level `ShadowsOnly` proxies (`164,223` proxies + `3,754` pure-`ShadowsOnly` LODGroups on *Streets*) into separate directional vs local shadow masks (including inactive level lights so lamp switches never lose shadows), prunes dead layers, clamps Layer 21 local-only proxies (`26,861`) to `40/50 m`, spatially culls directional proxies on a `16 m` grid (`15/15/10 m` floor/cushion/hysteresis + `0.5 m` tiny-prop cutoff, configurable down to `0` for exact vanilla), uses a `1 m` stationary idle gate + sqrt-free `NextCellStateSqr`, and restores proxies cleanly before `DistantShadow.InvalidateRenderers()`.
 - **`DistantShadowIdleGate`**: Pauses the 68,478-object 4K `DistantShadow` depth-pass rebuild loop once warmup completes until the camera moves `>= 120 m` or the sun shifts `>= 1.0°`, preserving active blend transitions and guarding `!TODSkyProvider.IsAvailable || MasterCamera == null || !MasterCamera.enabled`.
 
-### 2.3 Rendering & Raid Fixes (`Client/Systems/RaidFixes.cs`, `VolumetricLightOpt.cs`)
+### 2.3 Rendering & Raid Fixes (`Client/Systems/RaidFixes.cs`, `VolumetricLightOpt.cs`, `MipStreamingFix.cs`)
+
+- **Texture Mipmap Streaming modernization & bugfixes (`MipStreamingFix` + `MipStreamingMath`, paired with `UnityMipStreamingPatch`)**: Strictly dormant when EFT's own `Graphics.MipStreaming` setting is OFF; restores vanilla streaming state symmetrically on disable/teardown.
+  - **VRAM-aware budget & cache retention**: Replaces EFT's hardcoded `1024-2048 MB` budgets (which starve on modern GPUs because Unity counts `nonStreamingTextureMemory` inside the same budget) with a dynamic VRAM-scaled budget (`55%` of `SystemInfo.graphicsMemorySize`, capped at `80%`, floored above `max(vanillaMapBudget, nonStreamingMb + 1024 MB)`), preserves map `LevelSettings.MaxMapTextureMemory` across in-raid settings changes, clears the leftover Unity debug flag `Texture.streamingTextureDiscardUnusedMips = false` so mips stay cached across camera turns, raises `streamingMipmapsRenderersPerFrame` (`512 -> 2048`) and gameplay `asyncUploadTimeSlice` (`2 -> 4 ms`), and applies the user's EFT `MipStreamingBufferSize` and `MipStreamingIOCount` right from startup.
+  - **First-person weapon, attachment & hands protection**: Tracks streaming `Texture2D` assets (including inactive alternate optics, backup sights, and toggled attachments) on the local player's active `HandsController.ControllerGameObject`, `PlayerBody.BodySkins[Hands]`, and `_watches` via a shared refcounted `Texture2D.loadAllMips` pinner (frame-0 hands/weapon instance-ID swap detection + `WeaponPrefab.RecalculateObjectInstanceRenderers` trigger + 0.5 s zero-alloc diff), preventing inconsistent EFT bundle flags or `distSq`/metric bugs from blurring held attachments while releasing cleanly on weapon swap, Hideout exit, or raid exit.
+  - **Item/Player icon & Inspect window overhaul (100% compatible with `Codex.SharperItemIcons`)**: Transpiles `ItemIconCreator.<RenderModel>.MoveNext` (immune to Mono JIT inlining of the 21 B/28 B methods) and balances `IconCreatorGraphicsSettings.Prepare`/`Restore` to neutralize `IncreaseMemoryBudgetForIcon` (`maxLevelReduction = 4` + `+100 MB` oscillation), `RestoreMemoryBudget`, and `CameraManager.IncreaseStreamingMipMapBias(+2f/-2f)` that caused live Inspect `WeaponPreview` textures to visibly pop whenever icons refreshed; scans `GetComponentsInChildren<Renderer>(includeInactive: true)` (fixing inactive pooled weapon/mod prefabs and `SkinnedMeshRenderer`s on gear/character icons) with zero-alloc `Material.GetTexturePropertyNameIDs(List<int>)` and captured `GetInstanceID()` deduplication; pins icons at Mip 0 via `loadAllMips = true` with `AsyncLocal`/`try-finally` cleanup so zero pins leak; and adds a tracked `StreamingController` (`bias = -0.5f`) to `WeaponPreviewCamera`.
+  - **Camera, Optic, SDMode & Upscaler bias sync**: Replaces `CameraManager.method_3()`'s flat `-1.5f` DLSS/FSR over-bias with exact `log2(scaleRatio) - 0.25f` via `SSAA.GetCurrentSSRatio()`/`GetInputWidth()`/`GetOutputWidth()` on the main camera (eliminating over-fetching on Quality and DLAA while keeping 1:1 `OpticCameraManager._streamingController` free of main-camera upscaler bias, with an optional `OpticCameraMipBiasOffset`), and fixes `SDModeController.RevertSDModeSettings()` restoring a stale `_lastMasterTextureLimit` while MipStreaming is active.
+  - **`TextureQuadTree` decal & scene-load upload fixes**: Transpiles `TextureQuadTree..ctor` to stop clobbering/leaking active worker `CancellationTokenSource` instances, locks `Insert` against concurrent additive-scene traversal while fixing `flag` never set `true` and zero-size decals, fixes `UpdateTextureRequestedMipMapLevel` writing invalid `-1` to `requestedMipmapLevel`, clears `_texture` mip requests and joins cleanly on `Dispose`/`Shutdown`, synchronizes `_updateParams`/`_results` across live toggles (sleeping outside `_treesLock`), and guards both `LoadScenesFromPresetOperation.LoadPresetAsync` and Hideout `ModernLoadScenesFromPreset.Load` upload boosts with `try/finally`.
 
 - **Volumetric light pass & RT fixes (`VolumetricLightOpt` + `VolumetricLightMath`)**:
   - Respects `VolumetricLightRenderer.IsOn == false` (e.g. `ThermalVision` on `BaseOpticCamera`) in `OnPreRender()`, clearing camera and per-light command buffers (`_globalCommandBuffer`, `commandBuffer_1`, `VolumetricLight._commandBuffer` while leaving `_cascadeShadowCommandBuffer` intact) and skipping depth downsample, material updates, and per-light raymarch passes that vanilla ran and discarded.
@@ -172,17 +180,17 @@ Verified **`0.000 MB/s`** on every targeted allocator in `ODT-EngineFixes 0.13.0
 
 ## 5. Configuration Schema (F12)
 
-EngineFixes exposes **7 sections** (`56` config entries, zero forbidden BepInEx key characters):
+EngineFixes exposes **7 sections** (`63` config entries, zero forbidden BepInEx key characters):
 
 - **Standard (visible by default)**:
   - `1. Native Runtime Patches`: `Enable native runtime patches` (`true`), `Job worker threads (0 for game default)` (`0`).
   - `2. Culling and Shadows`: `Enable culling and shadow optimizations` (`true`).
-  - `3. Rendering and Raid Fixes`: `Enable rendering and raid fixes` (`true`).
+  - `3. Rendering and Raid Fixes`: `Enable rendering and raid fixes` (`true`), `Fix and modernize MipStreaming` (`true`).
   - `4. Physics and Movement`: `Enable physics and movement optimizations` (`true`), `Cap raid physics simulation at 60 Hz` (`false`).
   - `5. Memory and GC`: `Enable memory and allocation optimizations` (`true`), `Keep GC paused during raids (high-RAM PCs)` (`false`).
   - `6. Menu and UI Performance`: `Enable menu and UI optimizations` (`true`).
   - `7. Diagnostics and A/B`: `Disable all fixes (A/B test)` (`false`, always resets to `false` on launch).
-- **Advanced (`IsAdvanced = true`)**: Individual toggle switches and tuning knobs for every native patch group, `JobWaitSpinUs` (`-1..1000`), `ShadowProxyMinSize` (`0..1.5 m`), `DistantShadow` idle move/sun thresholds (`120 m` / `1.0°`), `AutoVaultScanHz` (`20`), `ShellPhysicsMaxDistance` (`25 m`), `RaidGcHeadroomGb` (`4 GB`), `InventoryGcMinGrowthMb` (`512 MB`) / cooldown (`45 s`), all 8 Menu/UI sub-fixes, and `Log detailed patch status`.
+- **Advanced (`IsAdvanced = true`)**: Individual toggle switches and tuning knobs for every native patch group, `JobWaitSpinUs` (`-1..1000`), `ShadowProxyMinSize` (`0..1.5 m`), `DistantShadow` idle move/sun thresholds (`120 m` / `1.0°`), MipStreaming budget/throughput/1P-protection/optic-bias knobs (`55%` VRAM auto / explicit MB / `2048` rpf / `4 ms` slice / `ProtectFirstPersonWeaponMips` / `OpticCameraMipBiasOffset`), `AutoVaultScanHz` (`20`), `ShellPhysicsMaxDistance` (`25 m`), `RaidGcHeadroomGb` (`4 GB`), `InventoryGcMinGrowthMb` (`512 MB`) / cooldown (`45 s`), all 8 Menu/UI sub-fixes, and `Log detailed patch status`.
 
 ---
 
@@ -194,15 +202,15 @@ Requirements: `.NET 10 SDK`, MSYS2 UCRT64 (`gcc`, `as`, `objcopy`, `strip`), and
 # 1. Build EngineFixesNative.dll (MSYS2 UCRT64 via Git Bash; imports KERNEL32 + UCRT only)
 bash Native/build.sh
 
-# 2. Assemble & verify all 17 x86-64 GAS code caves against runtime binaries and C harnesses
+# 2. Assemble & verify all 18 x86-64 GAS native patches against runtime binaries and C harnesses
 bash tools/asm/verify_all.sh
 
 # 3. Build Release plugin (stages BepInEx/plugins/ODT-EngineFixes/)
 dotnet build Client/EngineFixes.Client.csproj -c Release -p:SptPath="C:\Games\SPT"
 
-# 4. Run automated offline test suite (11/11 tests: PatchBytesSafe 250-cycle/4.4B-call stress,
-#    SIMD cell classifier parity, VolumetricLightMath, PhysicsRateMath, ShadowCullMath, RaidGcMath,
-#    HexParse, FastDelegateList, 56-key config audit, and 111 live EFT/Unity/SPT PE metadata targets)
+# 4. Run automated offline test suite (12/12 tests: PatchBytesSafe 250-cycle/4.4B-call stress,
+#    SIMD cell classifier parity, MipStreamingMath, VolumetricLightMath, PhysicsRateMath,
+#    ShadowCullMath, RaidGcMath, HexParse, FastDelegateList, 63-key config audit, and 166 live PE targets)
 dotnet run --project Tests/EngineFixes.Tests/EngineFixes.Tests.csproj -c Release
 
 # 5. Build a release ZIP into dist/ODT-EngineFixes-<version>.zip
