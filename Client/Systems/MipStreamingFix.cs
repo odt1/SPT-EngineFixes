@@ -1235,14 +1235,14 @@ internal static class MipStreamingFix
         }
     }
 
-    private static void SetStreamingActivePostfix(bool value)
+    private static void SetStreamingActivePostfix(bool __0)
     {
         try
         {
             if (!RuntimeGate.GateFixMipStreaming)
                 return;
 
-            OnGameMipStreamingChanged(value);
+            OnGameMipStreamingChanged(__0);
         }
         catch (Exception ex)
         {

@@ -541,7 +541,7 @@ internal static class Program
             return string.IsNullOrEmpty(ns) ? name : ns + "." + name;
         }
 
-        public void RequireMethod(string typeName, string methodName, int? paramCount = null)
+        public void RequireMethod(string typeName, string methodName, int? paramCount = null, string[]? paramNames = null)
         {
             Assert(_types.TryGetValue(typeName, out TypeDefinitionHandle h), $"Missing type {typeName} in {Name}");
             TypeDefinition td = _mr.GetTypeDefinition(h);
@@ -558,6 +558,27 @@ internal static class Program
                         sig.ReadCompressedInteger();
                     int pCount = sig.ReadCompressedInteger();
                     if (pCount != paramCount.Value)
+                        continue;
+                }
+                if (paramNames != null)
+                {
+                    var actual = new string[paramNames.Length];
+                    foreach (ParameterHandle ph in md.GetParameters())
+                    {
+                        Parameter p = _mr.GetParameter(ph);
+                        if (p.SequenceNumber >= 1 && p.SequenceNumber <= paramNames.Length)
+                            actual[p.SequenceNumber - 1] = _mr.GetString(p.Name);
+                    }
+                    bool namesMatch = true;
+                    for (int i = 0; i < paramNames.Length; i++)
+                    {
+                        if (paramNames[i] != null && actual[i] != paramNames[i])
+                        {
+                            namesMatch = false;
+                            break;
+                        }
+                    }
+                    if (!namesMatch)
                         continue;
                 }
                 return;
@@ -603,7 +624,7 @@ internal static class Program
         using var unityPost = new PeMetaIndex(Path.Combine(managedDir, "Unity.Postprocessing.Runtime.dll"));
 
         int checkedCount = 0;
-        void CheckM(PeMetaIndex a, string t, string m, int? p = null) { a.RequireMethod(t, m, p); checkedCount++; }
+        void CheckM(PeMetaIndex a, string t, string m, int? p = null, string[]? pn = null) { a.RequireMethod(t, m, p, pn); checkedCount++; }
         void CheckF(PeMetaIndex a, string t, string f) { a.RequireField(t, f); checkedCount++; }
 
         // Lifecycle & Core
@@ -673,9 +694,9 @@ internal static class Program
         // MipStreamingFix
         CheckM(asmCSharp, "LevelSettings", "ApplySettings", 0);
         CheckF(asmCSharp, "LevelSettings", "MaxMapTextureMemory");
-        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "RefreshStreamingMemoryBudget", 2);
-        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeTexturesQuality", 2);
-        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "CG_method_13", 1);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "RefreshStreamingMemoryBudget", 2, new[] { "budgets", "quality" });
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeTexturesQuality", 2, new[] { "mipStreamingIsOn", "quality" });
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "CG_method_13", 1, new[] { "x" });
         CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "IncreaseMemoryBudgetForIcon", 0);
         CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "RestoreMemoryBudget", 0);
         CheckF(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "MipStreamingMemoryBudget");
@@ -695,17 +716,17 @@ internal static class Program
         CheckF(asmCSharp, "WeaponPrefab", "_player");
         CheckM(asmCSharp, "ItemIconCreator", "RenderModel", 2);
         CheckM(asmCSharp, "ItemIconCreator+CG_RenderModel", "MoveNext", 0);
-        CheckM(asmCSharp, "ItemIconCreator", "RequestMipZero", 1);
+        CheckM(asmCSharp, "ItemIconCreator", "RequestMipZero", 1, new[] { "obj" });
         CheckM(asmCSharp, "IconCreatorGraphicsSettings", "Prepare", 0);
         CheckM(asmCSharp, "IconCreatorGraphicsSettings", "Restore", 0);
-        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "RequestMipZero", 1);
-        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "RequestMipZeroFast", 1);
-        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "ResetRequestedMip", 1);
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "RequestMipZero", 1, new[] { "obj" });
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "RequestMipZeroFast", 1, new[] { "obj" });
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "ResetRequestedMip", 1, new[] { "obj" });
         CheckM(asmCSharp, "TextureQuadTree", ".ctor", 0);
-        CheckM(asmCSharp, "TextureQuadTree", "Insert", 2);
-        CheckM(asmCSharp, "TextureQuadTree", "SetThreadParams", 4);
+        CheckM(asmCSharp, "TextureQuadTree", "Insert", 2, new[] { "infosList", "texture" });
+        CheckM(asmCSharp, "TextureQuadTree", "SetThreadParams", 4, new[] { "camera", "frustum", "maxScreenHScale", "maxScreenVScale" });
         CheckM(asmCSharp, "TextureQuadTree", "UpdateTextureRequestedMipMapLevel", 0);
-        CheckM(asmCSharp, "TextureQuadTree", "WorkThread", 1);
+        CheckM(asmCSharp, "TextureQuadTree", "WorkThread", 1, new[] { "p" });
         CheckM(asmCSharp, "TextureQuadTree", "Dispose", 0);
         CheckF(asmCSharp, "TextureQuadTree", "_texture");
         CheckF(asmCSharp, "TextureQuadTree", "_results");
