@@ -1,0 +1,200 @@
+# SPT-EngineFixes - Technical Implementation, Fix Ledger & Benchmarks
+
+This document is the under-the-hood companion to [README.md](../README.md). Every optimization listed below was built clean-room from decompiled `Assembly-CSharp` (`0.16.9.40743`), `UnityPlayer.dll` / `mono-2.0-bdwgc.dll` PDB disassembly, and live QPC-synchronized ETW + PresentMon + Mono allocation profiling via [SPT-Telemetry](https://github.com/odt1/SPT-Telemetry).
+
+---
+
+## 1. Architecture & Zero-Trust Safety Invariants
+
+Patching a live multi-threaded Unity + Mono game engine without causing mystery crashes 40 minutes into a raid requires strict guardrails. EngineFixes enforces seven non-negotiable invariants:
+
+1. **In-Memory PE RSDS Build Verification (`Client/Core/BuildVerifier.cs`)**: Reads the PE `IMAGE_DEBUG_DIRECTORY` (`RSDS` CodeView record) straight from the already-mapped `UnityPlayer.dll` and `mono-2.0-bdwgc.dll` module bases via `GetModuleHandleW` (zero disk reads, zero 37 MB LOH spikes). Native patches refuse to touch a single byte unless exact PDB GUID + Age match (`UnityPlayer.dll` `BD9605D7A8BC4F21AF766D4707334ADC1`, `mono-2.0-bdwgc.dll` `84118EDF9E7A43D6B39AAD583715AA2F1`) **and** every target site matches its exact expected prologue bytes.
+2. **Stop-the-World Atomic Code Patching (`Native/patchmem.c` -> `EngineFixesNative.dll`)**: Every single native patch and restore (35 patch sites across Mono and UnityPlayer, zero exceptions) goes through `EngineFixesPatchBytesSafe`: a `TH32CS_SNAPTHREAD` fixpoint suspend loop with 16-byte-aligned `CONTEXT.Rip` safety checking, `FlushInstructionCache`, and MSYS2 UCRT64 compilation (imports `KERNEL32.dll` + UCRT api-sets only, zero `msvcrt.dll`). Stress-tested offline across 250 concurrent patch/restore cycles and `4.60 billion` live thread invocations with `0` torn instructions.
+3. **Zero Hand-Assembled Machine Code (`tools/asm/`)**: Every x86-64 code cave is assembled from GAS `.s` source via `as --64`, bounded by `*_end` symbols, validated byte-for-byte against the C# byte arrays and runtime binaries, and executed inside a native C behavioral/ABI/SIMD harness (`17/17` passing). AVX2 paths are gated on CPUID + `xgetbv(0)` OSXSAVE with SSE2 fallbacks.
+4. **Thread-Safe Gating & Failure Isolation (`Client/Core/RuntimeGate.cs`)**: Hot worker-thread patches read dedicated `volatile bool` gates synced on the main thread. Any unexpected runtime failure records atomically in a lock-free `ConcurrentDictionary`, flips its gate off immediately, logs the exception, and defers teardown/notification to the main thread. Hideout scenes (`HideoutGameWorld` / `NarrateGameWorld`) are latched at `GameWorld.Awake()` so raid-only systems stay dormant in Hideout.
+5. **Mono `gshared` & Unity Fake-Null Discipline**: Never Harmony-patches two closed reference-type instantiations of the same generic class (`ComponentSystem<T, TS>` is driven externally; the sole generic patch `BaseHandbook<HandbookNode>.IsChildOf` takes `object? __instance`). Never retains Unity `Object`/`Camera`/`Renderer`/`LODGroup`/`Player` references in static collections across raids (preventing Mono's post-raid `Resources.UnloadUnusedAssets` liveness crash), and never stores self-capturing closures inside `ConditionalWeakTable` values (Mono Boehm ephemeron cycle rule).
+6. **Symmetrical Teardown & Live A/B Support (`Plugin.OnDestroy` + `Disable all fixes`)**: Every raid system resets cleanly on raid exit, and toggling `Disable all fixes (A/B test)` (or unloading) restores all 35 native patch sites, `JobsUtility.JobWorkerCount`, `GarbageCollector.GCMode`, `Camera.opaqueSortMode`, `Physics.IgnoreLayerCollision`, `Camera.onPreCull` handlers, `AppDomain.AssemblyLoad`, and live single-bridge event owners. Executable caves stay mapped safely while Unity job worker threads remain alive.
+7. **Zero Silent Mod Conflicts**: Aborts cleanly with zero patches if `Smoothie` is present; auto-yields vaulting to `BetterClimbing`; scans loaded assemblies (and future `AssemblyLoad` events) for third-party `IPhysicsTrigger`/`OnTrigger*` listeners and auto-yields `SkipUnusedHitTriggers` if found (e.g. `tarkin.doordash.PlayerDamager`). Exposes `NativePatchEngine.GetActiveCaves()` so `ODT-Telemetry` symbolizes every `NativeCave!EngineFixes:*` frame in ETW profiles automatically.
+
+---
+
+## 2. Complete Fix Ledger
+
+### 2.1 Native Runtime Patches (`Client/NativePatches/`)
+
+**35 byte-patch sites** backed by **18 executable code caves**, all toggleable live via F12:
+
+| Module | Binary & Scope | What the Engine Was Doing -> What EngineFixes Does |
+|---|---|---|
+| **`MonoRuntimePatches`** | `mono-2.0-bdwgc.dll` (6 sites: 2 write barriers + 4 coop-GC stubs) | `GC_dirty_inner` executed an unconditional atomic `lock cmpxchg` on GC card pages that were already dirty; `mono_gc_wbarrier_set_field` did dead cooperative-GC TLS lookups and NULL-store work before calling it; four cooperative-GC safe-region stubs burned cycles on every managed/native hop despite Unity running preemptive suspend. Added read-before-CAS dirty checks, an inline leaf write-barrier fast path checking the BDWGC dirty bitmap before tail-calling `GC_dirty_inner`, and leaf early returns for the 4 dead coop-GC stubs. |
+| **`UnityLoopPatches`** | `UnityPlayer.dll` (6 sites) | **1. `VisibilityScan` (`0x3EE942`)**: 16-byte SSE2 / 32-byte AVX2 SIMD scan over renderer visibility flags (realloc-safe). **2. `NavCrowd` (`0xA4791A`) & 3. `NavVelocity` (`0xA47831`)**: check active `NavMeshAgent` slot bit `[slot+0x2BA]&1` and skip crowd/velocity passes when 0 agents are active (while preserving obstacle carving and live crowd-handle cleanup). **4. `LightCount` (`0x3FC771`)**: O(1) read of `[LightManager+0x1C]`. **5. `IsStateMachineBehaviour`**: lockless `weak_ptr` check. **6. `NotifyInvisible`**: AVX2 32 B / SSE2 16 B scan skipping memory writes on all-zero blocks. |
+| **`UnityLodLoopV2Patch`** | `UnityPlayer.dll` (`0x4FC7C0`, 1 site) | Replaces `LODGroupManager::CalculateLODMasks` loop with aligned 32 B AVX2 / 16 B SSE2 `0x80` forced-mask skipping, `1/256` refresh cadence, `bsf` active-bit walking with two-line `prefetcht0` lookahead, and an inlined sqrt-free `CalculateLODMask` fast path for forced, culled, and `LODFadeMode.None` groups (bit-exact `cmp edx, 8; jae` parity with Unity `0x4FC5E2`). Cut `CalculateLODMask` samples by `65–74%`. |
+| **`UnityShaderPatches`** | `UnityPlayer.dll` (14 sites) | **1. `ShaderPropertySheet::FindPropertyIndex`**: hybrid leaf cave (direct unrolled 1–3, 2-load SSE2 4–7, branchless `cmov` >32, AVX2/SSE2 finish). **2–6. `PropertyLocationFrom` + `GetFloat`/`GetInt`/`GetVector`/`GetMatrix`**: store-to-load-forwarding-free 16 B + 8 B stores + builtin leaf tail-call. **7–14. `PrepareValueParameters` (4 `Full` + 4 `Overriding`)**: eliminates 8 store-to-load forwarding stalls across Render and JobWorker threads. |
+| **`UnityLightPatches`** | `UnityPlayer.dll` (5 sites) | **1. `ComputeNeedsPerObjectLights`**: hoisted PPtr lookup, running pointer with `prefetcht0`, `customRenderQueue` pre-check, single `Shader*` load. **2–5. `FindActiveLights`**: removes 3 redundant `EnsureLightDataTransformsUpToDate` calls and replaces the inner scan with a 4-wide sparse bucket walk with `Light*` prefetch. |
+| **`UnityUiPatches`** | `UnityPlayer.dll` (`0x673F90`, `0xEC879C`, 2 sites) | **1. `UI::RectTransform::UpdateAnchorPositionIfTransformChanged`**: inline read-before-write guard skipping layout dirtying when coordinates didn't actually change (~80% of HUD writes). **2. `UI::Canvas::UpdateCanvasRectTransform`**: deduplicates the redundant 3-pass anchor/pivot walk. Cut `UpdateAnchorPositionIfTransformChanged` CPU samples by `56–61%`. |
+| **`UnityJobWaitPatch`** | `UnityPlayer.dll` (`0x57970E`, 1 site) + `JobsUtility` | Replaces Unity's per-wait `strlen` + `BootConfig` lookup + `sscanf` + `double` division for `"job-system-wait-spin-time-ns"` inside `ujob_wait_for` with a cached QPC tick budget cell (`kernel32!QueryPerformanceFrequency`) and 8× `PAUSE` backoff. Live-tunable via `JobWaitSpinUs` (`-1` = Unity `500 us` default, `0` = immediate sleep, `1..1000` = explicit us), plus optional `JobsUtility.JobWorkerCount` override (`0` = game default). |
+
+### 2.2 Culling, Lighting & Shadow Systems (`Client/Systems/`)
+
+- **`StaticLodCuller` + `LodGroupNative`**: Partitions static level `LODGroup`s into ~24 m spatial cells after raid settle (`125,529` LODGroups in `2,185` cells on *Streets*), strictly excluding dynamic layers (`Loot`, `Interactive`, `PlayerRenderers`, `Player`, `Deadbody`, `Sky`, `LevelBorder`) and moving hierarchies (`Rigidbody`, `Animator`, `Animation`, `InteractableObject`, `Player`, `MovingPlatform`, `WindowBreaker`, `LampController`). Runs AVX2/SSE2 cell classification in `EngineFixesNative.dll` (`EngineFixesClassifyLodCells` / `EngineFixesClassifyOpticCells`) and writes `0x80` forced-culled flags directly into Unity's `LODGroupManager` table while keeping shadow casters within `shadowDistance` and scoped optic frustums intact.
+  - **Hardening**: Computes true world-space AABBs from `MeshFilter.sharedMesh.bounds` transformed by `localToWorldMatrix` for renderers disabled at scan time (never collapsing cell spheres to zero); samples `QualitySettings.shadowDistance` in `Update()` rather than `Camera.onPreCull` so DERP overrides never shrink the shadow keep radius; evaluates the `mainCam ∪ opticCam` union in a single pose-cached pass so `FPS Camera` and `BaseOpticCamera` never ping-pong `TryForceCull`/`Unforce` while scoped; resolves live swap-removed `LODGroup` slots via `*(uint*)(expectedNative + 0x70)` with backpointer validation and clears `0x80` across all Unity per-camera persistent `masks[]` caches on `Unforce()`.
+- **`CullingManagerOpt`**: Double-buffered atomic dirty-slot `CullingObject` visibility updates, O(1) `SetAutocullVisibility` hook, 20-bucket round-robin light culling (`CullingLightObject` / `CullingAdvancedLightObject`), dense-array `CullingJob` traversal, and stationary frustum skipping (auto-disabled if non-standard subclasses appear).
+- **`LightSystemsOpt`**: Drives `BaseLightSystem` (`List<BaseLight>._version`-tracked dense `AreaLight`/`TubeLight` partitions, hoisted `Time.deltaTime`, steady-state `SetPropertyBlock` skip + 1/64 periodic refresh) and `LampSystem` (20-bucket steady schedule with instant promotion for flickering/switching lamps) externally without patching any Mono generic base class.
+- **`ShadowCasterCuller` + `ShadowCullMath`**: Splits level `ShadowsOnly` proxies (`164,223` proxies + `3,754` pure-`ShadowsOnly` LODGroups on *Streets*) into separate directional vs local shadow masks (including inactive level lights so lamp switches never lose shadows), prunes dead layers, clamps Layer 21 local-only proxies (`26,861`) to `40/50 m`, spatially culls directional proxies on a `16 m` grid (`15/15/10 m` floor/cushion/hysteresis + `0.5 m` tiny-prop cutoff, configurable down to `0` for exact vanilla), uses a `1 m` stationary idle gate + sqrt-free `NextCellStateSqr`, and restores proxies cleanly before `DistantShadow.InvalidateRenderers()`.
+- **`DistantShadowIdleGate`**: Pauses the 68,478-object 4K `DistantShadow` depth-pass rebuild loop once warmup completes until the camera moves `>= 120 m` or the sun shifts `>= 1.0°`, preserving active blend transitions and guarding `!TODSkyProvider.IsAvailable || MasterCamera == null || !MasterCamera.enabled`.
+
+### 2.3 Rendering & Raid Fixes (`Client/Systems/RaidFixes.cs`)
+
+- **Hidden menu video pause**: Pauses hidden main-menu `VideoPlayer` components during raids and resumes them on return to menu (stays active even during A/B pause so video decoding never pollutes benchmarks).
+- **Off-camera `AmbientLight` skip**: Skips `AmbientLight` buffer/stencil prep for non-drawing cameras (`Dictionary<int, WeakReference<MonoBehaviour>>`, zero leaked camera refs).
+- **Idle GPU waste trims**: Disables `DistantShadow` dual-map blend sampling once the 0.5 s fade finishes, and skips idle fullscreen screen effects (`BloodOnScreen`, stuck death fade, `Grayscale`, `DistortCameraFX`) until actually active.
+- **Material-sorted opaque geometry**: Applies `OpaqueSortMode.NoDistanceSort` to the main raid camera to reduce shader/material state churn (restored on raid end / disable).
+- **Non-local muzzle shadow removal**: Disables shadow casting on other players'/bots' `MuzzleLight`s via `ConditionalWeakTable<MuzzleLight, LightShadows[]>` (restored symmetrically on raid exit / disable).
+- **Failed-spawn & airdrop leak fixes**: Prevents failed bot-spawn `BotCreationData` / `SpawnDelaysService` / bot-renderer dictionary accumulation and fixes landed airdrop rigidbody/static retention using `int` instance IDs only.
+
+### 2.4 Physics & Movement (`Client/Systems/`)
+
+- **`PhysicsFixes`**:
+  - **16×16 MBP broadphase**: Applies finer `16×16` multi-box pruning regions cleanly at scene load via `LevelPhysicsSettings.ApplySettings` postfix (preserving map `_regionBounds`, never touching SceneQuery casts).
+  - **Auto-guarded `HitCollider` trigger matrix prune**: Prunes unused `HitCollider` (Layer 16) trigger pairs while scanning all loaded and newly loaded assemblies for third-party `IPhysicsTrigger`/`OnTrigger*` listeners, and auto-disables cleanly when an external listener is present (e.g. `tarkin.doordash`).
+  - **Opt-in steady 60 Hz raid physics accumulator (`CapRaidPhysics60Hz`, default `false`)**: Clean-room fixed-step accumulator (`PhysicsRateMath`) on `PhysicsExtensions.Simulation.SmoothSimulate` holding exact `60.0 Hz` from `61–240 fps`, draining pending `_owed` cleanly across 60 fps oscillations (`58/62 fps` ratio ~`1.00`, strictly clamped to `MaxSmoothPhysicsDeltaTime`), and dropping residual debt only on true hitches.
+- **`VaultingPerfOpt`** (auto-yields to `BetterClimbing`): Fixes all 4 vanilla vaulting bugs: `MoveInputTranslator` `VaultingEnd` hold desync (plus Alt-Tab focus release), `MovementContext.AutoVaultingSettingEnabled` leaking onto AI bots/bosses/BTR, idle/airborne/prone/non-local `DoVaultingTick` raycast spam, and `ObstacleCalculatorModel.CalculateMainObstacle`'s ~41 wasted flat-ground raycasts + duplicate plateau checks (`AutoVaultScanHz = 20`).
+- **`CombatPhysicsOpt`**: Lossless `ColliderExtrusion.Calculate` disabled-collider guard (stops disabled AI `PlayerOverlapManager` colliders at `(0, 0, 0)` from saturating `OverlapSphereNonAlloc`/`ComputePenetration`), distant `Shell` casing physics cull (`25 m` default, `0` disables), `LaserBeam.LateUpdate` shader-ID/layer cache + distant steady non-local raycast throttle, and distant/behind-camera `VehicleBase.SnapToSurface` BTR throttle (`12.5 Hz`).
+
+### 2.5 Memory, GC & Frame Allocations (`Client/Systems/`)
+
+- **`RaidGcController` + `RaidGcMath`**: Opt-in raid GC pause (`PauseRaidGc = false` default) with configurable heap-growth safety valve (`4 GB` default, clamped `>= 1 GB`) and `InventoryGcCoordinator` wrapping `SPT.Custom.MemoryCollectionPatch` into bounded `20 ms` `GarbageCollector.Mode.Manual` slices gated by minimum heap growth (`512 MB`) and cooldown (`45 s`), always restoring `GCMode = Enabled` on raid exit, toggle-off, or teardown.
+- **`FrameAllocOpt`**:
+  - `ReuseTlsBuffers`: Compiled `DynamicMethod` on `Mono.Net.Security.BufferOffsetSize2.Reset` reusing 16 KB TLS buffers in-place when length matches `InitialSize`.
+  - `ReuseEmptyGuiLayout`: Compiled `DynamicMethod` on `GUILayoutUtility.Begin` resetting untouched empty `GUILayoutGroup` entries in-place on `EventType.Layout`.
+  - `CacheCloudCommandBuffer`: Hardened `CommandBufferManager.UpdateOnRenderObject` cache with `m_Ptr != IntPtr.Zero` disposal check, `(pixelWidth, pixelHeight, qualityLevel)` invalidation, periodic attachment verification, and `SSAA` refresh.
+  - `TrimVanillaFrameAllocs`: Zero-alloc `Weapon.GetUnderbarrelWeapon`/`GetLauncherSlot`, non-`gshared` value-type `MyExtensions.IsNullOrEmpty<char>`, lazy `ImprovementController.Update`, zero-alloc `AmbientLight.DrawStencilShadow`, and cached static `GameWorld` player-tick delegates.
+
+### 2.6 Menu, Trader, Stash & Inventory UI (`Client/Systems/MenuUiOpt.cs`, `MenuUiHelpers.cs`)
+
+- **`FastMongoIdParse`**: Inline zero-alloc 24-char hex parser (`HexParse`) for `MongoID(string)`/`ConvertTimeStamp`/`ConvertCounter`, hoisted `ItemTemplate.IsChildOf` parse, and CWT-cached `HashSet<MongoID>` lookup for `TraderSettings.HandbookEntities.Contains`.
+- **`FastItemDeserializer`**: Direct `JObject.Properties()` walk, O(1) `JsonPropertyAttribute` map, and re-entrancy-safe `[ThreadStatic]` `JsonSerializer` reuse for `ItemDeserializer.CreateItem` and `JsonExtensions.ParseJsonTo`.
+- **`FastWishlistEvents`**: O(1) array-backed `FastDelegateList` subscriber hubs per `WishlistManager` with full toggle/Hideout drain safety.
+- **`FastHandbookLookup`**: `gshared`-safe `object? __instance` prefix on `BaseHandbook<HandbookNode>.IsChildOf` with zero-alloc parent walk and per-snapshot `RootNode` miss cache.
+- **`FastFilterPanel`**: Cached `[ThreadStatic]` `Type.IsAssignableFrom` pair table for `FilterPanel.FilterItemByType`, zero-alloc register/unregister, O(1) `HandbookFilterPanel` category index, and redundant `FilterTab.SetInteractable` guards (including `ButtonFeedback`).
+- **`TrimTradingItemViewRebuilds`**: Single-pass transparency/visibility in `TradingItemView.SetPrice`/`UpdateInfo`, zero-alloc container grid scan in `SetContainerCanvasGroup`, and unchanged-state `SetActive`/`CanvasGroup`/TMP/`SetNativeSize` guards across `TradingItemView` and `WishlistGridView`.
+- **`FastCompoundExtraSize`**: Re-entrancy-safe `[ThreadStatic]` `List<Item>` LIFO traversal with cached concrete `ContainerCollection` subclass dispatch replacing `CompoundItem.CalculateExtraSize`'s `new Stack<Item>()` + `Slot.get_Items` iterator allocations (100% compatible with `ozen.Foldables` postfixes).
+- **`FastUiBindableEvents`**: Lazy-promoting Single-Bridge-Delegate `FastDelegateList` hubs stored directly in the event's private backing field (`0` bytes for 0/1-subscriber events, zero CWT ephemerons, 100% immune to Mono JIT inlining of tiny `Invoke`/`Dispose` methods and `async` state machines) across 5 high-churn non-generic events: `Diz.Binding.BindableEvent.Event_0`, `UICanvasScalerController.OnResolutionChanged`, `ItemController.ExamineEvent`, `InventorySelectableItemContext.SelectionContextWrapper.OnItemSelected`, and `ItemContext.OnDisposed`.
+
+---
+
+## 3. Explicit Non-Goals (Permanently Excluded)
+
+To guarantee zero AI-mod breakage, zero visual wallhacks, zero lost loot, and zero menu crashes, EngineFixes permanently excludes:
+
+- Software depth/Hi-Z occlusion culling (zero-bounds wallhack, DLSS/FSR viewport mismatch, transient occluder stickiness).
+- Bot `Animator` throttling, speed-scaling, or native animator pausing (breaks `ORBIT` and `SAIN`, causes FOV-entry teleports, moonwalking bots, pooled-weapon bricking, and dead-ragdoll revival).
+- Bot IK / `VisualPass` bone suppression (corrupts `CurrentFireport`/`Head` within 40 m).
+- Culled bot weapon hiding (triggers `CullUpdateTransforms` fireport freeze and conflicts with `ORBIT`).
+- Custom HTTP keep-alive backend sender replacements (Mono `ServicePointScheduler` return-to-menu crashes, main-thread `Task.Wait` deadlocks, zlib UTF-8 fallback storms).
+- Bot spawn profile throttling / `LoadBots` replacement / `JobScheduler.FrameTicks` overrides / off-thread `Profile` construction.
+- Shortened corpse ragdoll settle timeouts (unlootable corpses behind cover).
+- Frame-skipping physics rate hacks, distant environment/bot detail downgrades, and scope-in / PiP dual-camera tricks (owned by `SPT-Dynamic-External-Resolution` / DERP).
+
+---
+
+## 4. Measured Benchmarks
+
+All measurements recorded on **Ryzen 7 9800X3D · 64 GB RAM · RTX 4080 SUPER · Windows 11 26100 · SPT 4.1.6** using [SPT-Telemetry](https://github.com/odt1/SPT-Telemetry) with locked clear weather, frozen camera, interleaved flanking baselines (`Base_0` / `Test_1` / `Base_1` / `Test_2` / `Base_2`), WPR/xperf ETW, and PresentMon.
+
+### 4.1 *Streets* - Interleaved Bracketed A/B (`EngineFixes ON` vs `Disable all fixes`)
+
+| Scenario | Run | EngineFixes ON (`Base_0/1/2` p50) | EngineFixes OFF (`Disabled_1/2` p50) | Frame Delta (95% CI) | FPS Gain | CPU Busy Δ | GPU Busy Δ | Confounds |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| *Streets* Unscoped (Low `1c/27m`, `Workers=6`, `Spin=500 us`) | `20261203-235804` | **`5.74 / 5.72 / 5.70 ms`** (~175 FPS) | `7.46 / 7.53 ms` (~133 FPS) | **`-1.74` / `-1.82 ms`** (`[-1.86, -1.69]`) | **`+42 FPS`** (`-24.0%`) | `-1.69..-1.80 ms` | `-0.21..-0.25 ms` | 7/7 PASS (`0.04 ms` spread) |
+| *Streets* Unscoped (Low `1c/26m`, `Workers=6`, `Spin=50 us`) | `20261204-000102` | **`5.66 / 5.65 / 5.66 ms`** (~177 FPS) | `7.44 / 7.50 ms` (~134 FPS) | **`-1.78` / `-1.85 ms`** (`[-1.88, -1.73]`) | **`+43 FPS`** (`-24.6%`) | `-1.76..-1.83 ms` | `-0.23..-0.26 ms` | `0.02 ms` spread |
+| *Streets* Scoped PiP (Ultra Max `4c/80m`, 16 GB VRAM, defaults) | `20261204-045041` | **`8.80 / 8.78 / 8.82 ms`** (~114 FPS) | `11.24 / 11.14 ms` (~89 FPS) | **`-2.45` / `-2.34 ms`** (`[-2.51, -2.30]`) | **`+25 FPS`** (`-21.4%`) | `-2.33..-2.41 ms` | `-0.14..-0.19 ms` | `0.04 ms` spread (`0.5%`, Main `-0.80 ms`, Optic `-1.05 ms`) |
+| *Streets* Thermal PiP (Ultra Max `4c/80m`, 16 GB VRAM, defaults) | `20261204-045247` | **`8.38 / 8.56 / 8.34 ms`** (~119 FPS) | `11.21 / 11.47 ms` (~88 FPS) | **`-2.74` / `-3.02 ms`** (`[-3.08, -2.70]`) | **`+31 FPS`** (`-25.4%`) | `-2.79..-3.04 ms` | `-0.17..-0.44 ms` | `0.22 ms` spread (Main `-0.90 ms`, Optic `-1.07 ms`) |
+
+Key telemetry counters verified on *Streets* (including Ultra Max `4`-cascade / `80 m` / `30,325`-caster load):
+- `StaticLodCuller`: `86,141-87,165` static LODGroups skipped cleanly at Ultra `80 m` shadow distance (`106,656-107,000` at Low `27 m`) -> `0` OFF every phase. The single-pass `main ∪ optic` union fix (`0235747`) cut `StaticLodCuller` + `LodGroupNative` MainThread share while scoped from `9.65%` (`6,449` samples pre-fix in `20261204-020459`) down to **`0.08%`** (`54` samples total across the entire 5-phase Ultra scoped sweep `20261204-045041`, a **`120x`** reduction).
+- `ShadowCasterCuller`: `164,223` static `ShadowsOnly` proxies + `3,754` pure-`ShadowsOnly` LODGroups partitioned (`~188-217` fewer draw calls, `~274-335` fewer SetPass calls, and `-410..854` JobWorker `ProcessShadowCasterNodeVisibility` samples, saving `+14.1%` JobWorker share on Ultra `4`-cascade shadows).
+- `MonoRuntimePatches`: Eliminated `350-452` Main-thread `GC_dirty_inner` samples (`-10.0%..-12.8%` Main share) when enabled.
+
+### 4.2 10-Minute Full Raid Endurance & Compatibility Smoke (*Lighthouse*, `AsOnline` Bots + `ORBIT` + `SAIN`)
+
+Full 7-stage automated smoke run (`20261204-040336_lighthouse_enginefixes_lighthouse_10m`, default settings, `15-25` live bots including `ExUsec` Rogues, PMCs, Scavs, and Zryachiy):
+- **Stability & safety**: **`0` `EngineFixes` errors or warnings**, `0` crashes, `0` dropped PresentMon frames, `0` `EngineFixes` post-raid static leaks across `74` tracked raid objects, `0` `gshared` hazards, clean `38.1 s` raid load and `3.7 s` raid unload back to Main Menu.
+- **Mono heap endurance**: `4,338.6 MB -> 4,254.1 MB` (`-84.5 MB` net over `586 s`).
+- **Live combat performance**: `109.7 FPS` p50 (`9.11 ms`, `18` bots, mid-raid); `87.4 FPS` unscoped / `70.0 FPS` scoped (`11.45 / 14.29 ms`, `16` bots, `5` in combat, `50` skinned meshes, `1,607` scoped frames + `350` ADS transitions), with `StaticLodCuller` + `LodGroupNative` at just `0.75%` Main and `ShadowCasterCuller:Step` at `0.02%` Main.
+
+### 4.3 `JobWaitSpinUs` × `JobWorkerThreads` Replicated Grid (*Streets* Unscoped, 9800X3D 8C/16T)
+
+Two independent 21-phase interleaved sweeps (`20261204-030621`, spread `0.07 ms` and `20261204-031317`, spread `0.13 ms`) against flanking `Base_*` (`Workers=6`, `Spin=50 us`):
+
+| Configuration | Run 1 (`030621`) Δmedian (95% CI) | Run 2 (`031317`) Δmedian (95% CI) | Main Draw Δ | Takeaway |
+|---|---:|---:|---:|---|
+| **`W6_Spin500`** (`Workers=6`, **`Spin=-1` / `500 us` cached**) | **`-0.11 ms [-0.16, -0.07]`** (`5.79 ms`) | **`-0.12 ms [-0.17, -0.07]`** (`5.79 ms`) | **`-0.23 / -0.20 ms`** | **Clear winner (`5.79 ms` in both runs)** |
+| `Vanilla_W7_PatchOff` (`Workers=7`, patch OFF, `500 us`) | `-0.09 ms [-0.13, -0.03]` (`5.77 ms`) | `-0.11 ms [-0.16, -0.08]` (`5.85 ms`) | `-0.20 / -0.24 ms` | Same `500 us` wakeup win, `+58%` more spin CPU (`QPC`+`ujob_wait_for`) |
+| `W6_Spin100` (`100 us`) | `-0.03 ms [-0.07, +0.02]` | `+0.05 ms [+0.01, +0.10]` | `0.00 / +0.01 ms` | Still falls asleep mid-`Main Draw` |
+| `Base` (`W6_Spin50`), `W6_Spin25`, `W6_Spin10` | `0.00..+0.01 ms` | `-0.02..+0.01 ms` | `0.00..+0.01 ms` | `+0.11 ms` slower than `500 us` |
+| `W6_Spin0` / `W7_Spin0` (`0 us`, immediate sleep) | `+0.01 / +0.02 ms` | `+0.07 / +0.07 ms` | `+0.00..-0.05 ms` | Worst spin latency (`lane_try_steal` drops `64 -> 13` samples) |
+| `W7_Spin50` / `W5_Spin50` | `+0.10 / +0.10 ms` | `+0.03 / -0.04 ms` | `-0.07..-0.15 ms` | `6`–`7` workers optimal on 8C/16T |
+| `W4_Spin50` (`4` workers) | `+0.18 ms [+0.13, +0.24]` | `+0.12 ms [+0.07, +0.16]` | `-0.10 / -0.10 ms` | Clearly worker-starved |
+
+**Why `500 us` (`-1`, default) wins decisively**: Reducing `JobWaitSpinUs` to `0–100 us` puts the Main thread into Windows kernel sleep mid-`Main Draw` instead of letting it steal and finish `150–400 us` render jobs (`lane_try_steal` drops from `64` to `13` samples), costing **`+0.20..+0.23 ms`** in `Main Draw` and **`+0.11..+0.12 ms`** net frametime. Keeping `JobWaitSpinUs = -1` (`500 us` cached) with `FastUnityJobWait = true` preserves the full work-stealing benefit while cutting spin-loop `QPC`/`ujob_wait_for` samples by **`-37%`** (`125 -> 79` samples).
+
+### 4.4 Main Menu, Trader, Stash & Flea Stutter / Allocation Purge
+
+Paired interactive Main Menu / Trader / Stash / Flea / Tasks profiling (20 s active ETW + PresentMon + Mono BDWGC allocation profiler):
+
+| Metric | Vanilla Baseline | With Menu/UI & Alloc Fixes | Delta |
+|---|---:|---:|---:|
+| Max menu hitch | `463.5 ms` | **`204.9 ms`** | **`-55.8%`** |
+| `>= 200 ms` freezes | `6` | **`1`** | **`-83.3%`** |
+| `>= 100 ms` freezes | `17` | **`5`** | **`-70.6%`** |
+| `>= 50 ms` stutters | `45` | **`20`** | **`-55.6%`** |
+| p99 frametime | `71.11 ms` | **`25.91 ms`** | **`-63.6%`** |
+| p95 frametime | `11.15 ms` | **`7.59 ms`** | **`-31.9%`** |
+| Jitter | `2.98 ms` | **`1.32 ms`** | **`-55.7%`** |
+| Active menu allocation rate | `21.194 MB/s` | **`10.695 MB/s`** | **`-49.5%`** |
+| Idle main menu allocation rate (`ODT-EngineFixes 0.13.0`) | `1.251 MB/s` | **`0.259 MB/s`** (`0.083 MB/s` Main, `0` GC) | **`-79.3%`** |
+| UI rebuild hooks / frame (`TradingItemView` layouts) | `359.27 /f` | **`220.10 /f`** (`-83.8%` on `ItemViewBottomLayoutGroup`) | **`-38.7%`** |
+
+Verified **`0.000 MB/s`** on every targeted allocator in `ODT-EngineFixes 0.13.0`: `CompoundItem.CalculateExtraSize` (was `0.593 MB/s`), `JsonConverter[]` (`0.856 MB/s`), `WishlistManager` (`0.501 MB/s`), `MongoID`/`HandbookEntities` (`0.301 MB/s`), `BaseHandbook.IsChildOf` (`0.283 MB/s`), `FilterPanel` (`0.223 MB/s`), `Diz.Binding.BindableEvent` (`0.173 MB/s`), `UICanvasScalerController.OnResolutionChanged` (`0.099 MB/s`), and `ItemController.ExamineEvent` (`0.071 MB/s`).
+
+---
+
+## 5. Configuration Schema (F12)
+
+EngineFixes exposes **7 sections** (`55` config entries, zero forbidden BepInEx key characters):
+
+- **Standard (visible by default)**:
+  - `1. Native Runtime Patches`: `Enable native runtime patches` (`true`), `Job worker threads (0 for game default)` (`0`).
+  - `2. Culling and Shadows`: `Enable culling and shadow optimizations` (`true`).
+  - `3. Rendering and Raid Fixes`: `Enable rendering and raid fixes` (`true`).
+  - `4. Physics and Movement`: `Enable physics and movement optimizations` (`true`), `Cap raid physics simulation at 60 Hz` (`false`).
+  - `5. Memory and GC`: `Enable memory and allocation optimizations` (`true`), `Keep GC paused during raids (high-RAM PCs)` (`false`).
+  - `6. Menu and UI Performance`: `Enable menu and UI optimizations` (`true`).
+  - `7. Diagnostics and A/B`: `Disable all fixes (A/B test)` (`false`, always resets to `false` on launch).
+- **Advanced (`IsAdvanced = true`)**: Individual toggle switches and tuning knobs for every native patch group, `JobWaitSpinUs` (`-1..1000`), `ShadowProxyMinSize` (`0..1.5 m`), `DistantShadow` idle move/sun thresholds (`120 m` / `1.0°`), `AutoVaultScanHz` (`20`), `ShellPhysicsMaxDistance` (`25 m`), `RaidGcHeadroomGb` (`4 GB`), `InventoryGcMinGrowthMb` (`512 MB`) / cooldown (`45 s`), all 8 Menu/UI sub-fixes, and `Log detailed patch status`.
+
+---
+
+## 6. Building & Verification from Source
+
+Requirements: `.NET 10 SDK`, MSYS2 UCRT64 (`gcc`, `as`, `objcopy`, `strip`), and an SPT 4.1.6 install.
+
+```powershell
+# 1. Build EngineFixesNative.dll (MSYS2 UCRT64 via Git Bash; imports KERNEL32 + UCRT only)
+bash Native/build.sh
+
+# 2. Assemble & verify all 17 x86-64 GAS code caves against runtime binaries and C harnesses
+bash tools/asm/verify_all.sh
+
+# 3. Build Release plugin (stages BepInEx/plugins/ODT-EngineFixes/)
+dotnet build Client/EngineFixes.Client.csproj -c Release -p:SptPath="C:\Games\SPT"
+
+# 4. Run automated offline test suite (10/10 tests: PatchBytesSafe 250-cycle/4.6B-call stress,
+#    SIMD cell classifier parity, PhysicsRateMath, ShadowCullMath, RaidGcMath, HexParse,
+#    FastDelegateList, 55-key config audit, and 79 live EFT/Unity/SPT PE metadata targets)
+dotnet run --project Tests/EngineFixes.Tests/EngineFixes.Tests.csproj -c Release
+
+# 5. Build a release ZIP into dist/ODT-EngineFixes-<version>.zip
+pwsh -NoProfile -File tools/package.ps1
+```

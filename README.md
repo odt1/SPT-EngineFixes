@@ -1,46 +1,59 @@
-# ODT-EngineFixes
+# SPT-EngineFixes
 
 Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1.6 (`EscapeFromTushonka.exe`).
 
-EngineFixes focuses exclusively on verified, lossless or tightly bounded engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations — with zero bot AI throttling, zero animator pausing, zero depth-occlusion wallhacks, and zero custom HTTP backend replacements.
+**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (`135 -> 198` on *Streets* without bots on my rig), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry).
 
-## Highlights
+## Select highlights that were fixed, buckle up
 
-- **Native runtime patches (`UnityPlayer.dll` + `mono-2.0-bdwgc.dll`)**: In-memory PE RSDS build-ID verified, GAS-assembled x86-64 AVX2/SSE2 optimizations applied and restored stop-the-world via `EngineFixesNative.dll` (`GC_dirty_inner`, `mono_gc_wbarrier_set_field`, cooperative-GC safe-region stubs, renderer visibility scan, `NotifyInvisible`, lockless `IsStateMachineBehaviour`, zero-agent NavMesh obstacle skips, O(1) light count, LOD loop v2, shader property lookups and STLF-free packing, light culling loops, UI `RectTransform`/`Canvas` pass, and cached QPC `ujob_wait_for` spin budget plus optional `JobWorkerCount`).
-- **Culling, lighting, and shadow optimizations**: Spatial static `LODGroup` frustum/distance/scope culler with disabled-renderer mesh bounds and swap-remove safety, double-buffered dirty-slot `CullingManager` + dense `CullingJob`, `BaseLightSystem` and `LampSystem` steady-state optimization without Mono `gshared` generic patches, static `ShadowsOnly` proxy culling, and `DistantShadow` idle gating.
-- **Rendering and raid fixes**: Hidden menu video pausing, off-camera `AmbientLight` buffer skipping, completed `DistantShadow` blend suppression, idle fullscreen screen-effect skipping, material-sorted opaque geometry, non-local muzzle shadow removal, hardened cloud `CommandBufferManager` caching, and fixes for the base game's bot-renderer dictionary, `SpawnDelaysService`, and landed airdrop rigidbody leaks.
-- **Physics and movement**: Scene-load `16x16` multi-box pruning broadphase regions, auto-guarded `HitCollider` trigger matrix pruning (yields automatically if any external mod registers a physics trigger listener), the base game's 4 auto-vaulting raycast fixes (yields automatically to `BetterClimbing`), combat physics trims (`ColliderExtrusion`, distant `Shell` casings, `LaserBeam`, distant out-of-view BTR surface snaps), and an opt-in steady 60 Hz raid physics accumulator.
-- **Memory, GC, and menu/UI responsiveness**: Opt-in raid GC pausing with configurable heap-growth safety valve and bounded 20 ms inventory incremental GC slices, Mono TLS buffer reuse, empty Unity `OnGUI` layout reuse, per-frame allocation trims, zero-alloc `MongoID` parsing, pooled `Newtonsoft.Json` item deserialization, O(1) wishlist and UI/inventory bindable event hubs, cached handbook lookups, `FilterPanel`/`HandbookFilterPanel` indexing, `TradingItemView` rebuild trimming, and zero-alloc `CompoundItem.CalculateExtraSize` traversal.
+- Brute-forcing ~200,000 shadow-casting objects every call in the game's `MainThread` to draw a table in an apartment 2 km away from you is *quite* a creative decision from a realism standpoint, but I'm just a casual, what do I know. You needed to scan only 149 btw.
+- You thought that your bleeding-edge CPU with AVX2/SSE2 instructions would help you get more out of Tushonka? Well, *now* it will.
+- Some *unnamed-game-company* didn't work around managing the BTR driver's intrusive thoughts about jumping over literally every fence in the whole digital world every frame. Now he is properly medicated. (And your own PMC also stopped firing 41 raycasts per frame into completely flat ground just to verify it isn't a vaultable fence.)
+- The garbage collector was slamming the emergency brakes across your entire CPU every single time a piece of data moved millions of times a second, just to put a sticky note on it saying "check this later" - even when the sticky note was already there. Taught it how to read.
+- The sun in Tushonka is a true tryhard - it forced the engine to re-paint 68,478 distant shadows onto a massive 4K canvas every minute on an infinite loop. While remaining stationary. Gave it a calendar and told it to take a nap.
+- Every time a thread waited on a Unity job, it ran `strlen` + `BootConfig` lookup + `sscanf` + `double` division inside the job-wait spin loop on every single wait (~4–8% of the `MainThread`) looking for a `"job-system-wait-spin-time-ns"` value. The value was never there.
+- Bots are very heavy to run in Tushonka!!1! True, especially when they bash their dumb invisible heads against world origin `(0, 0, 0)` every frame saturating the physics loop.
+- Every single spent shell casing bouncing around in a scav shootout 180 meters away was still simulating full raycast bounce physics so it could authentically ricochet off a curb. Realism.
+- Even 20 minutes deep into a raid, the hidden background videos were still silently decoding the entire time, just in case you missed the main-menu vibes. Pause was pressed.
+- Compiling Linux from scratch was stopped every time when opening a trader or clicking around your stash.
+- Every single frame, your PMC was allocating fresh memory just to check whether an underbarrel grenade launcher had magically sprouted onto your rifle since the last frame. Spoiler: it hadn't.
+- The HUD acted as a bipolar interior designer: 80% of the time, it forced Unity to tear down the entire UI and re-measure every pixel on your screen-only to put every icon back in the exact same spot... 4-byte fix.
+- Full-screen bleeding, death fade, heat distortion, and grayscale post-FX shaders happily kept running even when you were healthy, alive, and not standing in fire. Made them not.
+- Before drawing a frame, Unity checked whether every light in the map had moved - and then re-checked three more times in the exact same frame, just in case a bolted-down streetlamp decided to go for a walk in the last 0.002 milliseconds.
+- And the best part? The moment you look through a scope, the game proudly ran that *exact same* 200,000-object shadow scan mentioned above *twice* per frame. For **extra** realism.
 
-## Compatibility
 
-- **AI mods**: Built for full compatibility with `ORBIT`, `SAIN`, `SPT-BigBrain`, and `SPT-Waypoints` (never touches bot `Animator`s, IK, `VisualPass`, `MovementContext` AI movement, bot weapons, or bot spawn throttling).
-- **Companion client mods**: Composes cleanly with `SPT-Dynamic-External-Resolution` (DERP), `BetterClimbing` (automatic vaulting yield), `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName`, and `ODT-Telemetry` (native caves are exposed for automatic ETW symbolization).
-- **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
+> Want the full list of fixes, x86-64 code caves, safety guarantees, benchmarks, and build instructions? Head over to [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
-## Configuration (F12)
+## Credits
 
-Press `F12` (BepInEx ConfigurationManager) to configure EngineFixes. Standard mode shows clean master switches for each of the 6 optimization groups plus high-impact options (`Job worker threads`, `Cap raid physics simulation at 60 Hz`, `Keep GC paused during raids`, and `Disable all fixes (A/B test)`). Enable **Advanced settings** in ConfigurationManager to toggle individual sub-fixes and tuning thresholds.
+Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (thank you **morphox**!) and cleanly re-implemented from binary/decomp ground truth.
 
 ## Installation
 
-1. Remove `BepInEx/plugins/Smoothie` if installed.
+1. If you previously installed **Smoothie**, remove `BepInEx/plugins/Smoothie` (or move it out of `BepInEx/plugins/`).
 2. Extract the release archive into your SPT 4.1.6 root folder so `BepInEx/plugins/ODT-EngineFixes/` contains both `ODT-EngineFixes.dll` and `EngineFixesNative.dll`.
+3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box.
 
-## Building from Source
+## Configuration (F12)
 
-```powershell
-# 1. Build EngineFixesNative.dll (MSYS2 UCRT64 via Git Bash)
-bash Native/build.sh
+Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak things live without restarting:
 
-# 2. Verify all 17 x86-64 GAS code caves against EscapeFromTushonka.exe runtime binaries
-bash tools/asm/verify_all.sh
+- **Standard view** keeps it clean: one master switch per optimization category plus the handful of high-impact knobs you might actually care about (`Job worker threads`, opt-in `Cap raid physics simulation at 60 Hz`, opt-in `Keep GC paused during raids (high-RAM PCs)`, and `Disable all fixes (A/B test)` so you can toggle the entire mod off mid-raid and watch your FPS tank in real time).
+- **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 55 individual fix toggles and tuning sliders if you like tinkering.
 
-# 3. Build plugin & run automated offline verification suite
-dotnet build Client/EngineFixes.Client.csproj -c Release -p:SptPath="C:\Games\SPT"
-dotnet run --project Tests/EngineFixes.Tests/EngineFixes.Tests.csproj -c Release
-```
+> **High-RAM tip (32 GB+)**: Enabling `Keep GC paused during raids` eliminates mid-firefight garbage collection stutters completely. It comes with an automatic heap-growth safety valve (default `4 GB`) and bounded `20 ms` incremental cleanup slices when you open your inventory, so your RAM never runs away.
+
+## Compatibility
+
+- **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`.
+- **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist). Also yields vaulting automatically if `BetterClimbing` is installed, and pairs with `SPT-Dynamic-External-Resolution` (DERP) for scope-in / PiP rendering.
+- **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
+
+## Technical Details & Benchmarks
+
+See [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for the complete module-by-module breakdown, native x86-64 cave architecture, safety invariants, measured *Streets* & Main Menu telemetry benchmarks, and instructions for building and running the offline verification suite from source.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).
