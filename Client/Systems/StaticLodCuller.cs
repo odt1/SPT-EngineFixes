@@ -53,9 +53,10 @@ internal static class StaticLodCuller
     private const float TooFarSafetyMeters = 10f;
     private const float TooFarMinDistance = 30f;
 
-    // Stationary main-camera skip thresholds (re-evaluates whenever optic ran or PerfectCulling switched).
+    // Stationary camera skip thresholds (re-evaluates whenever pose/FOV/zoom changes or PerfectCulling switches).
     private const float MoveEpsilonSqr = 0.04f; // 0.2 m
-    private const float RotDotThreshold = 0.99999f;
+    private const float RotDotThreshold = 0.99999f;      // ~0.51 deg for main FOV
+    private const float OpticRotDotThreshold = 0.999999f; // ~0.16 deg for zoomed optic cone
     private const float ScalarEpsilon = 1e-4f;
 
     // Bit masks matching Native/lodcull.c outFlags.
@@ -108,6 +109,8 @@ internal static class StaticLodCuller
     private static byte[] _cellAppliedState = Array.Empty<byte>();  // AppliedUnforced / AppliedForced / AppliedMixed
     private static float[] _cellNear = Array.Empty<float>();
     private static byte[] _cellFlags = Array.Empty<byte>();
+    private static float[] _opticNear = Array.Empty<float>();
+    private static byte[] _opticFlags = Array.Empty<byte>();
 
     // Flat per-group data ordered by cell.
     private static int _groupCount;
@@ -122,7 +125,7 @@ internal static class StaticLodCuller
     private static readonly Plane[] FrustumPlanes = new Plane[6];
     private static readonly float[] PlanesFloat = new float[16];
 
-    // Main-camera stationary cache.
+    // Main + active-optic stationary union cache (eliminates per-frame Main <-> Optic ping-pong).
     private static bool _lastMainPoseValid;
     private static Camera? _lastMainCam;
     private static Vector3 _lastMainPos;
@@ -130,6 +133,11 @@ internal static class StaticLodCuller
     private static float _lastMainFov;
     private static float _lastMainKeepDist;
     private static float _lastMainLodBias;
+    private static bool _lastOpticActive;
+    private static Camera? _lastOpticCam;
+    private static Vector3 _lastOpticPos;
+    private static Quaternion _lastOpticRot;
+    private static float _lastOpticFov;
     private static bool _dirtyFromSwitch;
 
     public static int ManagedGroups => _groupCount;
@@ -392,22 +400,18 @@ internal static class StaticLodCuller
             return;
 
         Camera? mainCam = ResolveMainCamera();
+        if (mainCam == null)
+            return;
+
+        Camera? opticCam = ResolveActiveOpticCamera();
         bool isMain = ReferenceEquals(cam, mainCam);
-        bool isOptic = false;
-        if (!isMain)
-        {
-            Camera? opticCam = ResolveActiveOpticCamera();
-            isOptic = opticCam != null && ReferenceEquals(cam, opticCam);
-            if (!isOptic)
-                return;
-        }
+        bool isOptic = opticCam != null && ReferenceEquals(cam, opticCam);
+        if (!isMain && !isOptic)
+            return;
 
         try
         {
-            if (isOptic)
-                EvaluateOpticCamera(cam);
-            else
-                EvaluateMainCamera(cam);
+            EvaluateCameras(mainCam, opticCam);
         }
         catch (Exception ex)
         {
@@ -453,47 +457,86 @@ internal static class StaticLodCuller
         return (lodBias / (2f * tanHalf)) * TooFarSafetyFactor;
     }
 
-    private static void EvaluateMainCamera(Camera cam)
+    /// <summary>
+    /// Evaluates the union (mainCam U opticCam) in a single pass per camera pose change,
+    /// avoiding per-frame force/unforce ping-pong when FPS Camera and BaseOpticCamera both cull.
+    /// A static LODGroup stays unforced if EITHER camera needs it and forced (0x80) only when
+    /// culled by BOTH cameras.
+    /// </summary>
+    private static void EvaluateCameras(Camera mainCam, Camera? opticCam)
     {
-        Transform tr = cam.transform;
-        Vector3 eye = tr.position;
-        Quaternion rot = tr.rotation;
-        float fov = cam.fieldOfView;
+        Transform mainTr = mainCam.transform;
+        Vector3 mainEye = mainTr.position;
+        Quaternion mainRot = mainTr.rotation;
+        float mainFov = mainCam.fieldOfView;
         float keepDist = ComputeEffectiveShadowKeepDist();
         float lodBias = ComputeEffectiveLodBias();
 
+        bool opticActive = opticCam != null;
+        Vector3 opticEye = default;
+        Quaternion opticRot = default;
+        float opticFov = 0f;
+        if (opticActive)
+        {
+            Transform opticTr = opticCam!.transform;
+            opticEye = opticTr.position;
+            opticRot = opticTr.rotation;
+            opticFov = opticCam.fieldOfView;
+        }
+
         if (!_dirtyFromSwitch
             && _lastMainPoseValid
-            && ReferenceEquals(_lastMainCam, cam)
-            && Math.Abs(fov - _lastMainFov) <= ScalarEpsilon
+            && ReferenceEquals(_lastMainCam, mainCam)
+            && _lastOpticActive == opticActive
+            && Math.Abs(mainFov - _lastMainFov) <= ScalarEpsilon
             && Math.Abs(keepDist - _lastMainKeepDist) <= ScalarEpsilon
             && Math.Abs(lodBias - _lastMainLodBias) <= ScalarEpsilon)
         {
-            float dx = eye.x - _lastMainPos.x;
-            float dy = eye.y - _lastMainPos.y;
-            float dz = eye.z - _lastMainPos.z;
-            float dot = rot.x * _lastMainRot.x + rot.y * _lastMainRot.y + rot.z * _lastMainRot.z + rot.w * _lastMainRot.w;
-            if (dx * dx + dy * dy + dz * dz < MoveEpsilonSqr && Math.Abs(dot) >= RotDotThreshold)
-                return;
+            float mdx = mainEye.x - _lastMainPos.x;
+            float mdy = mainEye.y - _lastMainPos.y;
+            float mdz = mainEye.z - _lastMainPos.z;
+            float mdot = mainRot.x * _lastMainRot.x + mainRot.y * _lastMainRot.y + mainRot.z * _lastMainRot.z + mainRot.w * _lastMainRot.w;
+            bool mainStationary = mdx * mdx + mdy * mdy + mdz * mdz < MoveEpsilonSqr && Math.Abs(mdot) >= RotDotThreshold;
+
+            if (mainStationary)
+            {
+                if (!opticActive)
+                    return;
+
+                if (ReferenceEquals(_lastOpticCam, opticCam) && Math.Abs(opticFov - _lastOpticFov) <= ScalarEpsilon)
+                {
+                    float odx = opticEye.x - _lastOpticPos.x;
+                    float ody = opticEye.y - _lastOpticPos.y;
+                    float odz = opticEye.z - _lastOpticPos.z;
+                    float odot = opticRot.x * _lastOpticRot.x + opticRot.y * _lastOpticRot.y + opticRot.z * _lastOpticRot.z + opticRot.w * _lastOpticRot.w;
+                    if (odx * odx + ody * ody + odz * odz < MoveEpsilonSqr && Math.Abs(odot) >= OpticRotDotThreshold)
+                        return;
+                }
+            }
         }
 
         _dirtyFromSwitch = false;
-        _lastMainCam = cam;
-        _lastMainPos = eye;
-        _lastMainRot = rot;
-        _lastMainFov = fov;
+        _lastMainCam = mainCam;
+        _lastMainPos = mainEye;
+        _lastMainRot = mainRot;
+        _lastMainFov = mainFov;
         _lastMainKeepDist = keepDist;
         _lastMainLodBias = lodBias;
         _lastMainPoseValid = true;
+        _lastOpticActive = opticActive;
+        _lastOpticCam = opticCam;
+        _lastOpticPos = opticEye;
+        _lastOpticRot = opticRot;
+        _lastOpticFov = opticFov;
 
-        ExtractSidePlanes(cam);
+        ExtractSidePlanes(mainCam);
 
         if (!NativeBridge.TryClassifyLodCells(
                 _cellCount,
                 _cellCenters,
                 _cellRadii,
                 PlanesFloat,
-                eye.x, eye.y, eye.z,
+                mainEye.x, mainEye.y, mainEye.z,
                 ShowMargin, HideMargin, HideShare, keepDist,
                 _cellNear,
                 _cellFlags))
@@ -503,15 +546,48 @@ internal static class StaticLodCuller
                 _cellCenters,
                 _cellRadii,
                 PlanesFloat,
-                eye.x, eye.y, eye.z,
+                mainEye.x, mainEye.y, mainEye.z,
                 ShowMargin, HideMargin, HideShare, keepDist,
                 _cellNear,
                 _cellFlags);
         }
 
-        float camScale = ComputeCameraMetricScale(fov, lodBias);
+        float mainScale = ComputeCameraMetricScale(mainFov, lodBias);
+        float opticScale = 0f;
+        if (opticActive)
+        {
+            ExtractSidePlanes(opticCam!);
+
+            if (!NativeBridge.TryClassifyOpticCells(
+                    _cellCount,
+                    _cellCenters,
+                    _cellRadii,
+                    PlanesFloat,
+                    opticEye.x, opticEye.y, opticEye.z,
+                    OpticScopeMargin, keepDist,
+                    _opticNear,
+                    _opticFlags))
+            {
+                ClassifyOpticCellsManaged(
+                    _cellCount,
+                    _cellCenters,
+                    _cellRadii,
+                    PlanesFloat,
+                    opticEye.x, opticEye.y, opticEye.z,
+                    OpticScopeMargin, keepDist,
+                    _opticNear,
+                    _opticFlags);
+            }
+
+            // Optic FOV zoom stretches TooFar cutoff by the exact angular magnification ratio
+            // (1 / tan(opticFov / 2)) so distant scoped targets remain crisp.
+            opticScale = ComputeCameraMetricScale(opticFov, lodBias);
+        }
+
         byte[] flagsArr = _cellFlags;
         float[] nearArr = _cellNear;
+        byte[] opticFlagsArr = _opticFlags;
+        float[] opticNearArr = _opticNear;
         byte[] viewState = _cellMainViewState;
         float[] minMetric = _cellMinMetric;
         float[] maxMetric = _cellMaxMetric;
@@ -522,121 +598,92 @@ internal static class StaticLodCuller
             bool nearLeKeep = (f & FlagNearLeKeep) != 0;
             bool wasCulled = viewState[c] != 0;
 
-            bool culledByView;
+            bool culledByMainView;
             if (nearLeKeep)
-                culledByView = false;
+                culledByMainView = false;
             else if (wasCulled)
-                culledByView = (f & FlagInShowView) == 0;
+                culledByMainView = (f & FlagInShowView) == 0;
             else
-                culledByView = (f & FlagInHideView) == 0;
+                culledByMainView = (f & FlagInHideView) == 0;
 
-            viewState[c] = culledByView ? (byte)1 : (byte)0;
+            viewState[c] = culledByMainView ? (byte)1 : (byte)0;
 
-            if (culledByView)
+            bool mainNeedsAny = false;
+            float mainNear = nearArr[c];
+            if (!culledByMainView)
+            {
+                if (mainNear <= TooFarMinDistance)
+                {
+                    SetCellAllUnforced(c);
+                    continue;
+                }
+
+                float mainMaxCutoff = maxMetric[c] * mainScale + TooFarSafetyMeters;
+                if (mainNear <= mainMaxCutoff)
+                {
+                    float mainMinCutoff = minMetric[c] * mainScale + TooFarSafetyMeters;
+                    if (mainNear <= mainMinCutoff)
+                    {
+                        SetCellAllUnforced(c);
+                        continue;
+                    }
+                    mainNeedsAny = true;
+                }
+            }
+
+            bool opticNeedsAny = false;
+            float opticNear = 0f;
+            if (opticActive)
+            {
+                byte of = opticFlagsArr[c];
+                if ((of & (FlagInShowView | FlagNearLeKeep)) != 0)
+                {
+                    opticNear = opticNearArr[c];
+                    if (opticNear <= TooFarMinDistance)
+                    {
+                        SetCellAllUnforced(c);
+                        continue;
+                    }
+
+                    float opticMaxCutoff = maxMetric[c] * opticScale + TooFarSafetyMeters;
+                    if (opticNear <= opticMaxCutoff)
+                    {
+                        float opticMinCutoff = minMetric[c] * opticScale + TooFarSafetyMeters;
+                        if (opticNear <= opticMinCutoff)
+                        {
+                            SetCellAllUnforced(c);
+                            continue;
+                        }
+                        opticNeedsAny = true;
+                    }
+                }
+            }
+
+            if (!mainNeedsAny && !opticNeedsAny)
             {
                 SetCellAllForced(c);
                 continue;
             }
 
-            float cellNear = nearArr[c];
-            if (cellNear <= TooFarMinDistance)
+            // A group is tooFar for a camera iff metric < (near - pad) / scale;
+            // for the union of both cameras, it is tooFar iff tooFar for BOTH, i.e., metric < min(threshMain, threshOptic).
+            float metricThreshold;
+            if (mainNeedsAny && opticNeedsAny)
             {
-                SetCellAllUnforced(c);
-                continue;
+                float tMain = (mainNear - TooFarSafetyMeters) / mainScale;
+                float tOptic = (opticNear - TooFarSafetyMeters) / opticScale;
+                metricThreshold = tMain < tOptic ? tMain : tOptic;
+            }
+            else if (mainNeedsAny)
+            {
+                metricThreshold = (mainNear - TooFarSafetyMeters) / mainScale;
+            }
+            else
+            {
+                metricThreshold = (opticNear - TooFarSafetyMeters) / opticScale;
             }
 
-            float maxCutoff = maxMetric[c] * camScale + TooFarSafetyMeters;
-            if (cellNear > maxCutoff)
-            {
-                SetCellAllForced(c);
-                continue;
-            }
-
-            float minCutoff = minMetric[c] * camScale + TooFarSafetyMeters;
-            if (cellNear <= minCutoff)
-            {
-                SetCellAllUnforced(c);
-                continue;
-            }
-
-            ApplyCellPerGroupCutoff(c, cellNear, camScale);
-        }
-    }
-
-    private static void EvaluateOpticCamera(Camera cam)
-    {
-        // Optic pass mutates live native masks for the zoomed optic cone; ensure the main
-        // camera re-evaluates its own frustum and LOD cutoffs when it culls next.
-        _lastMainPoseValid = false;
-
-        Vector3 eye = cam.transform.position;
-        float opticFov = cam.fieldOfView;
-        float lodBias = ComputeEffectiveLodBias();
-        float keepDist = ComputeEffectiveShadowKeepDist();
-
-        ExtractSidePlanes(cam);
-
-        if (!NativeBridge.TryClassifyOpticCells(
-                _cellCount,
-                _cellCenters,
-                _cellRadii,
-                PlanesFloat,
-                eye.x, eye.y, eye.z,
-                OpticScopeMargin, keepDist,
-                _cellNear,
-                _cellFlags))
-        {
-            ClassifyOpticCellsManaged(
-                _cellCount,
-                _cellCenters,
-                _cellRadii,
-                PlanesFloat,
-                eye.x, eye.y, eye.z,
-                OpticScopeMargin, keepDist,
-                _cellNear,
-                _cellFlags);
-        }
-
-        // Optic FOV zoom stretches TooFar cutoff by the exact angular magnification ratio
-        // (1 / tan(opticFov / 2)) so distant scoped targets remain crisp.
-        float opticScale = ComputeCameraMetricScale(opticFov, lodBias);
-        byte[] flagsArr = _cellFlags;
-        float[] nearArr = _cellNear;
-        float[] minMetric = _cellMinMetric;
-        float[] maxMetric = _cellMaxMetric;
-
-        for (int c = 0; c < _cellCount; c++)
-        {
-            byte f = flagsArr[c];
-            bool inScopeOrKeep = (f & (FlagInShowView | FlagNearLeKeep)) != 0;
-            if (!inScopeOrKeep)
-            {
-                SetCellAllForced(c);
-                continue;
-            }
-
-            float cellNear = nearArr[c];
-            if (cellNear <= TooFarMinDistance)
-            {
-                SetCellAllUnforced(c);
-                continue;
-            }
-
-            float maxCutoff = maxMetric[c] * opticScale + TooFarSafetyMeters;
-            if (cellNear > maxCutoff)
-            {
-                SetCellAllForced(c);
-                continue;
-            }
-
-            float minCutoff = minMetric[c] * opticScale + TooFarSafetyMeters;
-            if (cellNear <= minCutoff)
-            {
-                SetCellAllUnforced(c);
-                continue;
-            }
-
-            ApplyCellPerGroupCutoff(c, cellNear, opticScale);
+            ApplyCellPerGroupThreshold(c, metricThreshold);
         }
     }
 
@@ -684,7 +731,7 @@ internal static class StaticLodCuller
         _cellAppliedState[cell] = AppliedUnforced;
     }
 
-    private static void ApplyCellPerGroupCutoff(int cell, float cellNear, float camScale)
+    private static void ApplyCellPerGroupThreshold(int cell, float metricThreshold)
     {
         int start = _cellStart[cell];
         int end = start + _cellGroupCount[cell];
@@ -693,8 +740,7 @@ internal static class StaticLodCuller
 
         for (int g = start; g < end; g++)
         {
-            float cutoff = _groupMetric[g] * camScale + TooFarSafetyMeters;
-            bool tooFar = cellNear > cutoff;
+            bool tooFar = _groupMetric[g] < metricThreshold;
 
             if (tooFar)
             {
@@ -748,6 +794,7 @@ internal static class StaticLodCuller
         if (_cellMainViewState.Length > 0)
             Array.Clear(_cellMainViewState, 0, _cellMainViewState.Length);
         _lastMainPoseValid = false;
+        _lastOpticActive = false;
     }
 
     private static void ClearData()
@@ -770,6 +817,8 @@ internal static class StaticLodCuller
         _cellAppliedState = Array.Empty<byte>();
         _cellNear = Array.Empty<float>();
         _cellFlags = Array.Empty<byte>();
+        _opticNear = Array.Empty<float>();
+        _opticFlags = Array.Empty<byte>();
 
         _groupCount = 0;
         _groups = Array.Empty<LODGroup>();
@@ -781,6 +830,8 @@ internal static class StaticLodCuller
 
         _lastMainPoseValid = false;
         _lastMainCam = null;
+        _lastOpticActive = false;
+        _lastOpticCam = null;
         _dirtyFromSwitch = false;
         _sampledShadowDistance = 0f;
         _zeroShadowFrames = 0;
@@ -994,6 +1045,8 @@ internal static class StaticLodCuller
         _cellAppliedState = new byte[cells];
         _cellNear = new float[cells];
         _cellFlags = new byte[cells];
+        _opticNear = new float[cells];
+        _opticFlags = new byte[cells];
         _forcedCount = 0;
 
         _log?.LogInfo($"[StaticLodCuller] Indexed {totalGroups} static LODGroups in {cells} cells (native SIMD={NativeBridge.Available}).");
