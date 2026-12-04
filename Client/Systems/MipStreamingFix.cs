@@ -119,6 +119,9 @@ internal static class MipStreamingFix
     // Shared static lock for TextureQuadTree._updateParams and worker lifecycle (fixes vanilla's per-instance lock bug).
     private static readonly object QuadTreeUpdateParamsLock = new();
 
+    // Quadtrees whose texture is non-streaming (guarded by TextureQuadTree._treesLock; populated on main thread).
+    private static readonly HashSet<TextureQuadTree> NonStreamingQuadTrees = new();
+
     // 0 = no worker running, 1 = our synchronized worker running, 2 = vanilla worker running.
     private static volatile int _quadTreeWorkerMode;
     private static volatile bool _hasBuiltMultiLevelQuadTree;
@@ -576,6 +579,15 @@ internal static class MipStreamingFix
             _appliedStreamingOverrides = false;
         }
         TrackedWeaponPreviewControllers.Clear();
+        Monitor.Enter(TextureQuadTree._treesLock);
+        try
+        {
+            NonStreamingQuadTrees.Clear();
+        }
+        finally
+        {
+            Monitor.Exit(TextureQuadTree._treesLock);
+        }
         _hasActiveMapBudgets = false;
         _hasBuiltMultiLevelQuadTree = false;
         _lastHandsControllerId = 0;
@@ -630,6 +642,33 @@ internal static class MipStreamingFix
 
         Texture.streamingTextureDiscardUnusedMips = false;
         _appliedStreamingOverrides = true;
+
+        // Reconcile EFT menu buffer/IO sliders and gameplay upload slice whenever no scene preset load is boosting them
+        // (catches TarkovApplication's post-load finally block restoring Unity's boot-time 4 MB buffer in Main Menu/Hideout).
+        if (Volatile.Read(ref _activeSceneLoads) <= 0)
+            SyncGameplayUploadSettings();
+    }
+
+    private static void SyncGameplayUploadSettings()
+    {
+        int uploadSlice = Settings.MipStreamingUploadTimeSliceMs.Value;
+        if (QualitySettings.asyncUploadTimeSlice != uploadSlice)
+            QualitySettings.asyncUploadTimeSlice = uploadSlice;
+
+        if (Singleton<SettingsManager>.Instantiated)
+        {
+            GraphicsSettingsGroup? group = Singleton<SettingsManager>.Instance?.Graphics?.Settings;
+            if (group != null)
+            {
+                int bufMb = Mathf.Clamp(group.MipStreamingBufferSize.Value, 16, 64);
+                if (QualitySettings.asyncUploadBufferSize != bufMb)
+                    QualitySettings.asyncUploadBufferSize = bufMb;
+
+                int ioCount = Mathf.Clamp(group.MipStreamingIOCount.Value, 256, 4096);
+                if (QualitySettings.streamingMipmapsMaxFileIORequests != ioCount)
+                    QualitySettings.streamingMipmapsMaxFileIORequests = ioCount;
+            }
+        }
     }
 
     private static void ApplyModernStreamingSettings(bool forceLog)
@@ -646,29 +685,6 @@ internal static class MipStreamingFix
         int rpf = Settings.MipStreamingRenderersPerFrame.Value;
         if (QualitySettings.streamingMipmapsRenderersPerFrame != rpf)
             QualitySettings.streamingMipmapsRenderersPerFrame = rpf;
-
-        // Only apply gameplay upload settings when no raid or Hideout scene preset load is boosting them.
-        if (Volatile.Read(ref _activeSceneLoads) <= 0)
-        {
-            int uploadSlice = Settings.MipStreamingUploadTimeSliceMs.Value;
-            if (QualitySettings.asyncUploadTimeSlice != uploadSlice)
-                QualitySettings.asyncUploadTimeSlice = uploadSlice;
-
-            if (Singleton<SettingsManager>.Instantiated)
-            {
-                GraphicsSettingsGroup? group = Singleton<SettingsManager>.Instance?.Graphics?.Settings;
-                if (group != null)
-                {
-                    int bufMb = Mathf.Clamp(group.MipStreamingBufferSize.Value, 16, 64);
-                    if (QualitySettings.asyncUploadBufferSize != bufMb)
-                        QualitySettings.asyncUploadBufferSize = bufMb;
-
-                    int ioCount = Mathf.Clamp(group.MipStreamingIOCount.Value, 256, 4096);
-                    if (QualitySettings.streamingMipmapsMaxFileIORequests != ioCount)
-                        QualitySettings.streamingMipmapsMaxFileIORequests = ioCount;
-                }
-            }
-        }
 
         if (forceLog && Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value)
         {
@@ -1790,6 +1806,14 @@ internal static class MipStreamingFix
                     __instance._textureWidth = texture.width;
                     __instance._textureHeight = texture.height;
                     __instance._name = texture.name;
+                    if (!texture.streamingMipmaps || texture.mipmapCount <= 1)
+                        NonStreamingQuadTrees.Add(__instance);
+                    else
+                        NonStreamingQuadTrees.Remove(__instance);
+                }
+                else
+                {
+                    NonStreamingQuadTrees.Add(__instance);
                 }
                 if (__instance.root is TextureTreeQuadrant rootQuad)
                 {
@@ -1882,9 +1906,20 @@ internal static class MipStreamingFix
             if (__instance == null || __instance._texture == null)
                 return false;
 
-            // Dormancy guard: if EFT MipStreaming was turned OFF mid-raid, do not mutate Texture2D mip requests.
+            Texture2D tex = __instance._texture;
+            // Dormancy & non-streaming guard: Unity's SetRequestedMipmapLevel/ClearRequestedMipmapLevel
+            // deep-copies TextureStreamingData when refcount > 1 BEFORE checking IsValidForStreaming.
             if (!QualitySettings.streamingMipmapsActive)
                 return false;
+            if (!tex.streamingMipmaps || tex.mipmapCount <= 1)
+            {
+                if (Monitor.TryEnter(TextureQuadTree._treesLock))
+                {
+                    try { NonStreamingQuadTrees.Add(__instance); }
+                    finally { Monitor.Exit(TextureQuadTree._treesLock); }
+                }
+                return false;
+            }
 
             int qualityBias = 0;
             if (Singleton<SettingsManager>.Instantiated)
@@ -1914,10 +1949,17 @@ internal static class MipStreamingFix
             int finalMip = MipStreamingMath.ComputeDecalQuadTreeMip(
                 bestMip, TextureQuadTree.MipOffset, qualityBias, mipmapCount, out bool shouldClear);
 
+            // Read-lock check before calling write-side native setter to avoid unnecessary COW copies.
+            int currentRequested = tex.requestedMipmapLevel;
             if (shouldClear)
-                __instance._texture.ClearRequestedMipmapLevel();
-            else
-                __instance._texture.requestedMipmapLevel = finalMip;
+            {
+                if (currentRequested >= 0)
+                    tex.ClearRequestedMipmapLevel();
+            }
+            else if (currentRequested != finalMip)
+            {
+                tex.requestedMipmapLevel = finalMip;
+            }
 
             return false;
         }
@@ -2082,7 +2124,7 @@ internal static class MipStreamingFix
                         {
                             if (TextureQuadTree._terminateToken.IsCancellationRequested)
                                 break;
-                            if (tree2 == null || tree2._results == null)
+                            if (tree2 == null || tree2._results == null || NonStreamingQuadTrees.Contains(tree2))
                                 continue;
 
                             (float hFactor, float vFactor, float closestDist) = EvaluateQuadTreeMaxMipFactor(
@@ -2169,15 +2211,23 @@ internal static class MipStreamingFix
             if (__instance == null)
                 return false;
 
-            if (QualitySettings.streamingMipmapsActive && __instance._texture != null)
+            if (QualitySettings.streamingMipmapsActive
+                && __instance._texture != null
+                && __instance._texture.streamingMipmaps
+                && __instance._texture.requestedMipmapLevel >= 0)
+            {
                 __instance._texture.ClearRequestedMipmapLevel();
+            }
 
             bool shouldStopThread;
             Monitor.Enter(TextureQuadTree._treesLock);
             try
             {
                 TextureQuadTree._trees.Remove(__instance);
+                NonStreamingQuadTrees.Remove(__instance);
                 shouldStopThread = TextureQuadTree._trees.Count == 0;
+                if (shouldStopThread)
+                    NonStreamingQuadTrees.Clear();
             }
             finally
             {
