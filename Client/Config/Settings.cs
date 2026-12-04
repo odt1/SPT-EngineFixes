@@ -44,6 +44,13 @@ internal static class Settings
     public static ConfigEntry<bool> FixAmbientAndSpawnLeaks = null!;
     public static ConfigEntry<bool> TrimIdleGpuPasses = null!;
     public static ConfigEntry<bool> OptimizeVolumetricLights = null!;
+    public static ConfigEntry<bool> FixMipStreaming = null!;
+    public static ConfigEntry<int> MipStreamingVramBudgetPercent = null!;
+    public static ConfigEntry<int> MipStreamingMemoryBudgetMb = null!;
+    public static ConfigEntry<int> MipStreamingRenderersPerFrame = null!;
+    public static ConfigEntry<int> MipStreamingUploadTimeSliceMs = null!;
+    public static ConfigEntry<bool> ProtectFirstPersonWeaponMips = null!;
+    public static ConfigEntry<float> OpticCameraMipBiasOffset = null!;
     public static ConfigEntry<bool> SortOpaqueByMaterial = null!;
     public static ConfigEntry<bool> DisableOtherMuzzleShadows = null!;
     public static ConfigEntry<bool> CacheCloudCommandBuffers = null!;
@@ -224,10 +231,45 @@ internal static class Settings
             "Skips VolumetricLightRenderer pre-pass and post-render GPU passes when IsOn is false (e.g. thermals) or no volumetric lights intersect the camera frustum, stops optic cameras from allocating unused quarter-res RTs in Half mode, and prevents Update from destroying shared static optic RTs.",
             65);
 
+        FixMipStreaming = BindStandard(config, SectionRendering,
+            "Fix and modernize MipStreaming", true,
+            "Fixes EFT and Unity Texture Mipmap Streaming bugs when MipStreaming is enabled in game graphics settings: VRAM-aware memory budget, disables debug discardUnusedMips thrashing, native TextureStreamingUpdateCamera distSq min() bugfix, first-person weapon/attachment/hands Mip-0 protection, ItemIconCreator/Inspect/SharperItemIcons fixes, camera/upscaler bias sync, and TextureQuadTree decal fixes. Dormant when game MipStreaming is off.",
+            64);
+
+        MipStreamingVramBudgetPercent = BindAdvanced(config, SectionRendering,
+            "MipStreaming VRAM budget percent", 55,
+            "Percentage of dedicated GPU VRAM allocated to Texture Mipmap Streaming when explicit MB override is 0 (capped at 80% VRAM and kept above non-streaming texture usage).",
+            63, new AcceptableValueRange<int>(25, 80));
+
+        MipStreamingMemoryBudgetMb = BindAdvanced(config, SectionRendering,
+            "MipStreaming explicit memory budget (MB, 0 for auto)", 0,
+            "Explicit QualitySettings.streamingMipmapsMemoryBudget in MB. Leave at 0 to auto-scale from GPU VRAM.",
+            62, new AcceptableValueRange<int>(0, 24576));
+
+        MipStreamingRenderersPerFrame = BindAdvanced(config, SectionRendering,
+            "MipStreaming renderers processed per frame", 2048,
+            "QualitySettings.streamingMipmapsRenderersPerFrame. Vanilla default 512 takes 30-60 frames per pass on large maps; 2048-4096 reduces mip pop-in latency.",
+            61, new AcceptableValueRange<int>(512, 8192));
+
+        MipStreamingUploadTimeSliceMs = BindAdvanced(config, SectionRendering,
+            "MipStreaming async upload time slice (ms)", 4,
+            "QualitySettings.asyncUploadTimeSlice during gameplay (vanilla default 2 ms). Higher values upload streamed mips faster on modern SSDs and GPUs.",
+            60, new AcceptableValueRange<int>(2, 16));
+
+        ProtectFirstPersonWeaponMips = BindAdvanced(config, SectionRendering,
+            "Keep first-person weapon and hands at Mip 0", true,
+            "Pins streaming textures on the local player active held weapon, attachments, and first-person hands at Mip 0 via refcounted loadAllMips so inconsistent asset flags and metrics never blur held gear.",
+            59);
+
+        OpticCameraMipBiasOffset = BindAdvanced(config, SectionRendering,
+            "Optic camera MipStreaming bias offset", 0.0f,
+            "Additional StreamingController.streamingMipmapBias offset applied to the PiP OpticCamera (positive values reduce scoped VRAM spikes, 0 keeps native sharpness).",
+            58, new AcceptableValueRange<float>(-1.0f, 2.0f));
+
         SortOpaqueByMaterial = BindAdvanced(config, SectionRendering,
             "Sort opaque level geometry by material", true,
             "Sets OpaqueSortMode.NoDistanceSort on the main raid camera to reduce shader/material state changes.",
-            60);
+            55);
 
         DisableOtherMuzzleShadows = BindAdvanced(config, SectionRendering,
             "Disable shadows on other players muzzle flashes", true,

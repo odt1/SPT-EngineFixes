@@ -81,6 +81,7 @@ internal static class Program
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
+        Run("MipStreamingMath budget, upscaler bias, decal mip & bounds", TestMipStreamingMath);
         Run("Native CPUID & OSXSAVE feature detection", TestNativeCpuFeatures);
         Run("Native PatchBytesSafe multi-threaded stress (250 cycles)", TestNativePatchBytesSafeStress);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
@@ -599,6 +600,7 @@ internal static class Program
         using var sptCustom = new PeMetaIndex(Path.Combine(sptPluginsDir, "spt-custom.dll"));
         using var unityCore = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.CoreModule.dll"));
         using var unityImgui = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.IMGUIModule.dll"));
+        using var unityPost = new PeMetaIndex(Path.Combine(managedDir, "Unity.Postprocessing.Runtime.dll"));
 
         int checkedCount = 0;
         void CheckM(PeMetaIndex a, string t, string m, int? p = null) { a.RequireMethod(t, m, p); checkedCount++; }
@@ -667,6 +669,63 @@ internal static class Program
         CheckM(asmCSharp, "DistortCameraFX", "AddRenderer", 1);
         CheckM(asmCSharp, "MuzzleLight", "Start", 0);
         CheckM(asmCSharp, "MuzzleLight", "OnShot", 0);
+
+        // MipStreamingFix
+        CheckM(asmCSharp, "LevelSettings", "ApplySettings", 0);
+        CheckF(asmCSharp, "LevelSettings", "MaxMapTextureMemory");
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "RefreshStreamingMemoryBudget", 2);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeTexturesQuality", 2);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "CG_method_13", 1);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "IncreaseMemoryBudgetForIcon", 0);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "RestoreMemoryBudget", 0);
+        CheckF(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "MipStreamingMemoryBudget");
+        CheckF(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "StreamingMipmapsMaxLevelReduction");
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "get_ApplySDModeOnRuntime", 0);
+        CheckM(asmCSharp, "EFT.SDModeController", "ApplySDModeSettings", 0);
+        CheckM(asmCSharp, "EFT.SDModeController", "RevertSDModeSettings", 0);
+        CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "IncreaseStreamingMipMapBias", 1);
+        CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "method_3", 0);
+        CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "_streamingController");
+        CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "_sSAA");
+        CheckM(asmCSharp, "EFT.CameraControl.OpticCameraManager", "Init", 0);
+        CheckF(asmCSharp, "EFT.CameraControl.OpticCameraManager", "_streamingController");
+        CheckM(asmCSharp, "EFT.UI.WeaponModding.WeaponPreview", "CreateWeaponPreviewCamera", 0);
+        CheckM(asmCSharp, "EFT.UI.WeaponModding.WeaponPreview", "get_WeaponPreviewCamera", 0);
+        CheckM(asmCSharp, "WeaponPrefab", "RecalculateObjectInstanceRenderers", 0);
+        CheckF(asmCSharp, "WeaponPrefab", "_player");
+        CheckM(asmCSharp, "ItemIconCreator", "RenderModel", 2);
+        CheckM(asmCSharp, "ItemIconCreator+CG_RenderModel", "MoveNext", 0);
+        CheckM(asmCSharp, "ItemIconCreator", "RequestMipZero", 1);
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "Prepare", 0);
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "Restore", 0);
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "RequestMipZero", 1);
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "RequestMipZeroFast", 1);
+        CheckM(asmCSharp, "IconCreatorGraphicsSettings", "ResetRequestedMip", 1);
+        CheckM(asmCSharp, "TextureQuadTree", ".ctor", 0);
+        CheckM(asmCSharp, "TextureQuadTree", "Insert", 2);
+        CheckM(asmCSharp, "TextureQuadTree", "SetThreadParams", 4);
+        CheckM(asmCSharp, "TextureQuadTree", "UpdateTextureRequestedMipMapLevel", 0);
+        CheckM(asmCSharp, "TextureQuadTree", "WorkThread", 1);
+        CheckM(asmCSharp, "TextureQuadTree", "Dispose", 0);
+        CheckF(asmCSharp, "TextureQuadTree", "_texture");
+        CheckF(asmCSharp, "TextureQuadTree", "_results");
+        CheckF(asmCSharp, "TextureQuadTree", "_trees");
+        CheckF(asmCSharp, "TextureQuadTree", "_treesLock");
+        CheckF(asmCSharp, "TextureQuadTree", "_updateParams");
+        CheckF(asmCSharp, "TextureQuadTree", "_workThreads");
+        CheckF(asmCSharp, "TextureQuadTree", "_terminateTokenSource");
+        CheckF(asmCSharp, "TextureQuadTree", "_terminateToken");
+        CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "LoadPresetAsync", 1);
+        CheckM(asmCSharp, "EFT.ModernLoadScenesFromPreset", "Load", 1);
+        CheckM(unityCore, "UnityEngine.Texture2D", "set_loadAllMips", 1);
+        CheckM(unityCore, "UnityEngine.Material", "GetTexturePropertyNameIDs", 1);
+        CheckM(unityPost, "SSAA", "GetCurrentSSRatio", 0);
+        CheckM(unityPost, "SSAA", "GetInputWidth", 0);
+        CheckM(unityPost, "SSAA", "GetOutputWidth", 0);
+        CheckM(unityPost, "SSAA", "UsesDLSSUpscaler", 0);
+        CheckM(unityPost, "SSAA", "UsesFSRUpscaler", 0);
+        CheckM(unityPost, "SSAA", "UsesFSR2Upscaler", 0);
+        CheckM(unityPost, "SSAA", "UsesFSR3Upscaler", 0);
 
         // PhysicsFixes & Combat/Vaulting & GC
         CheckM(asmCSharp, "LevelPhysicsSettings", "ApplySettings", 0);
@@ -781,5 +840,81 @@ internal static class Program
             Assert(VolumetricLightMath.IsSpotLightVisible(rimFrustum, 0f, 0f, 0f, 0f, 0f, 1f, range, deg),
                 $"spot cone base rim must remain visible at {deg} deg (halfRad={halfRad:F2})");
         }
+    }
+
+    private static void TestMipStreamingMath()
+    {
+        // 1. Dynamic VRAM-aware memory budget across GPU tiers
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 55, 0, 2000f, 1024f) - 16384f * 0.55f) < 1e-2f, "16 GB @ 55%");
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(8192, 55, 0, 1500f, 1024f) - 8192f * 0.55f) < 1e-2f, "8 GB @ 55%");
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(24576, 55, 0, 3000f, 1024f) - 24576f * 0.55f) < 1e-2f, "24 GB @ 55%");
+
+        // Explicit override clamps cleanly to [MinBudgetMb, MaxBudgetMb]
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 55, 6144, 2000f, 1024f) - 6144f) < 1e-2f, "explicit 6144 MB");
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 55, 100, 2000f, 1024f) - MipStreamingMath.MinBudgetMb) < 1e-2f, "explicit min clamp");
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 55, 99999, 2000f, 1024f) - MipStreamingMath.MaxBudgetMb) < 1e-2f, "explicit max clamp");
+
+        // Non-streaming headroom floor raises budget above nonStreamingMb + 1024 MB up to 80% VRAM ceiling
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 40, 0, 9000f, 1024f) - 10024f) < 1e-2f, "nonStream headroom floor");
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(8192, 55, 0, 7000f, 1024f) - 8192f * 0.80f) < 1e-2f, "80% VRAM ceiling");
+
+        // Vanilla map budget respected when higher than percent target (up to 80% ceiling)
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(6144, 25, 0, 500f, 2048f) - 2048f) < 1e-2f, "vanilla map floor");
+
+        // Unknown VRAM fallback + NaN/Inf safety
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(0, 55, 0, float.NaN, float.PositiveInfinity) - MipStreamingMath.FallbackAutoBudgetMb) < 1e-2f, "unknown VRAM fallback");
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(-1, 55, 0, 5000f, 1024f) - 6024f) < 1e-2f, "unknown VRAM with nonStream headroom");
+
+        // 2. MaxLevelReduction across qualities
+        Assert(MipStreamingMath.ComputeMaxLevelReduction(0) == 4, "Low -> 4");
+        Assert(MipStreamingMath.ComputeMaxLevelReduction(1) == 3, "Med -> 3");
+        Assert(MipStreamingMath.ComputeMaxLevelReduction(2) == 2, "High -> 2");
+        Assert(MipStreamingMath.ComputeMaxLevelReduction(3) == 1, "Ultra -> 1");
+        Assert(MipStreamingMath.ComputeMaxLevelReduction(-5) == 4, "neg quality clamp");
+        Assert(MipStreamingMath.ComputeMaxLevelReduction(10) == 1, "high quality clamp");
+
+        // 3. Upscaler mip bias (off, 1:1 DLAA, DLSS Quality/Balanced/Perf/UltraPerf, invalid)
+        Assert(MipStreamingMath.ComputeUpscalerMipBias(false, 1280, 2560) == 0f, "upscaler off -> 0");
+        Assert(MipStreamingMath.ComputeUpscalerMipBias(true, 2560, 2560) == 0f, "1:1 DLAA -> 0");
+        Assert(MipStreamingMath.ComputeUpscalerMipBias(true, 1.0f) == 0f, "ratio 1.0 -> 0");
+        Assert(MipStreamingMath.ComputeUpscalerMipBias(true, float.NaN) == 0f, "NaN ratio -> 0");
+        Assert(MipStreamingMath.ComputeUpscalerMipBias(true, 0, 2560) == 0f, "zero inputW -> 0");
+
+        float dlssQuality = MipStreamingMath.ComputeUpscalerMipBias(true, 2f / 3f);
+        Assert(Math.Abs(dlssQuality - (MathF.Log2(2f / 3f) - 0.25f)) < 1e-4f, $"DLSS Quality bias {dlssQuality}");
+        float dlssPerf = MipStreamingMath.ComputeUpscalerMipBias(true, 1280, 2560);
+        Assert(Math.Abs(dlssPerf - (-1.25f)) < 1e-4f, $"DLSS Performance bias {dlssPerf}");
+        float dlssUltra = MipStreamingMath.ComputeUpscalerMipBias(true, 1f / 3f);
+        Assert(dlssUltra >= -2.0f && dlssUltra < -1.8f, $"DLSS UltraPerf bias {dlssUltra}");
+
+        // Camera streaming bias combines quality + SDMode + upscaler + optic offset
+        Assert(Math.Abs(MipStreamingMath.ComputeCameraStreamingBias(2, false, false, 1f, 0f) - 0f) < 1e-4f, "High native");
+        Assert(Math.Abs(MipStreamingMath.ComputeCameraStreamingBias(2, true, false, 1f, 0f) - 1f) < 1e-4f, "High SDMode");
+        Assert(Math.Abs(MipStreamingMath.ComputeCameraStreamingBias(1, false, true, 0.5f, 0.5f) - (1f - 1.25f + 0.5f)) < 1e-4f, "Med + Perf + Optic +0.5");
+        Assert(Math.Abs(MipStreamingMath.ComputeCameraStreamingBias(2, false, false, 1f, float.NaN) - 0f) < 1e-4f, "NaN optic offset");
+
+        // 4. Decal quadtree mip calculation (fixes vanilla -1 bug)
+        int mipClose = MipStreamingMath.ComputeDecalQuadTreeMip(0, -1, 0, 10, out bool clearClose);
+        Assert(!clearClose && mipClose == 0, $"close decal clamped to 0, not -1 (got {mipClose})");
+
+        int mipMid = MipStreamingMath.ComputeDecalQuadTreeMip(3, -1, 1, 10, out bool clearMid);
+        Assert(!clearMid && mipMid == 3, $"mid decal mip 3 (got {mipMid})");
+
+        int mipFar = MipStreamingMath.ComputeDecalQuadTreeMip(9, 2, 1, 10, out bool clearFar);
+        Assert(!clearFar && mipFar == 9, $"far decal clamped to maxMip 9 (got {mipFar})");
+
+        MipStreamingMath.ComputeDecalQuadTreeMip(10, -1, 0, 10, out bool clearUnseen);
+        Assert(clearUnseen, "unseen decal clears request");
+
+        MipStreamingMath.ComputeDecalQuadTreeMip(0, 0, 0, 1, out bool clearSingle);
+        Assert(clearSingle, "single-mip texture clears request");
+
+        // 5. QuadTree bounds union expansion (fixes vanilla flag=false bug)
+        bool init = false;
+        float minX = 0f, minY = 0f, maxX = 0f, maxY = 0f;
+        MipStreamingMath.ExpandBoundsRect(ref init, ref minX, ref minY, ref maxX, ref maxY, -10f, 20f, 4f);
+        Assert(init && minX == -12f && maxX == -8f && minY == 18f && maxY == 22f, "first decal rect");
+        MipStreamingMath.ExpandBoundsRect(ref init, ref minX, ref minY, ref maxX, ref maxY, 30f, -5f, -6f);
+        Assert(init && minX == -12f && maxX == 33f && minY == -8f && maxY == 22f, "union of two decals");
     }
 }

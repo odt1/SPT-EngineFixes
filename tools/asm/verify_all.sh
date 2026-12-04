@@ -22,6 +22,7 @@ CHECKS=(
     ui_rect_read_before_write_check.sh
     ui_canvas_dedup_check.sh
     lod_loop_v2_check.sh
+    unity_mip_distsq_check.sh
 )
 
 passed=0

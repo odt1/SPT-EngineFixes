@@ -74,6 +74,7 @@ public sealed class Plugin : BaseUnityPlugin
         UnityLightPatches.Init(Logger);
         UnityUiPatches.Init(Logger);
         UnityJobWaitPatch.Init(Logger);
+        UnityMipStreamingPatch.Init(Logger);
 
         // Managed systems
         StaticLodCuller.Init(_harmony, Logger);
@@ -82,6 +83,7 @@ public sealed class Plugin : BaseUnityPlugin
         ShadowCasterCuller.Init(_harmony, Logger);
         RaidFixes.Init(_harmony, Logger);
         VolumetricLightOpt.Init(_harmony, Logger);
+        MipStreamingFix.Init(_harmony, Logger);
         PhysicsFixes.Init(_harmony, Logger);
         VaultingPerfOpt.Init(_harmony, Logger);
         CombatPhysicsOpt.Init(_harmony, Logger);
@@ -226,10 +228,15 @@ public sealed class Plugin : BaseUnityPlugin
         try
         {
             bool wasInRaid = RuntimeGate.InRaid;
+            bool wasInHideout = RuntimeGate.InHideout;
             RuntimeGate.SetSceneState(inRaid: false, inHideout: false);
             if (wasInRaid)
             {
                 NotifyRaidEnd();
+            }
+            else if (wasInHideout)
+            {
+                MipStreamingFix.OnWorldDispose();
             }
             RuntimeGate.RequestApplyFixes();
         }
@@ -244,6 +251,7 @@ public sealed class Plugin : BaseUnityPlugin
         StaticLodCuller.OnRaidStart();
         ShadowCasterCuller.OnRaidStart();
         RaidFixes.OnRaidStart();
+        MipStreamingFix.OnRaidStart();
         PhysicsFixes.OnRaidStart();
         VaultingPerfOpt.OnRaidStart();
         CombatPhysicsOpt.OnRaidStart();
@@ -258,6 +266,7 @@ public sealed class Plugin : BaseUnityPlugin
         ShadowCasterCuller.OnRaidEnd();
         RaidFixes.OnRaidEnd();
         VolumetricLightOpt.OnRaidEnd();
+        MipStreamingFix.OnRaidEnd();
         PhysicsFixes.OnRaidEnd();
         VaultingPerfOpt.OnRaidEnd();
         CombatPhysicsOpt.OnRaidEnd();
@@ -282,6 +291,7 @@ public sealed class Plugin : BaseUnityPlugin
         UnityLightPatches.Apply(Logger);
         UnityUiPatches.Apply(Logger);
         UnityJobWaitPatch.Apply(Logger);
+        UnityMipStreamingPatch.Apply(Logger);
 
         StaticLodCuller.Apply(RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull));
         CullingManagerOpt.Apply();
@@ -289,6 +299,7 @@ public sealed class Plugin : BaseUnityPlugin
         ShadowCasterCuller.Apply();
         RaidFixes.Apply();
         VolumetricLightOpt.Apply();
+        MipStreamingFix.Apply();
         PhysicsFixes.Apply();
         RaidGcController.Apply();
     }
@@ -316,9 +327,12 @@ public sealed class Plugin : BaseUnityPlugin
         else if (world == null && (RuntimeGate.InRaid || RuntimeGate.InHideout))
         {
             bool wasInRaid = RuntimeGate.InRaid;
+            bool wasInHideout = RuntimeGate.InHideout;
             RuntimeGate.SetSceneState(inRaid: false, inHideout: false);
             if (wasInRaid)
                 NotifyRaidEnd();
+            else if (wasInHideout)
+                MipStreamingFix.OnWorldDispose();
             RuntimeGate.RequestApplyFixes();
         }
 
@@ -331,6 +345,7 @@ public sealed class Plugin : BaseUnityPlugin
         LightSystemsOpt.Tick();
         ShadowCasterCuller.Tick();
         RaidFixes.Tick();
+        MipStreamingFix.Tick();
         RaidGcController.Tick();
     }
 
@@ -372,6 +387,7 @@ public sealed class Plugin : BaseUnityPlugin
             CombatPhysicsOpt.Shutdown();
             VaultingPerfOpt.Shutdown();
             PhysicsFixes.Shutdown();
+            MipStreamingFix.Shutdown();
             VolumetricLightOpt.Shutdown();
             RaidFixes.Shutdown();
             ShadowCasterCuller.Shutdown();
@@ -392,6 +408,7 @@ public sealed class Plugin : BaseUnityPlugin
 
             // 3. Restore every native patch stop-the-world; keep cave pages mapped until OS exit
             //    so active worker threads returning from callees never UAF on VirtualFree.
+            UnityMipStreamingPatch.Shutdown(Logger);
             UnityJobWaitPatch.Shutdown(Logger);
             UnityUiPatches.Shutdown(Logger);
             UnityLightPatches.Shutdown(Logger);
