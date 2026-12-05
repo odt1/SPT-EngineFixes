@@ -78,6 +78,7 @@ internal static class Program
         Run("HexParse randomized & edge parity", TestHexParse);
         Run("FastDelegateList FIFO/LIFO/re-entrancy/immutable", TestFastDelegateList);
         Run("ShadowCullMath distances, hysteresis & layers", TestShadowCullMath);
+        Run("CameraCullPolicy active/external/multi-camera classification", TestCameraCullPolicy);
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
@@ -210,6 +211,166 @@ internal static class Program
         // Both below threshold -> stay paused
         double rad04 = 0.4 * Math.PI / 180.0;
         Assert(!ShadowCullMath.ShouldResumeDistantShadow(0, 1, 0, Math.Sin(rad04), Math.Cos(rad04), 0, 0, 0, 0, 50, 0, 0, 1.0, 120.0), "stay paused");
+    }
+
+    private static void TestCameraCullPolicy()
+    {
+        const int worldLayers = (1 << 0) | (1 << 11) | (1 << 12) | (1 << 26); // Default, Terrain, HighPolyCollider, Foliage
+        const int weaponPreviewLayer = 1 << 29;
+        const int uiLayer = 1 << 5;
+
+        // 1. Auxiliary target texture classification
+        Assert(!CameraCullPolicy.IsAuxiliaryTargetTexture(false, false, 1920, 1080), "full color 2D RT is not auxiliary");
+        Assert(!CameraCullPolicy.IsAuxiliaryTargetTexture(false, false, 128, 128), "128x128 color 2D RT passes min size");
+        Assert(CameraCullPolicy.IsAuxiliaryTargetTexture(true, false, 512, 512), "cubemap/3D RT is auxiliary");
+        Assert(CameraCullPolicy.IsAuxiliaryTargetTexture(false, true, 2048, 2048), "shadowmap/depth RT is auxiliary");
+        Assert(CameraCullPolicy.IsAuxiliaryTargetTexture(false, false, 127, 256), "narrow <128px RT is auxiliary");
+        Assert(CameraCullPolicy.IsAuxiliaryTargetTexture(false, false, 256, 64), "short <128px RT is auxiliary");
+        Assert(CameraCullPolicy.IsAuxiliaryTargetTexture(false, false, 0, 0), "zero-size RT is auxiliary");
+
+        // 2. World perspective camera classification
+        Assert(CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: true, isOrthographic: false,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false), "normal screen world camera");
+
+        Assert(CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: true, isOrthographic: false,
+            cullingMask: 1 << 0, managedLayerMask: worldLayers,
+            hasTargetTexture: true, isAuxiliaryTargetTexture: false), "SSAA / full color RT world camera");
+
+        Assert(!CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: false, isGameCameraType: true, isOrthographic: false,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false), "disabled manual-Render camera ignored");
+
+        Assert(!CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: true, isOrthographic: true,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false), "orthographic camera ignored");
+
+        Assert(!CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: false, isOrthographic: false,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false), "Reflection/Preview cameraType ignored");
+
+        Assert(!CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: true, isOrthographic: false,
+            cullingMask: weaponPreviewLayer, managedLayerMask: worldLayers,
+            hasTargetTexture: true, isAuxiliaryTargetTexture: false), "WeaponPreview disjoint layer mask ignored");
+
+        Assert(!CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: true, isOrthographic: false,
+            cullingMask: uiLayer, managedLayerMask: worldLayers,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false), "UI camera disjoint layer mask ignored");
+
+        Assert(!CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: true, isOrthographic: false,
+            cullingMask: worldLayers, managedLayerMask: 0,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false), "empty managedLayerMask ignored");
+
+        Assert(!CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: true, isGameCameraType: true, isOrthographic: false,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: true, isAuxiliaryTargetTexture: true), "auxiliary cubemap/shadowmap/depth/tiny RT ignored");
+
+        // 3. Normal & scoped raid dispatch
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: true, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: true, isCullingWorldPerspective: false,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.EvaluatePrimary,
+            "normal FPS Camera evaluates primary");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: true, isCullingOpticCam: false, isOpticRendering: true,
+            isMainCamActive: true, isCullingWorldPerspective: false,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.EvaluatePrimary,
+            "scoped FPS Camera evaluates primary");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: true, isOpticRendering: true,
+            isMainCamActive: true, isCullingWorldPerspective: false,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.EvaluatePrimary,
+            "scoped BaseOpticCamera evaluates primary union");
+
+        // 4. Unscope transition & IE_PreWarm safety (never misclassified as external camera)
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: true, isOpticRendering: false,
+            isMainCamActive: true, isCullingWorldPerspective: true,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.Ignore,
+            "unscope / IE_PreWarm BaseOpticCamera ignored");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: true, isOpticRendering: true,
+            isMainCamActive: false, isCullingWorldPerspective: true,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.Ignore,
+            "optic without active main cam ignored");
+
+        // 5. Failure Mode A: FPS Camera disabled + separate freecam / Killcam / UnityExplorer camera
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: false, isCullingWorldPerspective: true,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.EvaluateExternalPrimary,
+            "external world camera replaces disabled FPS Camera");
+
+        // Auxiliary camera while FPS Camera is disabled stays ignored
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: false, isCullingWorldPerspective: false,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.Ignore,
+            "auxiliary camera ignored when FPS Camera disabled");
+
+        // 6. Failure Mode B: FPS Camera active + second live world camera -> suspend + grace window
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: true, isCullingWorldPerspective: true,
+            currentFrame: 100, suspendUntilFrame: -1) == PreCullCameraAction.SuspendForMultiCamera,
+            "second world camera alongside active FPS Camera suspends culling");
+
+        int suspendUntil = 100 + CameraCullPolicy.ExternalCameraSuspendGraceFrames;
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: true, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: true, isCullingWorldPerspective: false,
+            currentFrame: 101, suspendUntilFrame: suspendUntil) == PreCullCameraAction.Ignore,
+            "FPS Camera ignored during suspend grace window");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: true, isOpticRendering: true,
+            isMainCamActive: true, isCullingWorldPerspective: false,
+            currentFrame: suspendUntil, suspendUntilFrame: suspendUntil) == PreCullCameraAction.Ignore,
+            "BaseOpticCamera ignored on last frame of suspend grace window");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: true, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: true, isCullingWorldPerspective: false,
+            currentFrame: suspendUntil + 1, suspendUntilFrame: suspendUntil) == PreCullCameraAction.EvaluatePrimary,
+            "FPS Camera resumes cleanly after grace window expires");
+
+        // 7. Dual external cameras while FPS Camera is disabled -> suspend without ping-pong
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: false, isCullingWorldPerspective: true,
+            currentFrame: 200, suspendUntilFrame: -1, hasOtherExternalWorldCamThisFrame: true) == PreCullCameraAction.SuspendForMultiCamera,
+            "second external world camera in same frame suspends culling");
+
+        int extSuspendUntil = 200 + CameraCullPolicy.ExternalCameraSuspendGraceFrames;
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: false, isCullingWorldPerspective: true,
+            currentFrame: 201, suspendUntilFrame: extSuspendUntil, hasOtherExternalWorldCamThisFrame: false) == PreCullCameraAction.Ignore,
+            "first external camera stays suspended during grace window");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: false, isCullingWorldPerspective: true,
+            currentFrame: 201, suspendUntilFrame: extSuspendUntil, hasOtherExternalWorldCamThisFrame: true) == PreCullCameraAction.SuspendForMultiCamera,
+            "second external camera refreshes suspend grace window");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: false, isCullingWorldPerspective: true,
+            currentFrame: extSuspendUntil + 1, suspendUntilFrame: extSuspendUntil, hasOtherExternalWorldCamThisFrame: false) == PreCullCameraAction.EvaluateExternalPrimary,
+            "sole remaining external camera resumes cleanly after grace window");
     }
 
     private static void TestPhysicsRateMath()

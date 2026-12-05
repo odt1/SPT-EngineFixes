@@ -42,6 +42,13 @@ internal static class ShadowCasterCuller
     // shadowDistance hasn't changed, and the camera moved less than 1 m (vs 15 m cushion / 10 m hysteresis).
     private const float CellRescanMoveSqr = 1.0f;
 
+    private enum CameraTrackMode : byte
+    {
+        Primary = 0,
+        ExternalPrimary = 1,
+        MultiCameraSuspended = 2,
+    }
+
     private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
 
     private static ManualLogSource? _log;
@@ -98,6 +105,15 @@ internal static class ShadowCasterCuller
     private static bool _hasLastStep;
     private static Vector3 _lastStepEye;
     private static float _lastKeepDist = -1f;
+
+    // Active-camera / multi-camera compatibility state (cleared in Clear(); zero Unity refs).
+    private static int _managedLayerMask;
+    private static int _externalCamSuspendUntilFrame = -1;
+    private static int _lastExternalCamId;
+    private static int _lastExternalCamFrame = -1;
+    private static int _lastStepFrame = -1;
+    private static CameraTrackMode _cameraTrackMode;
+    private static int _loggedCameraId;
 
     public static int ManagedRenderers, DeadLayerRenderers, LocalOnlyRenderers, ManagedLodGroups;
     public static int DisabledRenderers, DisabledLodGroups;
@@ -179,6 +195,7 @@ internal static class ShadowCasterCuller
         {
             _cellsNeedPass = true;
             _hasLastStep = false;
+            _lastStepFrame = -1;
         }
     }
 
@@ -261,21 +278,144 @@ internal static class ShadowCasterCuller
         }
     }
 
-    // Runs right before the main camera culls so cells entering shadow range are re-enabled
+    private static bool IsAuxiliaryTargetTexture(RenderTexture rt)
+    {
+        TextureDimension dim = rt.dimension;
+        bool isNon2D = dim != TextureDimension.Tex2D && dim != TextureDimension.Tex2DArray;
+        RenderTextureFormat fmt = rt.format;
+        bool isDepthOrShadow = fmt == RenderTextureFormat.Shadowmap || fmt == RenderTextureFormat.Depth;
+        return CameraCullPolicy.IsAuxiliaryTargetTexture(isNon2D, isDepthOrShadow, rt.width, rt.height);
+    }
+
+    private static bool IsWorldPerspectiveCamera(Camera cam)
+    {
+        RenderTexture? rt = cam.targetTexture;
+        bool hasRt = IsUnityAlive(rt);
+        bool isAuxRt = hasRt && IsAuxiliaryTargetTexture(rt!);
+        return CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: cam.enabled && cam.gameObject.activeInHierarchy,
+            isGameCameraType: cam.cameraType == CameraType.Game,
+            isOrthographic: cam.orthographic,
+            cullingMask: cam.cullingMask,
+            managedLayerMask: _managedLayerMask,
+            hasTargetTexture: hasRt,
+            isAuxiliaryTargetTexture: isAuxRt);
+    }
+
+    private static void LogCameraModeTransition(CameraTrackMode mode, Camera cam)
+    {
+        if (mode == _cameraTrackMode)
+        {
+            if (mode != CameraTrackMode.ExternalPrimary)
+                return;
+            int id = cam.GetInstanceID();
+            if (id == _loggedCameraId)
+                return;
+            _loggedCameraId = id;
+        }
+        else
+        {
+            _cameraTrackMode = mode;
+            _loggedCameraId = mode == CameraTrackMode.ExternalPrimary ? cam.GetInstanceID() : 0;
+        }
+
+        if (Settings.DetailedPatchLogging == null || !Settings.DetailedPatchLogging.Value)
+            return;
+
+        if (mode == CameraTrackMode.ExternalPrimary)
+        {
+            _log?.LogInfo(
+                $"[ShadowCasterCuller] Tracking external primary camera '{cam.name}' " +
+                $"(targetTexture={IsUnityAlive(cam.targetTexture)}, cullingMask=0x{cam.cullingMask:X8}).");
+        }
+        else if (mode == CameraTrackMode.MultiCameraSuspended)
+        {
+            _log?.LogInfo(
+                $"[ShadowCasterCuller] Suspending shadow culling for multi-camera frame due to '{cam.name}' " +
+                $"(targetTexture={IsUnityAlive(cam.targetTexture)}, cullingMask=0x{cam.cullingMask:X8}).");
+        }
+        else
+        {
+            _log?.LogInfo($"[ShadowCasterCuller] Resumed primary camera '{cam.name}'.");
+        }
+    }
+
+    // Runs right before the active world camera culls so cells entering shadow range are re-enabled
     // unbudgeted before Unity builds this frame's shadow caster lists.
     private static void PreCull(Camera camera)
     {
-        if (!_built || !RuntimeGate.InRaid) return;
-        if (!ReferenceEquals(camera, _camera))
+        if (!_built || !RuntimeGate.InRaid || !IsCullEnabled()) return;
+        if (!IsUnityAlive(camera)) return;
+
+        CameraManager? camMgr = CameraManager.Exist ? CameraManager.Instance : null;
+        Camera? camMgrCam = camMgr?.Camera;
+        bool mainAlive = IsUnityAlive(camMgrCam);
+        bool isMainCam = mainAlive && ReferenceEquals(camera, camMgrCam);
+        bool mainActive = mainAlive && camMgrCam!.enabled && camMgrCam.gameObject.activeInHierarchy;
+
+        OpticCameraManager? ocm = camMgr?.OpticCameraManager;
+        Camera? rawOpticCam = ocm?.Camera;
+        bool isOpticCam = IsUnityAlive(rawOpticCam) && ReferenceEquals(camera, rawOpticCam);
+        bool opticRendering = ocm != null && ocm.IsAnyOpticCameraRendering;
+
+        int frame = Time.frameCount;
+        bool isWorldPerspective = false;
+        bool hasOtherExternalSameFrame = false;
+        if (!isMainCam && !isOpticCam)
         {
-            if (CameraManager.Instance?.Camera is not { } main || !ReferenceEquals(camera, main)) return;
-            _camera = camera;
+            isWorldPerspective = IsWorldPerspectiveCamera(camera);
+            if (isWorldPerspective)
+            {
+                int camId = camera.GetInstanceID();
+                hasOtherExternalSameFrame = _lastExternalCamFrame == frame && _lastExternalCamId != camId;
+                _lastExternalCamId = camId;
+                _lastExternalCamFrame = frame;
+            }
         }
 
-        if (!IsCullEnabled()) return;
+        PreCullCameraAction action = CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: isMainCam,
+            isCullingOpticCam: isOpticCam,
+            isOpticRendering: opticRendering,
+            isMainCamActive: mainActive,
+            isCullingWorldPerspective: isWorldPerspective,
+            currentFrame: frame,
+            suspendUntilFrame: _externalCamSuspendUntilFrame,
+            hasOtherExternalWorldCamThisFrame: hasOtherExternalSameFrame);
+
+        if (action == PreCullCameraAction.Ignore)
+            return;
+
+        if (action == PreCullCameraAction.SuspendForMultiCamera)
+        {
+            _externalCamSuspendUntilFrame = frame + CameraCullPolicy.ExternalCameraSuspendGraceFrames;
+            LogCameraModeTransition(CameraTrackMode.MultiCameraSuspended, camera);
+            if (DisabledRenderers > 0 || DisabledLodGroups > 0)
+                ShowAll();
+            return;
+        }
+
+        Camera targetCam = action == PreCullCameraAction.EvaluatePrimary ? camMgrCam! : camera;
+        if (!ReferenceEquals(_camera, targetCam))
+        {
+            _camera = targetCam;
+            _hasLastStep = false;
+            _cellsNeedPass = true;
+            _lastStepFrame = -1;
+        }
+        else if (_lastStepFrame == frame)
+        {
+            return;
+        }
+
+        LogCameraModeTransition(
+            action == PreCullCameraAction.EvaluatePrimary ? CameraTrackMode.Primary : CameraTrackMode.ExternalPrimary,
+            targetCam);
+
         try
         {
-            Step(camera);
+            _lastStepFrame = frame;
+            Step(targetCam);
         }
         catch (Exception ex)
         {
@@ -600,6 +740,7 @@ internal static class ShadowCasterCuller
         _cellsNeedPass = true;
         _hasLastStep = false;
         _lastKeepDist = -1f;
+        _lastStepFrame = -1;
     }
 
     /// <summary>
@@ -636,6 +777,13 @@ internal static class ShadowCasterCuller
         _distantShadow = null;
         _camera = null;
         _updateShadowDistance = 0f;
+        _managedLayerMask = 0;
+        _externalCamSuspendUntilFrame = -1;
+        _lastExternalCamId = 0;
+        _lastExternalCamFrame = -1;
+        _lastStepFrame = -1;
+        _cameraTrackMode = CameraTrackMode.Primary;
+        _loggedCameraId = 0;
         ManagedRenderers = 0;
         DeadLayerRenderers = 0;
         LocalOnlyRenderers = 0;
@@ -800,7 +948,7 @@ internal static class ShadowCasterCuller
         }
 
         int skipLayers = 0;
-        foreach (string layer in new[] { "Loot", "Interactive", "PlayerRenderers", "Player", "Deadbody", "Shells", "Weapon Preview", "Sky", "LevelBorder" })
+        foreach (string layer in new[] { "Loot", "Interactive", "PlayerRenderers", "Player", "Deadbody", "Shells", "Weapon Preview", "UI", "Sky", "LevelBorder" })
         {
             int index = LayerMask.NameToLayer(layer);
             if (index >= 0) skipLayers |= 1 << index;
@@ -812,6 +960,7 @@ internal static class ShadowCasterCuller
         var deadList = new List<MeshRenderer>();
         var spatialList = new List<(bool LocalOnly, long Key, MeshRenderer Renderer, Vector3 Center, float Radius, float MaxAxis)>();
         int localOnlyCount = 0;
+        int managedLayerMask = 0;
         MeshRenderer[] allRenderers = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsSortMode.None);
 
         for (int n = 0; n < allRenderers.Length; n++)
@@ -833,6 +982,7 @@ internal static class ShadowCasterCuller
             Bounds bounds = r.bounds;
             float radius = bounds.extents.magnitude;
             if (!(radius > 0f && radius < 5000f)) continue;
+            if ((uint)layer < 32u) managedLayerMask |= 1 << layer;
 
             ShadowCullMath.ShadowLayerKind layerKind = ShadowCullMath.ClassifyShadowLayer(directionalShadowMask, localShadowMask, layer);
             if (layerKind == ShadowCullMath.ShadowLayerKind.Dead)
@@ -1010,6 +1160,7 @@ internal static class ShadowCasterCuller
 
         _cellLodStart[cells] = cursor;
 
+        _managedLayerMask = managedLayerMask & ~skipLayers;
         DeadLayerRenderers = _deadRenderers.Length;
         LocalOnlyRenderers = localOnlyCount;
         ManagedRenderers = _deadRenderers.Length + _renderers.Length;

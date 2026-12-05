@@ -201,6 +201,37 @@ internal static class CombatPhysicsOpt
         obj is not null && Fields.ObjectCachedPtr(obj) != IntPtr.Zero;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsActiveCamera(Camera? cam) =>
+        IsAliveNative(cam) && cam!.enabled && cam.gameObject.activeInHierarchy;
+
+    private static bool TryGetActiveReferenceCamera(out Camera? cam, out bool isOpticRendering)
+    {
+        if (CameraManager.Exist)
+        {
+            CameraManager? camMgr = CameraManager.Instance;
+            Camera? main = camMgr?.Camera;
+            if (IsActiveCamera(main))
+            {
+                cam = main;
+                isOpticRendering = camMgr!.OpticCameraManager?.IsAnyOpticCameraRendering ?? false;
+                return true;
+            }
+        }
+
+        Camera? fallback = Camera.main;
+        if (IsActiveCamera(fallback))
+        {
+            cam = fallback;
+            isOpticRendering = false;
+            return true;
+        }
+
+        cam = null;
+        isOpticRendering = false;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsColliderInactive(Collider? col) =>
         col is null
         || Fields.ObjectCachedPtr(col) == IntPtr.Zero
@@ -263,13 +294,10 @@ internal static class CombatPhysicsOpt
             if (maxDist <= 0f)
                 return true;
 
-            if (!CameraManager.Exist)
-                return true;
-            CameraManager camMgr = CameraManager.Instance;
-            if (camMgr == null || camMgr.Camera is not { } cam || !IsAliveNative(cam))
+            if (!TryGetActiveReferenceCamera(out Camera? cam, out _))
                 return true;
 
-            Vector3 delta = beginPoint - cam.transform.position;
+            Vector3 delta = beginPoint - cam!.transform.position;
             if (delta.sqrMagnitude <= maxDist * maxDist)
                 return true;
 
@@ -312,49 +340,45 @@ internal static class CombatPhysicsOpt
             LaserState? state = null;
             int frame = 0;
 
-            if (!Fields.LaserIsYourPlayer(__instance) && CameraManager.Exist)
+            if (!Fields.LaserIsYourPlayer(__instance) && TryGetActiveReferenceCamera(out Camera? cam, out bool isOpticRendering))
             {
-                CameraManager camMgr = CameraManager.Instance;
-                if (camMgr != null && camMgr.Camera is { } cam && IsAliveNative(cam))
+                float threshSqr = isOpticRendering
+                    ? LaserScopedThrottleDistSqr
+                    : LaserThrottleDistSqr;
+                if ((pos - cam!.transform.position).sqrMagnitude > threshSqr)
                 {
-                    float threshSqr = (camMgr.OpticCameraManager?.IsAnyOpticCameraRendering ?? false)
-                        ? LaserScopedThrottleDistSqr
-                        : LaserThrottleDistSqr;
-                    if ((pos - cam.transform.position).sqrMagnitude > threshSqr)
+                    frame = Time.frameCount;
+                    state = _laserCache.GetOrCreateValue(__instance);
+                    if (state.Valid
+                        && unchecked((uint)(frame + __instance.GetInstanceID())) % 3u != 0u
+                        && frame - state.LastRaycastFrame <= LaserMaxStaleFrames
+                        && (pos - state.LastPos).sqrMagnitude < LaserMoveThresholdSqr
+                        && Vector3.Dot(forward, state.LastForward) > LaserDirDotThreshold)
                     {
-                        frame = Time.frameCount;
-                        state = _laserCache.GetOrCreateValue(__instance);
-                        if (state.Valid
-                            && unchecked((uint)(frame + __instance.GetInstanceID())) % 3u != 0u
-                            && frame - state.LastRaycastFrame <= LaserMaxStaleFrames
-                            && (pos - state.LastPos).sqrMagnitude < LaserMoveThresholdSqr
-                            && Vector3.Dot(forward, state.LastForward) > LaserDirDotThreshold)
+                        if (state.HasHit)
                         {
-                            if (state.HasHit)
-                            {
-                                Graphics.DrawMesh(
-                                    pointMesh,
-                                    state.HitPoint,
-                                    state.PointRotation,
-                                    __instance.PointMaterial,
-                                    _defaultLayer,
-                                    null,
-                                    0,
-                                    pointBlock);
-                            }
-
                             Graphics.DrawMesh(
-                                beamMesh,
-                                pos,
-                                rot,
-                                __instance.BeamMaterial,
+                                pointMesh,
+                                state.HitPoint,
+                                state.PointRotation,
+                                __instance.PointMaterial,
                                 _defaultLayer,
                                 null,
                                 0,
-                                beamBlock);
-                            LasersThrottled++;
-                            return false;
+                                pointBlock);
                         }
+
+                        Graphics.DrawMesh(
+                            beamMesh,
+                            pos,
+                            rot,
+                            __instance.BeamMaterial,
+                            _defaultLayer,
+                            null,
+                            0,
+                            beamBlock);
+                        LasersThrottled++;
+                        return false;
                     }
                 }
             }
@@ -438,13 +462,10 @@ internal static class CombatPhysicsOpt
             if (Fields.VehiclePrevSnapPos(__instance) == Vector3.zero)
                 return true;
 
-            if (!CameraManager.Exist)
-                return true;
-            CameraManager camMgr = CameraManager.Instance;
-            if (camMgr == null || camMgr.Camera is not { } cam || !IsAliveNative(cam))
+            if (!TryGetActiveReferenceCamera(out Camera? cam, out bool isOpticRendering))
                 return true;
 
-            Transform camTr = cam.transform;
+            Transform camTr = cam!.transform;
             Vector3 toVehicle = __instance.transform.position - camTr.position;
             float distSqr = toVehicle.sqrMagnitude;
             if (distSqr <= VehicleBehindThrottleDistSqr)
@@ -455,7 +476,7 @@ internal static class CombatPhysicsOpt
             {
                 if (distSqr <= VehicleFarThrottleDistSqr)
                     return true;
-                if (camMgr.OpticCameraManager?.IsAnyOpticCameraRendering ?? false)
+                if (isOpticRendering)
                     return true;
             }
 

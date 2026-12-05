@@ -14,6 +14,7 @@ using HarmonyLib;
 using Koenigz.PerfectCulling;
 using Koenigz.PerfectCulling.EFT;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace EngineFixes.Systems;
 
@@ -69,6 +70,13 @@ internal static class StaticLodCuller
     private const byte AppliedForced = 1;
     private const byte AppliedMixed = 2;
 
+    private enum CameraTrackMode : byte
+    {
+        Primary = 0,
+        ExternalPrimary = 1,
+        MultiCameraSuspended = 2,
+    }
+
     private static readonly string[] ExcludedLayerNames =
     {
         "Loot",
@@ -76,6 +84,8 @@ internal static class StaticLodCuller
         "PlayerRenderers",
         "Player",
         "Deadbody",
+        "Weapon Preview",
+        "UI",
         "Sky",
         "LevelBorder",
     };
@@ -131,6 +141,7 @@ internal static class StaticLodCuller
     private static Vector3 _lastMainPos;
     private static Quaternion _lastMainRot;
     private static float _lastMainFov;
+    private static float _lastMainAspect;
     private static float _lastMainKeepDist;
     private static float _lastMainLodBias;
     private static bool _lastOpticActive;
@@ -138,7 +149,16 @@ internal static class StaticLodCuller
     private static Vector3 _lastOpticPos;
     private static Quaternion _lastOpticRot;
     private static float _lastOpticFov;
+    private static float _lastOpticAspect;
     private static bool _dirtyFromSwitch;
+
+    // Active-camera / multi-camera compatibility state (cleared in ClearData; zero Unity refs).
+    private static int _managedLayerMask;
+    private static int _externalCamSuspendUntilFrame = -1;
+    private static int _lastExternalCamId;
+    private static int _lastExternalCamFrame = -1;
+    private static CameraTrackMode _cameraTrackMode;
+    private static int _loggedCameraId;
 
     public static int ManagedGroups => _groupCount;
     public static int CellCount => _cellCount;
@@ -280,7 +300,7 @@ internal static class StaticLodCuller
 
         if (_buildRoutine == null)
         {
-            if (ResolveMainCamera() == null)
+            if (!HasBuildReadyCamera())
                 return;
 
             _buildRoutine = BuildSpatialIndex();
@@ -369,26 +389,91 @@ internal static class StaticLodCuller
         _dirtyFromSwitch = true;
     }
 
-    private static Camera? ResolveMainCamera()
+    private static bool HasBuildReadyCamera()
     {
-        Camera? cam = CameraManager.Instance?.Camera;
+        Camera? cam = CameraManager.Exist ? CameraManager.Instance?.Camera : null;
         if (IsUnityAlive(cam))
-            return cam;
-        Camera? fallback = Camera.main;
-        return IsUnityAlive(fallback) ? fallback : null;
+            return true;
+        return IsUnityAlive(Camera.main);
     }
 
-    private static Camera? ResolveActiveOpticCamera()
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsActiveCamera(Camera? cam)
     {
-        OpticCameraManager? ocm = CameraManager.Instance?.OpticCameraManager;
+        return IsUnityAlive(cam) && cam!.enabled && cam.gameObject.activeInHierarchy;
+    }
+
+    private static bool IsAuxiliaryTargetTexture(RenderTexture rt)
+    {
+        TextureDimension dim = rt.dimension;
+        bool isNon2D = dim != TextureDimension.Tex2D && dim != TextureDimension.Tex2DArray;
+        RenderTextureFormat fmt = rt.format;
+        bool isDepthOrShadow = fmt == RenderTextureFormat.Shadowmap || fmt == RenderTextureFormat.Depth;
+        return CameraCullPolicy.IsAuxiliaryTargetTexture(isNon2D, isDepthOrShadow, rt.width, rt.height);
+    }
+
+    private static bool IsWorldPerspectiveCamera(Camera cam)
+    {
+        RenderTexture? rt = cam.targetTexture;
+        bool hasRt = IsUnityAlive(rt);
+        bool isAuxRt = hasRt && IsAuxiliaryTargetTexture(rt!);
+        return CameraCullPolicy.IsWorldPerspectiveCamera(
+            isActiveAndEnabled: cam.enabled && cam.gameObject.activeInHierarchy,
+            isGameCameraType: cam.cameraType == CameraType.Game,
+            isOrthographic: cam.orthographic,
+            cullingMask: cam.cullingMask,
+            managedLayerMask: _managedLayerMask,
+            hasTargetTexture: hasRt,
+            isAuxiliaryTargetTexture: isAuxRt);
+    }
+
+    private static Camera? ResolveActiveOpticCamera(OpticCameraManager? ocm, Camera? rawOpticCam)
+    {
         if (ocm == null || !ocm.IsAnyOpticCameraRendering)
             return null;
 
-        Camera? opticCam = ocm.Camera;
-        if (!IsUnityAlive(opticCam) || !opticCam!.enabled || !opticCam.gameObject.activeInHierarchy)
+        if (!IsActiveCamera(rawOpticCam))
             return null;
 
-        return opticCam;
+        return rawOpticCam;
+    }
+
+    private static void LogCameraModeTransition(CameraTrackMode mode, Camera cam)
+    {
+        if (mode == _cameraTrackMode)
+        {
+            if (mode != CameraTrackMode.ExternalPrimary)
+                return;
+            int id = cam.GetInstanceID();
+            if (id == _loggedCameraId)
+                return;
+            _loggedCameraId = id;
+        }
+        else
+        {
+            _cameraTrackMode = mode;
+            _loggedCameraId = mode == CameraTrackMode.ExternalPrimary ? cam.GetInstanceID() : 0;
+        }
+
+        if (Settings.DetailedPatchLogging == null || !Settings.DetailedPatchLogging.Value)
+            return;
+
+        if (mode == CameraTrackMode.ExternalPrimary)
+        {
+            _log?.LogInfo(
+                $"[StaticLodCuller] Tracking external primary camera '{cam.name}' " +
+                $"(targetTexture={IsUnityAlive(cam.targetTexture)}, cullingMask=0x{cam.cullingMask:X8}).");
+        }
+        else if (mode == CameraTrackMode.MultiCameraSuspended)
+        {
+            _log?.LogInfo(
+                $"[StaticLodCuller] Suspending culling for multi-camera frame due to '{cam.name}' " +
+                $"(targetTexture={IsUnityAlive(cam.targetTexture)}, cullingMask=0x{cam.cullingMask:X8}).");
+        }
+        else
+        {
+            _log?.LogInfo($"[StaticLodCuller] Resumed primary camera '{cam.name}'.");
+        }
     }
 
     private static void OnPreCull(Camera cam)
@@ -399,19 +484,67 @@ internal static class StaticLodCuller
         if (!IsUnityAlive(cam))
             return;
 
-        Camera? mainCam = ResolveMainCamera();
-        if (mainCam == null)
+        CameraManager? camMgr = CameraManager.Exist ? CameraManager.Instance : null;
+        Camera? camMgrCam = camMgr?.Camera;
+        bool mainAlive = IsUnityAlive(camMgrCam);
+        bool isMainCam = mainAlive && ReferenceEquals(cam, camMgrCam);
+        bool mainActive = mainAlive && camMgrCam!.enabled && camMgrCam.gameObject.activeInHierarchy;
+
+        OpticCameraManager? ocm = camMgr?.OpticCameraManager;
+        Camera? rawOpticCam = ocm?.Camera;
+        bool isOpticCam = IsUnityAlive(rawOpticCam) && ReferenceEquals(cam, rawOpticCam);
+        bool opticRendering = ocm != null && ocm.IsAnyOpticCameraRendering;
+
+        int frame = Time.frameCount;
+        bool isWorldPerspective = false;
+        bool hasOtherExternalSameFrame = false;
+        if (!isMainCam && !isOpticCam)
+        {
+            isWorldPerspective = IsWorldPerspectiveCamera(cam);
+            if (isWorldPerspective)
+            {
+                int camId = cam.GetInstanceID();
+                hasOtherExternalSameFrame = _lastExternalCamFrame == frame && _lastExternalCamId != camId;
+                _lastExternalCamId = camId;
+                _lastExternalCamFrame = frame;
+            }
+        }
+
+        PreCullCameraAction action = CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: isMainCam,
+            isCullingOpticCam: isOpticCam,
+            isOpticRendering: opticRendering,
+            isMainCamActive: mainActive,
+            isCullingWorldPerspective: isWorldPerspective,
+            currentFrame: frame,
+            suspendUntilFrame: _externalCamSuspendUntilFrame,
+            hasOtherExternalWorldCamThisFrame: hasOtherExternalSameFrame);
+
+        if (action == PreCullCameraAction.Ignore)
             return;
 
-        Camera? opticCam = ResolveActiveOpticCamera();
-        bool isMain = ReferenceEquals(cam, mainCam);
-        bool isOptic = opticCam != null && ReferenceEquals(cam, opticCam);
-        if (!isMain && !isOptic)
+        if (action == PreCullCameraAction.SuspendForMultiCamera)
+        {
+            _externalCamSuspendUntilFrame = frame + CameraCullPolicy.ExternalCameraSuspendGraceFrames;
+            LogCameraModeTransition(CameraTrackMode.MultiCameraSuspended, cam);
+            if (_forcedCount > 0)
+                UnforceAll();
             return;
+        }
 
         try
         {
-            EvaluateCameras(mainCam, opticCam);
+            if (action == PreCullCameraAction.EvaluatePrimary)
+            {
+                Camera? activeOpticCam = ResolveActiveOpticCamera(ocm, rawOpticCam);
+                LogCameraModeTransition(CameraTrackMode.Primary, camMgrCam!);
+                EvaluateCameras(camMgrCam!, activeOpticCam);
+            }
+            else
+            {
+                LogCameraModeTransition(CameraTrackMode.ExternalPrimary, cam);
+                EvaluateCameras(cam, opticCam: null);
+            }
         }
         catch (Exception ex)
         {
@@ -469,6 +602,7 @@ internal static class StaticLodCuller
         Vector3 mainEye = mainTr.position;
         Quaternion mainRot = mainTr.rotation;
         float mainFov = mainCam.fieldOfView;
+        float mainAspect = mainCam.aspect;
         float keepDist = ComputeEffectiveShadowKeepDist();
         float lodBias = ComputeEffectiveLodBias();
 
@@ -476,12 +610,14 @@ internal static class StaticLodCuller
         Vector3 opticEye = default;
         Quaternion opticRot = default;
         float opticFov = 0f;
+        float opticAspect = 0f;
         if (opticActive)
         {
             Transform opticTr = opticCam!.transform;
             opticEye = opticTr.position;
             opticRot = opticTr.rotation;
             opticFov = opticCam.fieldOfView;
+            opticAspect = opticCam.aspect;
         }
 
         if (!_dirtyFromSwitch
@@ -489,6 +625,7 @@ internal static class StaticLodCuller
             && ReferenceEquals(_lastMainCam, mainCam)
             && _lastOpticActive == opticActive
             && Math.Abs(mainFov - _lastMainFov) <= ScalarEpsilon
+            && Math.Abs(mainAspect - _lastMainAspect) <= ScalarEpsilon
             && Math.Abs(keepDist - _lastMainKeepDist) <= ScalarEpsilon
             && Math.Abs(lodBias - _lastMainLodBias) <= ScalarEpsilon)
         {
@@ -503,7 +640,9 @@ internal static class StaticLodCuller
                 if (!opticActive)
                     return;
 
-                if (ReferenceEquals(_lastOpticCam, opticCam) && Math.Abs(opticFov - _lastOpticFov) <= ScalarEpsilon)
+                if (ReferenceEquals(_lastOpticCam, opticCam)
+                    && Math.Abs(opticFov - _lastOpticFov) <= ScalarEpsilon
+                    && Math.Abs(opticAspect - _lastOpticAspect) <= ScalarEpsilon)
                 {
                     float odx = opticEye.x - _lastOpticPos.x;
                     float ody = opticEye.y - _lastOpticPos.y;
@@ -520,6 +659,7 @@ internal static class StaticLodCuller
         _lastMainPos = mainEye;
         _lastMainRot = mainRot;
         _lastMainFov = mainFov;
+        _lastMainAspect = mainAspect;
         _lastMainKeepDist = keepDist;
         _lastMainLodBias = lodBias;
         _lastMainPoseValid = true;
@@ -528,6 +668,7 @@ internal static class StaticLodCuller
         _lastOpticPos = opticEye;
         _lastOpticRot = opticRot;
         _lastOpticFov = opticFov;
+        _lastOpticAspect = opticAspect;
 
         ExtractSidePlanes(mainCam);
 
@@ -830,9 +971,17 @@ internal static class StaticLodCuller
 
         _lastMainPoseValid = false;
         _lastMainCam = null;
+        _lastMainAspect = 0f;
         _lastOpticActive = false;
         _lastOpticCam = null;
+        _lastOpticAspect = 0f;
         _dirtyFromSwitch = false;
+        _managedLayerMask = 0;
+        _externalCamSuspendUntilFrame = -1;
+        _lastExternalCamId = 0;
+        _lastExternalCamFrame = -1;
+        _cameraTrackMode = CameraTrackMode.Primary;
+        _loggedCameraId = 0;
         _sampledShadowDistance = 0f;
         _zeroShadowFrames = 0;
         _sampledLodBias = 2f;
@@ -884,6 +1033,7 @@ internal static class StaticLodCuller
         var ancestorDynamicCache = new Dictionary<Transform, bool>(1024);
         var tempComponents = new List<Component>(16);
         var candidates = new List<CandidateGroup>(Math.Min(allGroups.Length, 4096));
+        int managedLayerMask = 0;
 
         for (int i = 0; i < allGroups.Length; i++)
         {
@@ -923,11 +1073,12 @@ internal static class StaticLodCuller
             if (lods == null || lods.Length == 0 || lods.Length >= 8)
                 continue;
 
-            if (!TryComputeGroupSphere(group, lods, out Vector3 center, out float radius, out bool hasSkinned))
+            if (!TryComputeGroupSphere(group, lods, out Vector3 center, out float radius, out bool hasSkinned, out int groupLayerMask))
                 continue;
             if (hasSkinned)
                 continue;
 
+            managedLayerMask |= (1 << go.layer) | groupLayerMask;
             float metric = ComputeGroupDistanceMetric(group, lods);
 
             long key = radius > CellSize
@@ -1048,8 +1199,10 @@ internal static class StaticLodCuller
         _opticNear = new float[cells];
         _opticFlags = new byte[cells];
         _forcedCount = 0;
+        managedLayerMask &= ~excludedLayerMask;
+        _managedLayerMask = managedLayerMask != 0 ? managedLayerMask : ~excludedLayerMask;
 
-        _log?.LogInfo($"[StaticLodCuller] Indexed {totalGroups} static LODGroups in {cells} cells (native SIMD={NativeBridge.Available}).");
+        _log?.LogInfo($"[StaticLodCuller] Indexed {totalGroups} static LODGroups in {cells} cells (native SIMD={NativeBridge.Available}, layers=0x{_managedLayerMask:X8}).");
     }
 
     private static void FinalizeCell(
@@ -1173,9 +1326,11 @@ internal static class StaticLodCuller
         LOD[] lods,
         out Vector3 center,
         out float radius,
-        out bool hasSkinned)
+        out bool hasSkinned,
+        out int layerMask)
     {
         hasSkinned = false;
+        layerMask = 0;
         bool hasBounds = false;
         Vector3 min = default;
         Vector3 max = default;
@@ -1197,8 +1352,13 @@ internal static class StaticLodCuller
                     hasSkinned = true;
                     center = default;
                     radius = 0f;
+                    layerMask = 0;
                     return false;
                 }
+
+                int rLayer = r.gameObject.layer;
+                if ((uint)rLayer < 32u)
+                    layerMask |= 1 << rLayer;
 
                 if (TryGetRendererWorldAabb(r, out Vector3 rMin, out Vector3 rMax))
                 {

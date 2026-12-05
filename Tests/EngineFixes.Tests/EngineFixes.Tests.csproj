@@ -11,6 +11,7 @@
   <ItemGroup>
     <!-- Pure C# logic modules compiled directly for zero-Unity offline unit testing -->
     <Compile Include="..\..\Client\Systems\MenuUiHelpers.cs" Link="Shared\MenuUiHelpers.cs" />
+    <Compile Include="..\..\Client\Systems\CameraCullPolicy.cs" Link="Shared\CameraCullPolicy.cs" />
     <Compile Include="..\..\Client\Systems\ShadowCullMath.cs" Link="Shared\ShadowCullMath.cs" />
     <Compile Include="..\..\Client\Systems\PhysicsRateMath.cs" Link="Shared\PhysicsRateMath.cs" />
     <Compile Include="..\..\Client\Systems\RaidGcMath.cs" Link="Shared\RaidGcMath.cs" />
