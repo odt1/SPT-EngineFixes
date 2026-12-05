@@ -6,7 +6,9 @@
 
 Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1.6 (`EscapeFromTushonka.exe`).
 
-**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
+**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end, but YMMW), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
+
+![User report](media/report.jpg)
 
 ## Select highlights that were fixed, buckle up:
 
