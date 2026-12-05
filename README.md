@@ -30,7 +30,9 @@ Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1
 - Before drawing a frame, Unity checked whether every light in the map had moved - and then re-checked three more times in the exact same frame, just in case a bolted-down streetlamp decided to go for a walk in the last 0.002 milliseconds.
 - And the best part? The moment you look through a scope, the game proudly ran that *exact same* 200,000-object shadow scan mentioned above *twice* per frame. For **extra** realism.
 
-> [!NOTE] Boring and serious complete list of changes is below in Details:
+> [!NOTE]
+> Boring and serious complete list of changes is below in Details:
+> 
 <details>
 
 
@@ -126,7 +128,7 @@ But, **Smoothie** shiped with **12 game-breaking bugs** (hard crashes, corrupted
 
 1. If you previously installed **Smoothie**, remove `BepInEx/plugins/Smoothie` (or move it out of `BepInEx/plugins/`).
 2. Extract the release archive into your SPT 4.1.6 root folder so `BepInEx/plugins/ODT-EngineFixes/` contains both `ODT-EngineFixes.dll` and `EngineFixesNative.dll`.
-3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box.
+3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box. Also try enabling **Mip Steaming** in game graphics options, so you can tell your friends you downloaded free VRAM from the internet.
 
 ## Configuration (F12)
 
