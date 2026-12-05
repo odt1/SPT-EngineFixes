@@ -117,7 +117,9 @@ Cuts max menu freezes by over 55% and drops menu memory churn by ~50-80%.
 
 Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with *a ton* of custom new features and fixes bolted on top.
 
-But, **Smoothie** shiped with **12 game-breaking bugs** (hard crashes, corrupted low-level engine patches, thread-sync bugs that scramble swapped data buffers, permanently bricked recycled weapons, corpses waking their ragdoll animation rigs back up, completely broken bot movement in `SAIN` and `ORBIT`, network crashes when exiting to the main menu, missing building boundaries turning whole structures invisible like a wallhack, and a garbage-collector leak that permanently traps dead object references) plus **17 major bugs** that account for *every single issue players have reported* - including broken bot AI that persists even after you turn off bot animation throttling. **EngineFixes** has none of those.
+But, **Smoothie** shiped with **12 game-breaking bugs** (hard crashes, corrupted low-level engine patches, thread-sync bugs that scramble swapped data buffers, permanently bricked recycled weapons, corpses waking their ragdoll animation rigs back up, completely broken bot movement in `SAIN` and `ORBIT`, network crashes when exiting to the main menu, missing building boundaries turning whole structures invisible like a wallhack, and a garbage-collector leak that permanently traps dead object references) plus **17 major bugs** that account for *every single issue players have reported* - including broken bot AI that persists even after you turn off bot animation throttling. 
+
+**EngineFixes** has none of those.
 
 ## Disclaimer!
 
