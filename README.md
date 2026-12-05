@@ -30,8 +30,9 @@ Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1
 - Before drawing a frame, Unity checked whether every light in the map had moved - and then re-checked three more times in the exact same frame, just in case a bolted-down streetlamp decided to go for a walk in the last 0.002 milliseconds.
 - And the best part? The moment you look through a scope, the game proudly ran that *exact same* 200,000-object shadow scan mentioned above *twice* per frame. For **extra** realism.
 
+> [!NOTE] Boring and serious complete list of changes is below in Details:
 <details>
-<summary><strong>Boring and serious complete list of changes:</strong></summary>
+
 
 ### 1. Engine Core Optimizations (CPU)
 
@@ -117,7 +118,7 @@ Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mo
 ## Disclaimer!
 
 > [!WARNING]
-> This is a highly experimental deep RE autopsy performed live on this running ~~mess of an~~ engine with extreme code modifications and some assembly sprinkled on top. And while I tried to make it safe, test and optimize it to the best of my ability and *my* specific configuration, **IT IS EXPECTED** that some things might break for one reason or the other. Hit that issue button if it happens. Try changing settings in `F12` menu, they are there for a reason. Run [Telemetry](https://github.com/odt1/SPT-Telemetry) alongside (it's *extremely* light) and attach a 60-second last recording report with `F10` + your logs. Thank you, we are besties now <3
+> This is a highly experimental deep RE autopsy performed live on this running ~~mess of an~~ engine with extreme code modifications and some assembly sprinkled on top. And while I tried to make it safe, test and optimize it to the best of my ability and *my* specific configuration, **IT IS EXPECTED** that some things might break for one reason or the other. Hit that issue button if it happens. Try changing settings in `F12` menu, they are there for a reason. Run [Telemetry](https://github.com/odt1/SPT-Telemetry) alongside (it's *extremely* light) and attach a last 60-second recording report with `F10`. Thank you, we are besties now <3
 
 ## Installation
 
@@ -137,7 +138,7 @@ Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak
 ## Compatibility
 
 - **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`. Apparently with no zooming bots issues.
-- **FIKA (Multiplayer & Headless)**: Compatible out of the box with **FIKA Host**, **FIKA Peer Client**, and **FIKA Headless** with zero extra companion DLLs (server admins can list `"com.odt.enginefixes"` under `mods.optional` in `fika.jsonc`). Automatically skips BTR ground-snap throttling when FIKA is present to preserve authoritative BTR sync, yields `Weapon.GetUnderbarrelWeapon` to FIKA's own hook, releases first-person weapon texture pins when dead or spectating in FreeCam, and on **FIKA Headless** automatically disables GPU/rendering/GC modules while keeping native CPU caves, physics, vaulting, raid leak fixes, and deserialization speedups active.
+- **FIKA (Multiplayer & Headless)**: [NOT TESTED IN REAL WORLD] Audited against `Fika.Core 2.4.7`, `Fika.Headless 1.5.3`, and `Fika.Server 2.4.1`. Compatible out of the box with **FIKA Host**, **FIKA Peer Client**, and **FIKA Headless** with zero extra companion DLLs (server admins can list `"com.odt.enginefixes"` under `mods.optional` in `fika.jsonc`). Automatically skips BTR ground-snap throttling when FIKA is present to preserve authoritative BTR sync, yields `Weapon.GetUnderbarrelWeapon` to FIKA's own hook, releases first-person weapon texture pins when dead or spectating in FreeCam, and on **FIKA Headless** automatically disables GPU/rendering/GC modules while keeping native CPU caves, physics, vaulting, raid leak fixes, and deserialization speedups active.
 - **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist).
 - **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
 
