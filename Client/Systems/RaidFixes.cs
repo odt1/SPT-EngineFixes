@@ -73,15 +73,26 @@ internal static class RaidFixes
         _initialized = true;
         _log = log;
 
-        Camera.onPreCull += OnCameraPreCull;
-        _preCullSubscribed = true;
+        bool isHeadless = RuntimeGate.IsHeadless;
+        if (!isHeadless)
+        {
+            Camera.onPreCull += OnCameraPreCull;
+            _preCullSubscribed = true;
+        }
 
-        InstallAmbientAndLeakPatches(harmony);
-        InstallIdleGpuPatches(harmony);
-        InstallMuzzleShadowPatches(harmony);
+        InstallAmbientAndLeakPatches(harmony, includeAmbientLight: !isHeadless);
+        if (!isHeadless)
+        {
+            InstallIdleGpuPatches(harmony);
+            InstallMuzzleShadowPatches(harmony);
+        }
 
         if (Settings.DetailedPatchLogging.Value)
-            log.LogInfo("[RaidFixes] Initialized rendering, GPU-trim, and raid leak hooks.");
+        {
+            log.LogInfo(isHeadless
+                ? "[RaidFixes] Initialized raid leak hooks only (headless mode)."
+                : "[RaidFixes] Initialized rendering, GPU-trim, and raid leak hooks.");
+        }
     }
 
     public static void OnRaidStart()
@@ -94,6 +105,9 @@ internal static class RaidFixes
         LandedAirdropIds.Clear();
         ClearEffectDiscoveryCache();
 
+        if (RuntimeGate.IsHeadless)
+            return;
+
         if (!RuntimeGate.InHideout && IsMenuVideoPauseEnabled())
             PauseMenuVideos();
 
@@ -102,21 +116,23 @@ internal static class RaidFixes
 
     public static void OnRaidEnd()
     {
-        ResumeMenuVideos();
-        RestoreOpaqueSortMode();
-        RestoreDisabledScreenEffects();
-        ClearEffectDiscoveryCache();
+        if (!RuntimeGate.IsHeadless)
+        {
+            ResumeMenuVideos();
+            RestoreOpaqueSortMode();
+            RestoreDisabledScreenEffects();
+            ClearEffectDiscoveryCache();
+            RestoreAllMuzzleShadows();
+        }
 
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
         LandedAirdropIds.Clear();
-
-        RestoreAllMuzzleShadows();
     }
 
     public static void Tick()
     {
-        if (!RuntimeGate.InRaid || RuntimeGate.InHideout)
+        if (RuntimeGate.IsHeadless || !RuntimeGate.InRaid || RuntimeGate.InHideout)
             return;
 
         if (RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.SortOpaqueByMaterial))
@@ -147,6 +163,9 @@ internal static class RaidFixes
 
     public static void Apply()
     {
+        if (RuntimeGate.IsHeadless)
+            return;
+
         if (RuntimeGate.InRaid && !RuntimeGate.InHideout && IsMenuVideoPauseEnabled())
             PauseMenuVideos();
         else
@@ -300,14 +319,17 @@ internal static class RaidFixes
     // 2. Off-Camera AmbientLight Skip & Spawn / Airdrop Leak Fixes
     // =========================================================================
 
-    private static void InstallAmbientAndLeakPatches(Harmony harmony)
+    private static void InstallAmbientAndLeakPatches(Harmony harmony, bool includeAmbientLight)
     {
         try
         {
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(typeof(AmbientLight), nameof(AmbientLight.method_1), Type.EmptyTypes),
-                nameof(AmbientLightMethod1Prefix));
+            if (includeAmbientLight)
+            {
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(typeof(AmbientLight), nameof(AmbientLight.method_1), Type.EmptyTypes),
+                    nameof(AmbientLightMethod1Prefix));
+            }
 
             PatchPostfix(
                 harmony,

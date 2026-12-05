@@ -12,15 +12,23 @@ using EngineFixes.Core;
 using EngineFixes.NativePatches;
 using EngineFixes.Systems;
 using HarmonyLib;
+using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace EngineFixes;
 
 [BepInPlugin(ModInfo.Guid, ModInfo.Name, ModInfo.Version)]
 [BepInDependency(SmoothieGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(VaultingPerfOpt.BetterClimbingGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(FikaHeadlessGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(FikaCoreGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(SptCustomGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string SmoothieGuid = "com.tominocz.smoothie";
+    private const string FikaCoreGuid = "com.fika.core";
+    private const string FikaHeadlessGuid = "com.fika.headless";
+    private const string SptCustomGuid = "com.SPT.custom";
 
     internal static ManualLogSource LogSource { get; private set; } = null!;
 
@@ -54,12 +62,20 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         RuntimeGate.Init(Logger);
+        bool fikaInstalled = Chainloader.PluginInfos.ContainsKey(FikaCoreGuid)
+            || Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid);
+        bool isHeadless = Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid)
+            || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null;
+        RuntimeGate.SetEnvironment(fikaInstalled, isHeadless);
+
         BuildVerifier.Probe(Logger);
         NativeBridge.Init(Logger);
         NativePatchEngine.Init(Logger);
-        LodGroupNative.Init(Logger);
+        if (!isHeadless)
+            LodGroupNative.Init(Logger);
 
         MarkUnavailableNativeConfigs();
+        MarkHeadlessSkippedConfigs();
 
         _harmony = new Harmony(ModInfo.Guid);
 
@@ -74,20 +90,29 @@ public sealed class Plugin : BaseUnityPlugin
         UnityLightPatches.Init(Logger);
         UnityUiPatches.Init(Logger);
         UnityJobWaitPatch.Init(Logger);
-        UnityMipStreamingPatch.Init(Logger);
+        if (!isHeadless)
+            UnityMipStreamingPatch.Init(Logger);
 
-        // Managed systems
-        StaticLodCuller.Init(_harmony, Logger);
+        // Managed systems (pure-GPU/rendering and GC controllers stay dormant on FIKA Headless)
+        if (!isHeadless)
+            StaticLodCuller.Init(_harmony, Logger);
         CullingManagerOpt.Init(_harmony, Logger);
-        LightSystemsOpt.Init(_harmony, Logger);
-        ShadowCasterCuller.Init(_harmony, Logger);
+        if (!isHeadless)
+        {
+            LightSystemsOpt.Init(_harmony, Logger);
+            ShadowCasterCuller.Init(_harmony, Logger);
+        }
         RaidFixes.Init(_harmony, Logger);
-        VolumetricLightOpt.Init(_harmony, Logger);
-        MipStreamingFix.Init(_harmony, Logger);
+        if (!isHeadless)
+        {
+            VolumetricLightOpt.Init(_harmony, Logger);
+            MipStreamingFix.Init(_harmony, Logger);
+        }
         PhysicsFixes.Init(_harmony, Logger);
         VaultingPerfOpt.Init(_harmony, Logger);
         CombatPhysicsOpt.Init(_harmony, Logger);
-        RaidGcController.Init(_harmony, Logger);
+        if (!isHeadless)
+            RaidGcController.Init(_harmony, Logger);
         FrameAllocOpt.Init(_harmony, Logger);
         MenuUiOpt.Init(_harmony, Logger);
 
@@ -100,7 +125,8 @@ public sealed class Plugin : BaseUnityPlugin
         Logger.LogInfo(
             $"{ModInfo.Author}-{ModInfo.Name} {ModInfo.DisplayVersion} initialized " +
             $"(Native={NativeBridge.Available}, AVX2={NativeBridge.HasAvx2}, Caves={caves.Count}, " +
-            $"UnityMatch={BuildVerifier.UnityPlayerMatched}, MonoMatch={BuildVerifier.MonoBdwgcMatched}).");
+            $"UnityMatch={BuildVerifier.UnityPlayerMatched}, MonoMatch={BuildVerifier.MonoBdwgcMatched}, " +
+            $"Fika={RuntimeGate.IsFikaInstalled}, Headless={RuntimeGate.IsHeadless}).");
 
         if (Settings.DetailedPatchLogging.Value)
         {
@@ -147,6 +173,27 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         }
+    }
+
+    private static void MarkHeadlessSkippedConfigs()
+    {
+        if (!RuntimeGate.IsHeadless)
+            return;
+
+        const string reason = "disabled: headless mode";
+        RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
+        RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
+        RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);
+        RuntimeGate.MarkUnavailable(Settings.PauseIdleDistantShadows, reason);
+        RuntimeGate.MarkUnavailable(Settings.PauseHiddenMenuVideos, reason);
+        RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
+        RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixMipStreaming, reason);
+        RuntimeGate.MarkUnavailable(Settings.SortOpaqueByMaterial, reason);
+        RuntimeGate.MarkUnavailable(Settings.DisableOtherMuzzleShadows, reason);
+        RuntimeGate.MarkUnavailable(Settings.CacheCloudCommandBuffers, reason);
+        RuntimeGate.MarkUnavailable(Settings.PauseRaidGc, reason);
+        RuntimeGate.MarkUnavailable(Settings.CoordinateInventoryGc, reason);
     }
 
     private void PatchLifecycle(Harmony harmony)
@@ -234,7 +281,7 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 NotifyRaidEnd();
             }
-            else if (wasInHideout)
+            else if (wasInHideout && !RuntimeGate.IsHeadless)
             {
                 MipStreamingFix.OnWorldDispose();
             }
@@ -248,29 +295,42 @@ public sealed class Plugin : BaseUnityPlugin
 
     private static void NotifyRaidStart()
     {
-        StaticLodCuller.OnRaidStart();
-        ShadowCasterCuller.OnRaidStart();
+        if (!RuntimeGate.IsHeadless)
+        {
+            StaticLodCuller.OnRaidStart();
+            ShadowCasterCuller.OnRaidStart();
+        }
         RaidFixes.OnRaidStart();
-        MipStreamingFix.OnRaidStart();
+        if (!RuntimeGate.IsHeadless)
+            MipStreamingFix.OnRaidStart();
         PhysicsFixes.OnRaidStart();
         VaultingPerfOpt.OnRaidStart();
         CombatPhysicsOpt.OnRaidStart();
-        RaidGcController.OnRaidStart();
+        if (!RuntimeGate.IsHeadless)
+            RaidGcController.OnRaidStart();
     }
 
     private static void NotifyRaidEnd()
     {
-        StaticLodCuller.OnRaidEnd();
+        if (!RuntimeGate.IsHeadless)
+            StaticLodCuller.OnRaidEnd();
         CullingManagerOpt.OnRaidEnd();
-        LightSystemsOpt.OnRaidEnd();
-        ShadowCasterCuller.OnRaidEnd();
+        if (!RuntimeGate.IsHeadless)
+        {
+            LightSystemsOpt.OnRaidEnd();
+            ShadowCasterCuller.OnRaidEnd();
+        }
         RaidFixes.OnRaidEnd();
-        VolumetricLightOpt.OnRaidEnd();
-        MipStreamingFix.OnRaidEnd();
+        if (!RuntimeGate.IsHeadless)
+        {
+            VolumetricLightOpt.OnRaidEnd();
+            MipStreamingFix.OnRaidEnd();
+        }
         PhysicsFixes.OnRaidEnd();
         VaultingPerfOpt.OnRaidEnd();
         CombatPhysicsOpt.OnRaidEnd();
-        RaidGcController.OnRaidEnd();
+        if (!RuntimeGate.IsHeadless)
+            RaidGcController.OnRaidEnd();
         FrameAllocOpt.OnRaidEnd();
         MenuUiOpt.OnRaidEnd();
     }
@@ -291,17 +351,26 @@ public sealed class Plugin : BaseUnityPlugin
         UnityLightPatches.Apply(Logger);
         UnityUiPatches.Apply(Logger);
         UnityJobWaitPatch.Apply(Logger);
-        UnityMipStreamingPatch.Apply(Logger);
+        if (!RuntimeGate.IsHeadless)
+            UnityMipStreamingPatch.Apply(Logger);
 
-        StaticLodCuller.Apply(RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull));
+        if (!RuntimeGate.IsHeadless)
+            StaticLodCuller.Apply(RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull));
         CullingManagerOpt.Apply();
-        LightSystemsOpt.Apply();
-        ShadowCasterCuller.Apply();
+        if (!RuntimeGate.IsHeadless)
+        {
+            LightSystemsOpt.Apply();
+            ShadowCasterCuller.Apply();
+        }
         RaidFixes.Apply();
-        VolumetricLightOpt.Apply();
-        MipStreamingFix.Apply();
+        if (!RuntimeGate.IsHeadless)
+        {
+            VolumetricLightOpt.Apply();
+            MipStreamingFix.Apply();
+        }
         PhysicsFixes.Apply();
-        RaidGcController.Apply();
+        if (!RuntimeGate.IsHeadless)
+            RaidGcController.Apply();
     }
 
     private void Update()
@@ -331,7 +400,7 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.SetSceneState(inRaid: false, inHideout: false);
             if (wasInRaid)
                 NotifyRaidEnd();
-            else if (wasInHideout)
+            else if (wasInHideout && !RuntimeGate.IsHeadless)
                 MipStreamingFix.OnWorldDispose();
             RuntimeGate.RequestApplyFixes();
         }
@@ -341,12 +410,18 @@ public sealed class Plugin : BaseUnityPlugin
             ApplyFixes();
         }
 
-        StaticLodCuller.Tick();
-        LightSystemsOpt.Tick();
-        ShadowCasterCuller.Tick();
+        if (!RuntimeGate.IsHeadless)
+        {
+            StaticLodCuller.Tick();
+            LightSystemsOpt.Tick();
+            ShadowCasterCuller.Tick();
+        }
         RaidFixes.Tick();
-        MipStreamingFix.Tick();
-        RaidGcController.Tick();
+        if (!RuntimeGate.IsHeadless)
+        {
+            MipStreamingFix.Tick();
+            RaidGcController.Tick();
+        }
     }
 
     private void OnApplicationFocus(bool hasFocus)
@@ -383,17 +458,25 @@ public sealed class Plugin : BaseUnityPlugin
             // 1. Shut down all managed systems symmetrically (restores camera sort, lights, physics matrix, GCMode, etc.)
             MenuUiOpt.Shutdown();
             FrameAllocOpt.Shutdown();
-            RaidGcController.Shutdown();
+            if (!RuntimeGate.IsHeadless)
+                RaidGcController.Shutdown();
             CombatPhysicsOpt.Shutdown();
             VaultingPerfOpt.Shutdown();
             PhysicsFixes.Shutdown();
-            MipStreamingFix.Shutdown();
-            VolumetricLightOpt.Shutdown();
+            if (!RuntimeGate.IsHeadless)
+            {
+                MipStreamingFix.Shutdown();
+                VolumetricLightOpt.Shutdown();
+            }
             RaidFixes.Shutdown();
-            ShadowCasterCuller.Shutdown();
-            LightSystemsOpt.Shutdown();
+            if (!RuntimeGate.IsHeadless)
+            {
+                ShadowCasterCuller.Shutdown();
+                LightSystemsOpt.Shutdown();
+            }
             CullingManagerOpt.Shutdown();
-            StaticLodCuller.Shutdown();
+            if (!RuntimeGate.IsHeadless)
+                StaticLodCuller.Shutdown();
 
             // 2. Unpatch all Harmony hooks owned by EngineFixes
             try
@@ -408,7 +491,8 @@ public sealed class Plugin : BaseUnityPlugin
 
             // 3. Restore every native patch stop-the-world; keep cave pages mapped until OS exit
             //    so active worker threads returning from callees never UAF on VirtualFree.
-            UnityMipStreamingPatch.Shutdown(Logger);
+            if (!RuntimeGate.IsHeadless)
+                UnityMipStreamingPatch.Shutdown(Logger);
             UnityJobWaitPatch.Shutdown(Logger);
             UnityUiPatches.Shutdown(Logger);
             UnityLightPatches.Shutdown(Logger);

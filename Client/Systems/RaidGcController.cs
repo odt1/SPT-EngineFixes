@@ -50,7 +50,7 @@ internal static class RaidGcController
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
-        if (_initialized)
+        if (_initialized || RuntimeGate.IsHeadless)
             return;
         _initialized = true;
         _log = log;
@@ -61,6 +61,9 @@ internal static class RaidGcController
 
     public static void OnRaidStart()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         // Retry once on raid start in case SPT.Custom initialized after EngineFixes.
         if (!InventoryTargetResolved)
             TryWrapInventoryGc();
@@ -77,6 +80,9 @@ internal static class RaidGcController
 
     public static void OnRaidEnd()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         RestoreGcEnabledIfPaused();
         _raidBaselineBytes = 0L;
         _invBaselineBytes = 0L;
@@ -87,6 +93,9 @@ internal static class RaidGcController
 
     public static void Tick()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         if (!RuntimeGate.InRaid || RuntimeGate.InHideout || !RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc))
         {
             RestoreGcEnabledIfPaused();
@@ -172,6 +181,9 @@ internal static class RaidGcController
 
     public static void Apply()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         bool wantPaused = RuntimeGate.InRaid
             && !RuntimeGate.InHideout
             && RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc)

@@ -46,7 +46,7 @@ internal static class UnityMipStreamingPatch
         _ready = false;
         _loggedOn = false;
 
-        if (!NativeBridge.Available || !BuildVerifier.UnityPlayerMatched || BuildVerifier.UnityPlayerBase == IntPtr.Zero)
+        if (RuntimeGate.IsHeadless || !NativeBridge.Available || !BuildVerifier.UnityPlayerMatched || BuildVerifier.UnityPlayerBase == IntPtr.Zero)
             return;
 
         IntPtr target = new IntPtr(BuildVerifier.UnityPlayerBase.ToInt64() + DistSqRva);
@@ -65,7 +65,7 @@ internal static class UnityMipStreamingPatch
 
     internal static void Apply(ManualLogSource log)
     {
-        if (!_ready || _patch == null)
+        if (RuntimeGate.IsHeadless || !_ready || _patch == null)
             return;
 
         bool want = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FixMipStreaming)

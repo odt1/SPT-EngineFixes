@@ -142,13 +142,22 @@ internal static class CombatPhysicsOpt
                 AccessTools.Method(typeof(LaserBeam), nameof(LaserBeam.LateUpdate), Type.EmptyTypes),
                 nameof(LaserBeamLateUpdatePrefix));
 
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.SnapToSurface), Type.EmptyTypes),
-                nameof(VehicleSnapToSurfacePrefix));
+            int hookCount = 4;
+            if (!RuntimeGate.IsFikaInstalled && !RuntimeGate.IsHeadless)
+            {
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.SnapToSurface), Type.EmptyTypes),
+                    nameof(VehicleSnapToSurfacePrefix));
+                hookCount = 5;
+            }
+            else if (Settings.DetailedPatchLogging.Value)
+            {
+                log.LogInfo("[CombatPhysicsOpt] Skipped VehicleBase.SnapToSurface throttle (FIKA/Headless authoritative BTR sync).");
+            }
 
             if (Settings.DetailedPatchLogging.Value)
-                log.LogInfo("[CombatPhysicsOpt] Installed 5 combat physics optimization hooks.");
+                log.LogInfo($"[CombatPhysicsOpt] Installed {hookCount} combat physics optimization hooks.");
         }
         catch (Exception ex)
         {
@@ -418,7 +427,9 @@ internal static class CombatPhysicsOpt
 
     private static bool VehicleSnapToSurfacePrefix(VehicleBase __instance)
     {
-        if (!RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
+        if (RuntimeGate.IsFikaInstalled
+            || RuntimeGate.IsHeadless
+            || !RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
             return true;
 
         try

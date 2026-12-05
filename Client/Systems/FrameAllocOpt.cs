@@ -161,11 +161,13 @@ internal static class FrameAllocOpt
 
         EnableTlsBufferReuse(harmony);
         EnableEmptyGuiLayoutReuse(harmony);
-        EnableCloudCommandBufferCache(harmony);
+        if (!RuntimeGate.IsHeadless)
+            EnableCloudCommandBufferCache(harmony);
         EnableWeaponUnderbarrelFastPath(harmony);
         EnableStringIsNullOrEmptyFastPath(harmony);
         EnableImprovementControllerTrim(harmony);
-        EnableAmbientLightStencilTrim(harmony);
+        if (!RuntimeGate.IsHeadless)
+            EnableAmbientLightStencilTrim(harmony);
         EnableGameWorldPlayerTickTrim(harmony);
 
         _initialized = true;
@@ -907,7 +909,15 @@ internal static class FrameAllocOpt
 
             if (mGetUb != null && pUb != null)
             {
-                harmony.Patch(mGetUb, prefix: new HarmonyMethod(pUb));
+                if (RuntimeGate.IsFikaInstalled || HasExternalPrefix(mGetUb))
+                {
+                    if (Settings.DetailedPatchLogging.Value)
+                        _log?.LogInfo("[FrameAllocOpt] Yielded Weapon.GetUnderbarrelWeapon to FIKA/external prefix; keeping Weapon.GetLauncherSlot fast path.");
+                }
+                else
+                {
+                    harmony.Patch(mGetUb, prefix: new HarmonyMethod(pUb));
+                }
             }
             else
             {
@@ -927,6 +937,20 @@ internal static class FrameAllocOpt
         {
             _log?.LogWarning($"[FrameAllocOpt] weapon underbarrel fast path skipped: {ex.Message}");
         }
+    }
+
+    private static bool HasExternalPrefix(MethodBase target)
+    {
+        Patches? info = Harmony.GetPatchInfo(target);
+        if (info?.Prefixes == null || info.Prefixes.Count == 0)
+            return false;
+
+        foreach (Patch p in info.Prefixes)
+        {
+            if (p.owner != ModInfo.Guid)
+                return true;
+        }
+        return false;
     }
 
     private static bool WeaponGetUnderbarrelPrefix(Weapon __instance, ref Launcher? __result)

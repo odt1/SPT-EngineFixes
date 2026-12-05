@@ -716,6 +716,11 @@ internal static class Program
         CheckM(asmCSharp, "EFT.UI.WeaponModding.WeaponPreview", "get_WeaponPreviewCamera", 0);
         CheckM(asmCSharp, "WeaponPrefab", "RecalculateObjectInstanceRenderers", 0);
         CheckF(asmCSharp, "WeaponPrefab", "_player");
+        CheckM(asmCSharp, "EFT.Player", "get_PlayerBody", 0);
+        CheckM(asmCSharp, "EFT.Player", "get_FirstPersonPointOfView", 0);
+        CheckM(asmCSharp, "EFT.Player", "get_HealthController", 0);
+        CheckF(asmCSharp, "EFT.PlayerBody", "PointOfView");
+        CheckM(asmCSharp, "EFT.HealthSystem.IHealthController", "get_IsAlive", 0);
         CheckM(asmCSharp, "ItemIconCreator", "RenderModel", 2);
         CheckM(asmCSharp, "ItemIconCreator+CG_RenderModel", "MoveNext", 0);
         CheckM(asmCSharp, "ItemIconCreator", "RequestMipZero", 1, new[] { "obj" });
@@ -985,5 +990,15 @@ internal static class Program
         Assert(MipStreamingMath.ComputeMaxFileIoRequests(512) == 512, "explicit 512 overrides auto 1024");
         Assert(MipStreamingMath.ComputeMaxFileIoRequests(64) == MipStreamingMath.MinMaxFileIoRequests, "explicit min clamp -> 256");
         Assert(MipStreamingMath.ComputeMaxFileIoRequests(99999) == MipStreamingMath.MaxMaxFileIoRequests, "explicit max clamp -> 4096");
+
+        // 8. First-person weapon/hands mip-pin gating (dead / spectator / FreeCam / Hideout overview / Headless)
+        Assert(MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: true, isFirstPerson: true, isAlive: true), "living 1P local player pins");
+        Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: true, isFirstPerson: true, isAlive: false), "dead local player unpins");
+        Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: true, isFirstPerson: false, isAlive: true), "living 3P / FreeCam / Hideout overview unpins");
+        Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: true, isFirstPerson: false, isAlive: false), "dead spectator / FreeCam unpins");
+        Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: true, isAlive: true), "null player / Headless unpins (1)");
+        Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: true, isAlive: false), "null player / Headless unpins (2)");
+        Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: false, isAlive: true), "null player / Headless unpins (3)");
+        Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: false, isAlive: false), "null player / Headless unpins (4)");
     }
 }

@@ -22,6 +22,8 @@ internal static class RuntimeGate
     private static volatile bool _disabledAll;
     private static volatile bool _inHideout;
     private static volatile bool _inRaid;
+    private static volatile bool _isFikaInstalled;
+    private static volatile bool _isHeadless;
 
     // Hot volatile gates for worker-reachable hooks (synced on main thread)
     public static volatile bool GateReuseTlsBuffers;
@@ -43,6 +45,8 @@ internal static class RuntimeGate
     public static bool DisabledAll => _disabledAll;
     public static bool InHideout => _inHideout;
     public static bool InRaid => _inRaid;
+    public static bool IsFikaInstalled => _isFikaInstalled;
+    public static bool IsHeadless => _isHeadless;
 
     public static void Init(ManualLogSource log)
     {
@@ -53,6 +57,15 @@ internal static class RuntimeGate
         _applyFixesPending = false;
         _inHideout = false;
         _inRaid = false;
+        _isFikaInstalled = false;
+        _isHeadless = false;
+        SyncVolatileGates();
+    }
+
+    public static void SetEnvironment(bool fikaInstalled, bool isHeadless)
+    {
+        _isFikaInstalled = fikaInstalled;
+        _isHeadless = isHeadless;
         SyncVolatileGates();
     }
 
@@ -205,6 +218,8 @@ internal static class RuntimeGate
         _disabledAll = false;
         _inHideout = false;
         _inRaid = false;
+        _isFikaInstalled = false;
+        _isHeadless = false;
         GateReuseTlsBuffers = false;
         GateReuseEmptyGuiLayout = false;
         GateTrimVanillaFrameAllocs = false;

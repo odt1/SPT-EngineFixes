@@ -286,6 +286,15 @@ internal static class MipStreamingMath
         }
     }
 
+    /// <summary>
+    /// Returns true only while a live local player is viewing their own first-person weapon and hands.
+    /// Releases first-person mip pins when dead, extracted, spectating (e.g. FIKA FreeCam), or in Hideout overview.
+    /// </summary>
+    public static bool ShouldPinFirstPersonGear(bool hasPlayer, bool isFirstPerson, bool isAlive)
+    {
+        return hasPlayer && isFirstPerson && isAlive;
+    }
+
     private static float Clamp(float v, float min, float max)
     {
         if (v < min) return min;

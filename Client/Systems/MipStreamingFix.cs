@@ -425,6 +425,9 @@ internal static class MipStreamingFix
 
     public static void Apply()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         try
         {
             bool featureOn = RuntimeGate.GateFixMipStreaming;
@@ -467,6 +470,9 @@ internal static class MipStreamingFix
 
     public static void Tick()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         try
         {
             bool streamingNow = QualitySettings.streamingMipmapsActive;
@@ -510,9 +516,16 @@ internal static class MipStreamingFix
             }
 
             // Detect weapon/hands switches on frame 0 via integer instance IDs (zero Unity static refs, immune to JIT inlining).
+            // Release 1P pins immediately when dead, extracted, or spectating (e.g. FIKA FreeCam / third-person spectator).
             GameWorld? world = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
             Player? player = world != null ? world.MainPlayer : null;
-            if (player == null)
+            if (player == null
+                || !MipStreamingMath.ShouldPinFirstPersonGear(
+                    hasPlayer: true,
+                    isFirstPerson: player.PlayerBody != null
+                        && player.PlayerBody.PointOfView != null
+                        && player.FirstPersonPointOfView,
+                    isAlive: player.HealthController?.IsAlive ?? true))
             {
                 if (CurrentFirstPersonTexIds.Count > 0)
                     ReleaseAllFirstPersonPins();
@@ -547,6 +560,9 @@ internal static class MipStreamingFix
 
     public static void OnRaidStart()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         _firstPersonDirty = true;
         _lastFirstPersonScanTime = 0f;
         _lastBudgetReconcileTime = 0f;
@@ -569,6 +585,9 @@ internal static class MipStreamingFix
     /// </summary>
     public static void OnWorldDispose()
     {
+        if (!_initialized || RuntimeGate.IsHeadless)
+            return;
+
         _hasActiveMapBudgets = false;
         _activeMapBudgets = new Vector4(1024f, 1024f, 1024f, 1024f);
         _lastHandsControllerId = 0;

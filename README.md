@@ -137,6 +137,7 @@ Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak
 ## Compatibility
 
 - **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`. Apparently with no zooming bots issues.
+- **FIKA (Multiplayer & Headless)**: Compatible out of the box with **FIKA Host**, **FIKA Peer Client**, and **FIKA Headless** with zero extra companion DLLs (server admins can list `"com.odt.enginefixes"` under `mods.optional` in `fika.jsonc`). Automatically skips BTR ground-snap throttling when FIKA is present to preserve authoritative BTR sync, yields `Weapon.GetUnderbarrelWeapon` to FIKA's own hook, releases first-person weapon texture pins when dead or spectating in FreeCam, and on **FIKA Headless** automatically disables GPU/rendering/GC modules while keeping native CPU caves, physics, vaulting, raid leak fixes, and deserialization speedups active.
 - **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist).
 - **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
 
