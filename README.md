@@ -126,7 +126,7 @@ Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mo
 
 1. If you previously installed **Smoothie**, remove `BepInEx/plugins/Smoothie` (or move it out of `BepInEx/plugins/`).
 2. Extract the release archive into your SPT 4.1.6 root folder so `BepInEx/plugins/ODT-EngineFixes/` contains both `ODT-EngineFixes.dll` and `EngineFixesNative.dll`.
-3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box.
+3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box. Also try enabling **Mip Steaming** in game graphics options, so you can tell your friends you downloaded free VRAM from the internet.
 
 ## Configuration (F12)
 
