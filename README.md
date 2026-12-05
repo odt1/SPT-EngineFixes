@@ -115,6 +115,8 @@ Cuts max menu freezes by over 55% and drops menu memory churn by ~50-80%.
 
 Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with *a ton* of custom new features and fixes bolted on top.
 
+But, **Smoothie** shiped with **12 game-breaking bugs** (hard crashes, corrupted low-level engine patches, thread-sync bugs that scramble swapped data buffers, permanently bricked recycled weapons, corpses waking their ragdoll animation rigs back up, completely broken bot movement in `SAIN` and `ORBIT`, network crashes when exiting to the main menu, missing building boundaries turning whole structures invisible like a wallhack, and a garbage-collector leak that permanently traps dead object references) plus **17 major bugs** that account for *every single issue players have reported* — including broken bot AI that persists even after you turn off bot animation throttling. **EngineFixes** has none of those.
+
 ## Disclaimer!
 
 > [!WARNING]
@@ -138,7 +140,7 @@ Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak
 ## Compatibility
 
 - **AI mods**: Built for full compatibility with `ORBIT` and `SAIN`. Apparently with no zooming bots issues.
-- **FIKA (Multiplayer & Headless)**: [NOT TESTED IN REAL WORLD] Audited against `Fika.Core 2.4.7`, `Fika.Headless 1.5.3`, and `Fika.Server 2.4.1`. Compatible out of the box with **FIKA Host**, **FIKA Peer Client**, and **FIKA Headless** with zero extra companion DLLs (server admins can list `"com.odt.enginefixes"` under `mods.optional` in `fika.jsonc`). Automatically skips BTR ground-snap throttling when FIKA is present to preserve authoritative BTR sync, yields `Weapon.GetUnderbarrelWeapon` to FIKA's own hook, releases first-person weapon texture pins when dead or spectating in FreeCam, and on **FIKA Headless** automatically disables GPU/rendering/GC modules while keeping native CPU caves, physics, vaulting, raid leak fixes, and deserialization speedups active.
+- **FIKA (Multiplayer & Headless)**: [NOT TESTED IN REAL WORLD] Audited against `Fika.Core 2.4.7`, `Fika.Headless 1.5.3`, and `Fika.Server 2.4.1`. Compatible out of the box with **FIKA Host**, **FIKA Peer Client**, and **FIKA Headless** with zero extra companion DLLs (server admins can list `"com.odt.enginefixes"` under `mods.optional` in `fika.jsonc`). Automatically skips or yields when FIKA is present: BTR ground-snap throttling to preserve authoritative BTR sync, `Weapon.GetUnderbarrelWeapon` to FIKA's own hook, first-person weapon texture pins when dead or spectating in FreeCam, and on **FIKA Headless** automatically disables GPU/rendering/GC modules while **keeping** native CPU caves, physics, vaulting, raid leak fixes, and deserialization speedups active.
 - **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist).
 - **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.
 
