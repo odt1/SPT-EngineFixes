@@ -30,7 +30,9 @@ Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1
 - Before drawing a frame, Unity checked whether every light in the map had moved - and then re-checked three more times in the exact same frame, just in case a bolted-down streetlamp decided to go for a walk in the last 0.002 milliseconds.
 - And the best part? The moment you look through a scope, the game proudly ran that *exact same* 200,000-object shadow scan mentioned above *twice* per frame. For **extra** realism.
 
-> [!NOTE] Boring and serious complete list of changes is below in Details:
+> [!NOTE]
+> Boring and serious complete list of changes is below in Details:
+> 
 <details>
 
 
