@@ -177,18 +177,97 @@ internal static class Program
         foreach (var d in snap4!) d(0);
         Assert(selfHits == 1 && list.Count == 3, "re-entrant remove safe");
 
-        // Multicast add & partial remove (distinct tail delegate triggers Delegate.Remove fallback)
+        // Multicast add flattens into individual entries & LIFO remove matches MulticastDelegate.RemoveImpl
         Action<int> dTail = x => order.Add(x + 4);
         Action<int> multi = a + dTail;
         list.Add(multi);
-        Assert(list.Count == 4, "multicast added as 1 entry");
-        Assert(list.Remove(dTail), "partial remove dTail from multicast");
-        Assert(list.Count == 4, "count stays 4 with trimmed 'a' remaining");
+        Assert(list.Count == 5, "multicast flattened into 2 entries (3 + 2 = 5)");
+        Assert(list.Remove(dTail), "remove dTail from flattened multicast");
+        Assert(list.Count == 4, "count drops to 4 with 'a' remaining at tail");
         order.Clear();
         foreach (var d in list.Snapshot()!) d(30);
-        Assert(string.Join(",", order) == "31,32,33,31", "partial multicast trim left 'a' at tail");
-        Assert(list.Remove(a), "remove trimmed 'a' at tail");
+        Assert(string.Join(",", order) == "31,32,33,31", "flattened multicast remove left 'a' at tail");
+        Assert(list.Remove(a), "remove trailing 'a' (LIFO)");
         Assert(list.Count == 3, "count back to 3");
+
+        // M21 regression: Add(a); Add(c); Add(a + b); Remove(a) removes LAST 'a' -> [a, c, b]
+        var listM = new FastDelegateList<Action<int>>(4);
+        listM.Add(a);
+        listM.Add(c);
+        listM.Add(a + b);
+        Assert(listM.Count == 4, "flattened count 4");
+        Assert(listM.Remove(a), "remove last 'a'");
+        order.Clear();
+        foreach (var d in listM.Snapshot()!) d(40);
+        Assert(string.Join(",", order) == "41,43,42", "LIFO remove after multicast add left [a, c, b]");
+
+        // M21 regression: multicast Remove(a + b) removes right-most contiguous [a, b] subsequence only
+        var listSub = new FastDelegateList<Action<int>>(8);
+        listSub.Add(a);
+        listSub.Add(b);
+        listSub.Add(c);
+        listSub.Add(a);
+        listSub.Add(b);
+        Assert(!listSub.Remove(a + c), "non-contiguous multicast remove must fail");
+        Assert(listSub.Count == 5, "failed multicast remove leaves count 5");
+        Assert(listSub.Remove(a + b), "contiguous multicast remove succeeds");
+        Assert(listSub.Count == 3, "contiguous multicast remove drops 2 entries");
+        order.Clear();
+        foreach (var d in listSub.Snapshot()!) d(50);
+        Assert(string.Join(",", order) == "51,52,53", "contiguous multicast remove removed trailing [a, b]");
+
+        // H9 regression: sealed-hub protocol (TryAdd/TryRemove/TrySealAndSnapshot/Unseal/SealAndClear)
+        var hub = new FastDelegateList<Action<int>>(4);
+        Assert(hub.TryAdd(a), "TryAdd when unsealed");
+        Assert(hub.TrySealAndSnapshot(out var sealedSnap) && sealedSnap != null && sealedSnap.Length == 1, "TrySealAndSnapshot succeeds once");
+        Assert(!hub.TrySealAndSnapshot(out _), "double TrySealAndSnapshot rejected");
+        Assert(!hub.TryAdd(b), "TryAdd rejected while sealed");
+        Assert(!hub.TryRemove(a, out _), "TryRemove rejected while sealed");
+        hub.Unseal();
+        Assert(hub.TryAdd(b), "TryAdd succeeds after Unseal");
+        Assert(hub.TryRemove(a, out bool remA) && remA, "TryRemove succeeds after Unseal");
+        Assert(hub.TrySealAndSnapshot(out var sealedSnap2) && sealedSnap2 != null && sealedSnap2.Length == 1, "re-seal captures updated list");
+        hub.SealAndClear();
+        Assert(hub.Count == 0 && !hub.TryAdd(c), "SealAndClear empties and stays permanently sealed");
+
+        // H9 concurrency stress: parallel TryAdd/TryRemove/TrySealAndSnapshot/Unseal
+        var conc = new FastDelegateList<Action<int>>(16);
+        int stressErrors = 0;
+        var threads = new Thread[4];
+        for (int t = 0; t < threads.Length; t++)
+        {
+            int tid = t;
+            threads[t] = new Thread(() =>
+            {
+                Action<int> handler = tid == 0 ? a : (tid == 1 ? b : (tid == 2 ? c : dTail));
+                for (int iter = 0; iter < 2500; iter++)
+                {
+                    try
+                    {
+                        if (tid == 3 && (iter & 7) == 0)
+                        {
+                            if (conc.TrySealAndSnapshot(out _))
+                                conc.Unseal();
+                        }
+                        else if ((iter & 1) == 0)
+                        {
+                            conc.TryAdd(handler);
+                        }
+                        else
+                        {
+                            conc.TryRemove(handler, out _);
+                        }
+                    }
+                    catch
+                    {
+                        Interlocked.Increment(ref stressErrors);
+                    }
+                }
+            });
+            threads[t].Start();
+        }
+        for (int t = 0; t < threads.Length; t++) threads[t].Join();
+        Assert(stressErrors == 0, $"FastDelegateList concurrency stress errors={stressErrors}");
 
         list.Clear();
         Assert(list.Count == 0 && !list.HasSubscribers && list.SnapshotImmutable() == null, "cleared");
@@ -435,6 +514,32 @@ internal static class Program
                 currentFrame: f, suspendUntilFrame: throttledSuspend);
             Assert(mainAction == PreCullCameraAction.Ignore, $"FPS Camera must stay suspended at throttled frame {f}");
         }
+
+        // 9. H4 + M14: ClassifyExternalCamera (manual disabled perspective & orthographic world cameras)
+        Assert(CameraCullPolicy.ClassifyExternalCamera(
+            isGameCameraType: true, isOrthographic: false,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false) == ExternalCameraKind.WorldPerspective,
+            "manual disabled perspective world camera classified as WorldPerspective");
+
+        Assert(CameraCullPolicy.ClassifyExternalCamera(
+            isGameCameraType: true, isOrthographic: true,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: false, isAuxiliaryTargetTexture: false) == ExternalCameraKind.WorldOrthographic,
+            "orthographic screen world camera classified as WorldOrthographic");
+
+        Assert(CameraCullPolicy.ClassifyExternalCamera(
+            isGameCameraType: true, isOrthographic: true,
+            cullingMask: worldLayers, managedLayerMask: worldLayers,
+            hasTargetTexture: true, isAuxiliaryTargetTexture: true) == ExternalCameraKind.None,
+            "auxiliary orthographic depth RT (DepthPhotograper/WinterScript) ignored");
+
+        Assert(CameraCullPolicy.DecidePreCullAction(
+            isCullingMainCam: false, isCullingOpticCam: false, isOpticRendering: false,
+            isMainCamActive: false, isCullingWorldPerspective: false,
+            currentFrame: 400, suspendUntilFrame: -1,
+            isCullingWorldOrthographic: true) == PreCullCameraAction.SuspendForMultiCamera,
+            "orthographic world camera suspends culling instead of stranding MainCamera culls");
     }
 
     private static void TestPhysicsRateMath()
@@ -498,7 +603,29 @@ internal static class Program
             Assert(step && Math.Abs(simDt - maxStep) < 1e-6f && owed == 0f, "hitch clamped to maxStep");
         }
 
-        // 4. Invalid / NaN / zero dt: passes through safely without NaN poison
+        // 4. H7 regression: >60 fps -> steady 35..59 fps transition drains owed monotonically with zero sawtooth
+        foreach (float lowFps in new[] { 35f, 45f, 50f, 55f, 59f })
+        {
+            float owed = 0.005f;
+            float dt = 1f / lowFps;
+            int maxDrainFrames = (int)Math.Ceiling(owed / (maxStep - dt));
+            float prevOwed = owed;
+            for (int f = 0; f < 60; f++)
+            {
+                bool stepped = PhysicsRateMath.TryConsumeStep(ref owed, dt, maxStep, out float simDt);
+                Assert(stepped, $"must step every frame at {lowFps} fps (f={f})");
+                Assert(simDt <= maxStep + 1e-6f, $"simDt > maxStep at {lowFps} fps");
+                Assert(owed <= prevOwed + 1e-6f, $"owed must never grow at {lowFps} fps (f={f}: {prevOwed:F6} -> {owed:F6})");
+                prevOwed = owed;
+                if (f >= maxDrainFrames)
+                {
+                    Assert(owed == 0f, $"owed must drain to 0 by frame {maxDrainFrames} at {lowFps} fps, got {owed:F6}");
+                    Assert(Math.Abs(simDt - dt) < 1e-5f, $"exact passthrough expected after drain at {lowFps} fps, got {simDt:F5} vs {dt:F5}");
+                }
+            }
+        }
+
+        // 5. Invalid / NaN / zero dt: passes through safely without NaN poison
         {
             float owed = 0.005f;
             Assert(PhysicsRateMath.TryConsumeStep(ref owed, float.NaN, maxStep, out _) && owed == 0f, "NaN dt");
@@ -1415,6 +1542,9 @@ internal static class Program
         using var unityCore = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.CoreModule.dll"));
         using var unityImgui = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.IMGUIModule.dll"));
         using var unityPost = new PeMetaIndex(Path.Combine(managedDir, "Unity.Postprocessing.Runtime.dll"));
+        using var sysDll = new PeMetaIndex(Path.Combine(managedDir, "System.dll"));
+        using var mscorlibDll = new PeMetaIndex(Path.Combine(managedDir, "mscorlib.dll"));
+        using var newtonsoftDll = new PeMetaIndex(Path.Combine(managedDir, "Newtonsoft.Json.dll"));
 
         int checkedCount = 0;
         void CheckM(PeMetaIndex a, string t, string m, int? p = null, string[]? pn = null) { a.RequireMethod(t, m, p, pn); checkedCount++; }
@@ -1437,6 +1567,10 @@ internal static class Program
         CheckM(asmCSharp, "EFT.Interactive.LampController", "Switch", 1);
         CheckM(asmCSharp, "DistantShadow", "InvalidateRenderers", 0);
         CheckM(asmCSharp, "DistantShadow", "Update", 0);
+        CheckM(asmCSharp, "DistantShadow", "OnDestroy", 0);
+        CheckF(asmCSharp, "ControlledLampGroup", "_lights");
+        CheckF(asmCSharp, "EFT.CameraControl.OpticCameraManager", "_warmUpRoutine");
+        CheckF(asmCSharp, "EFT.CameraControl.CameraLodBiasController", "LodBiasFactor");
         CheckF(unityCore, "UnityEngine.Camera", "onPostRender");
         CheckM(unityCore, "UnityEngine.Experimental.Rendering.GraphicsFormatUtility", "GetColorComponentCount", 1);
 
@@ -1476,6 +1610,7 @@ internal static class Program
 
         CheckM(asmCSharp, "AmbientLight", "method_1", 0);
         CheckM(asmCSharp, "BotCreatorClient", "SwitchBotVisual", 2);
+        CheckM(asmCSharp, "BotCreatorClient", "method_3", 4);
         CheckM(asmCSharp, "EFT.SpawnDelaysService", "Dispose", 0);
         CheckM(asmCSharp, "EFT.Airdrop.ServerAirDrop", "ManualUpdate", 1);
         CheckM(asmCSharp, "EFT.Airdrop.ServerAirDrop", "ReturnToPool", 0);
@@ -1492,6 +1627,7 @@ internal static class Program
         CheckF(asmCSharp, "EFT.UI.EnvironmentUI", "_currentEnvironment");
         CheckF(asmCSharp, "EFT.UI.VideoEnvironmentUIRoot", "_videoPlayers");
         CheckF(asmCSharp, "EFT.UI.VideoEnvironmentUIRoot", "_videoHolderGameObject");
+        CheckM(asmCSharp, "EFT.UI.VideoEnvironmentUIRoot", "Init", 4);
 
         // MipStreamingFix
         CheckM(asmCSharp, "LevelSettings", "ApplySettings", 0);
@@ -1526,6 +1662,7 @@ internal static class Program
         CheckM(asmCSharp, "ItemIconCreator", "RenderModel", 2);
         CheckM(asmCSharp, "ItemIconCreator+CG_RenderModel", "MoveNext", 0);
         CheckM(asmCSharp, "ItemIconCreator", "RequestMipZero", 1, new[] { "obj" });
+        CheckM(asmCSharp, "EFT.PlayerIcons.PlayerIconCreator", "RenderModel", 2);
         CheckM(asmCSharp, "IconCreatorGraphicsSettings", "Prepare", 0);
         CheckM(asmCSharp, "IconCreatorGraphicsSettings", "Restore", 0);
         CheckM(asmCSharp, "IconCreatorGraphicsSettings", "RequestMipZero", 1, new[] { "obj" });
@@ -1549,6 +1686,7 @@ internal static class Program
         CheckF(asmCSharp, "TextureQuadTree", "_terminateToken");
         CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "LoadPresetAsync", 1);
         CheckM(asmCSharp, "EFT.ModernLoadScenesFromPreset", "Load", 1);
+        CheckM(unityCore, "UnityEngine.Texture2D", "get_loadAllMips", 0);
         CheckM(unityCore, "UnityEngine.Texture2D", "set_loadAllMips", 1);
         CheckM(unityCore, "UnityEngine.Material", "GetTexturePropertyNameIDs", 1);
         CheckM(unityPost, "SSAA", "GetCurrentSSRatio", 0);
@@ -1558,6 +1696,10 @@ internal static class Program
         CheckM(unityPost, "SSAA", "UsesFSRUpscaler", 0);
         CheckM(unityPost, "SSAA", "UsesFSR2Upscaler", 0);
         CheckM(unityPost, "SSAA", "UsesFSR3Upscaler", 0);
+        CheckF(unityPost, "SSAAImpl", "_failedToInitializeDLSS");
+        CheckF(unityPost, "SSAAImpl", "_failedToInitializeFSR");
+        CheckF(unityPost, "SSAAImpl", "_failedToInitializeFSR2");
+        CheckF(unityPost, "SSAAImpl", "_failedToInitializeFSR3");
 
         // PhysicsFixes & Combat/Vaulting & GC
         CheckM(asmCSharp, "LevelPhysicsSettings", "ApplySettings", 0);
@@ -1571,6 +1713,8 @@ internal static class Program
         CheckM(asmCSharp, "EFT.Shell", "ActivatePhysics", 4);
         CheckM(asmCSharp, "LaserBeam", "LateUpdate", 0);
         CheckM(asmCSharp, "VehicleBase", "SnapToSurface", 0);
+        CheckM(asmCSharp, "VehicleBase", "Reset", 0);
+        CheckM(asmCSharp, "VehicleBase", "MoveEnable", 0);
         CheckM(asmCSharp, "EFT.MoveInputTranslator", "TranslateCommand", 1);
         CheckM(asmCSharp, "EFT.MovementContext", "get_AutoVaultingSettingEnabled", 0);
         CheckM(asmCSharp, "EFT.Vaulting.VaultingComponent", "DoVaultingTick", 0);
@@ -1580,7 +1724,19 @@ internal static class Program
         CheckF(asmCSharp, "EFT.UI.Screens.EftScreenManager", "_instance");
 
         // FrameAllocOpt
+        CheckM(sysDll, "Mono.Net.Security.BufferOffsetSize2", "Reset", 0);
+        CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize2", "InitialSize");
+        CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize", "Buffer");
+        CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize", "Offset");
+        CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize", "Size");
+        CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize", "TotalBytes");
+        CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize", "Complete");
+        CheckF(mscorlibDll, "System.MulticastDelegate", "delegates");
+        CheckF(newtonsoftDll, "Newtonsoft.Json.JsonSerializer", "_referenceResolver");
+        CheckF(newtonsoftDll, "Newtonsoft.Json.JsonSerializer", "_converters");
         CheckM(unityImgui, "UnityEngine.GUILayoutUtility", "Begin", 1);
+        CheckF(unityImgui, "UnityEngine.GUILayoutGroup", "entries");
+        CheckF(unityImgui, "UnityEngine.GUILayoutGroup", "isVertical");
         CheckM(asmCSharp, "EFT.InventoryLogic.Weapon", "GetUnderbarrelWeapon", 0);
         CheckM(asmCSharp, "EFT.InventoryLogic.Weapon", "GetLauncherSlot", 0);
         CheckM(asmCSharp, "CommandBufferManager", "UpdateOnRenderObject", 1);
@@ -1603,8 +1759,17 @@ internal static class Program
         CheckM(asmCSharp, "EFT.WishlistManager", "RemoveFromWishlist", 2);
         CheckM(asmCSharp, "EFT.WishlistManager", "ChangeItemGroup", 3);
         CheckM(asmCSharp, "EFT.HandBook.BaseHandbook`1", "IsChildOf", 2);
+        CheckM(asmCSharp, "EFT.HandBook.Handbook", "Forget", 1);
+        CheckM(asmCSharp, "EFT.HandBook.Handbook", "InsertInParent", 2);
+        CheckM(asmCSharp, "EFT.HandBook.Handbook", "UpdateCompletableCount", 0);
         CheckM(asmCSharp, "EFT.UI.FilterPanel", "FilterItemByType", 2);
-        CheckM(asmCSharp, "EFT.UI.HandbookFilterPanel", "RegisterItem", 1);
+        CheckM(asmCSharp, "EFT.UI.FilterPanel", "SetFilterTabAlpha", 1);
+        CheckM(asmCSharp, "EFT.UI.HandbookFilterPanel", "SetFilterTabAlpha", 1);
+        CheckM(asmCSharp, "EFT.UI.HandbookFilterPanel", "SetBarterAlpha", 0);
+        CheckF(asmCSharp, "EFT.UI.HandbookFilterPanel", "handbook");
+        CheckF(asmCSharp, "EFT.UI.HandbookFilterPanel", "_registeredCategoryNodes");
+        CheckF(asmCSharp, "EFT.UI.HandbookFilterPanel", "_registeredCategories");
+        CheckF(asmCSharp, "EFT.UI.HandbookFilterPanel", "_barterCategoryIndex");
         CheckM(asmCSharp, "EFT.UI.DragAndDrop.TradingItemView", "SetPrice", 1);
         CheckM(asmCSharp, "EFT.UI.DragAndDrop.TradingItemView", "UpdateInfo", 0);
         CheckM(asmCSharp, "UI.DragAndDrop.ItemViews.WishlistGridView", "SetElementsActive", 1);
