@@ -9,6 +9,9 @@ using EFT.CameraControl;
 using EFT.Impostors;
 using EFT.Interactive;
 using EFT.MovingPlatforms;
+using EFT.NextObservedPlayer;
+using EFT.SynchronizableObjects;
+using EFT.Vehicle;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
@@ -250,13 +253,14 @@ internal static class ShadowCasterCuller
         }
 
         if (_built) return;
+        float nowUnscaled = Time.unscaledTime;
         if (_buildAt < 0f)
         {
-            _buildAt = Time.time + BuildDelaySeconds;
-            _forceBuildAt = Time.time + BuildForceCapSeconds;
+            _buildAt = nowUnscaled + BuildDelaySeconds;
+            _forceBuildAt = nowUnscaled + BuildForceCapSeconds;
         }
 
-        if (Time.time < _buildAt) return;
+        if (nowUnscaled < _buildAt) return;
 
         if (_build == null)
         {
@@ -265,7 +269,7 @@ internal static class ShadowCasterCuller
             if (CullerBuildPolicy.ShouldDeferShadowBuild(
                 StaticLodCuller.IsBuilding,
                 StaticLodCuller.IsPendingBuild,
-                Time.time,
+                nowUnscaled,
                 _forceBuildAt))
             {
                 return;
@@ -283,7 +287,7 @@ internal static class ShadowCasterCuller
             }
 
             if (IsUnityAlive(_distantShadow) && _distantShadow!.isActiveAndEnabled
-                && _distantShadow.InvalidateRenderersOnNextUpdate && Time.time < _forceBuildAt)
+                && _distantShadow.InvalidateRenderersOnNextUpdate && nowUnscaled < _forceBuildAt)
                 return;
 
             _build = Build();
@@ -296,6 +300,7 @@ internal static class ShadowCasterCuller
                 _build.Dispose();
                 _build = null;
                 _built = true;
+                _distantShadow = null;
                 _lastMinSize = Math.Max(0f, Settings.ShadowProxyMinSize.Value);
                 _tinyDirty = _lastMinSize > 0f;
                 _tinyCursor = 0;
@@ -723,7 +728,6 @@ internal static class ShadowCasterCuller
         _managedLayerMask = 0;
         _lastStepFrame = -1;
         CameraTracker.Reset();
-        CameraCullTracker.ResetGlobalSuspend();
         ManagedRenderers = 0;
         DeadLayerRenderers = 0;
         LocalOnlyRenderers = 0;
@@ -749,10 +753,17 @@ internal static class ShadowCasterCuller
             || c is InteractableObject
             || c is WorldInteractiveObject
             || c is Player
+            || c is ObservedPlayerView
             || c is MovingPlatform
             || c is WindowBreaker
             || c is LampController
-            || c is PhysicsTriggerHandler;
+            || c is Turnable
+            || c is PhysicsTriggerHandler
+            || c is BTRView
+            || c is VehicleBase
+            || c is WheelDrive
+            || c is SynchronizableObject
+            || c is ExfiltrationSubscriber;
     }
 
     private static bool IsDynamicTransform(Transform? tr, Dictionary<Transform, bool> cache, List<Component> buffer)
@@ -873,10 +884,12 @@ internal static class ShadowCasterCuller
 
         // Single time-sliced DFS walk over all loaded level scenes collecting active AND inactive
         // DisablerCullingObject, CullingObject (which includes subclass CullingLightObject),
-        // LampController, and AreaLight components without touching loaded AssetBundle prefabs.
+        // LampController, ControlledLampGroup, and AreaLight components without touching loaded
+        // AssetBundle prefabs.
         var disablers = new List<DisablerCullingObject>(64);
         var cullingObjects = new List<CullingObject>(256);
         var lampControllers = new List<LampController>(256);
+        var controlledLampGroups = new List<ControlledLampGroup>(64);
         var cullingLights = new List<CullingLightObject>(256);
         var areaLights = new List<AreaLight>(64);
 
@@ -887,6 +900,7 @@ internal static class ShadowCasterCuller
         var disablerBuf = new List<DisablerCullingObject>(8);
         var cullingBuf = new List<CullingObject>(16);
         var lampBuf = new List<LampController>(16);
+        var controlledLampBuf = new List<ControlledLampGroup>(8);
         var areaBuf = new List<AreaLight>(8);
 
         int sceneCount = SceneManager.sceneCount;
@@ -921,7 +935,7 @@ internal static class ShadowCasterCuller
             int childCount = tr.childCount;
             if (childCount == 0)
             {
-                ClassifySingleObjectComponents(tr.gameObject, selfCompBuf, disablers, cullingObjects, lampControllers, cullingLights, areaLights);
+                ClassifySingleObjectComponents(tr.gameObject, selfCompBuf, disablers, cullingObjects, lampControllers, controlledLampGroups, cullingLights, areaLights);
                 visitedNodes++;
                 if ((visitedNodes & 31) == 0 && Stopwatch.GetTimestamp() - start > slice)
                 {
@@ -931,7 +945,7 @@ internal static class ShadowCasterCuller
             }
             else if (CullerBuildPolicy.ShouldExpandSceneNode(depth, childCount))
             {
-                ClassifySingleObjectComponents(tr.gameObject, selfCompBuf, disablers, cullingObjects, lampControllers, cullingLights, areaLights);
+                ClassifySingleObjectComponents(tr.gameObject, selfCompBuf, disablers, cullingObjects, lampControllers, controlledLampGroups, cullingLights, areaLights);
                 byte nextDepth = (byte)(depth + 1);
                 for (int c = childCount - 1; c >= 0; c--)
                 {
@@ -969,6 +983,10 @@ internal static class ShadowCasterCuller
                 tr.GetComponentsInChildren(true, lampBuf);
                 for (int i = 0; i < lampBuf.Count; i++) lampControllers.Add(lampBuf[i]);
 
+                controlledLampBuf.Clear();
+                tr.GetComponentsInChildren(true, controlledLampBuf);
+                for (int i = 0; i < controlledLampBuf.Count; i++) controlledLampGroups.Add(controlledLampBuf[i]);
+
                 areaBuf.Clear();
                 tr.GetComponentsInChildren(true, areaBuf);
                 for (int i = 0; i < areaBuf.Count; i++) areaLights.Add(areaBuf[i]);
@@ -986,6 +1004,7 @@ internal static class ShadowCasterCuller
         disablerBuf.Clear();
         cullingBuf.Clear();
         lampBuf.Clear();
+        controlledLampBuf.Clear();
         areaBuf.Clear();
 
         for (int i = 0; i < disablers.Count; i++)
@@ -1064,6 +1083,21 @@ internal static class ShadowCasterCuller
             }
         }
         lampControllers.Clear();
+
+        for (int i = 0; i < controlledLampGroups.Count; i++)
+        {
+            ControlledLampGroup lampGroup = controlledLampGroups[i];
+            if (!IsUnityAlive(lampGroup) || lampGroup._lights == null) continue;
+            Light[] lights = lampGroup._lights;
+            for (int l = 0; l < lights.Length; l++)
+            {
+                Light light = lights[l];
+                if (IsUnityAlive(light) && light.shadows != LightShadows.None
+                    && light.type != LightType.Directional && IsLevelObject(light))
+                    localShadowMask |= light.cullingMask;
+            }
+        }
+        controlledLampGroups.Clear();
 
         for (int i = 0; i < cullingLights.Count; i++)
         {
@@ -1334,6 +1368,7 @@ internal static class ShadowCasterCuller
         List<DisablerCullingObject> disablers,
         List<CullingObject> cullingObjects,
         List<LampController> lampControllers,
+        List<ControlledLampGroup> controlledLampGroups,
         List<CullingLightObject> cullingLights,
         List<AreaLight> areaLights)
     {
@@ -1354,6 +1389,10 @@ internal static class ShadowCasterCuller
             else if (c is LampController lc)
             {
                 lampControllers.Add(lc);
+            }
+            else if (c is ControlledLampGroup clg)
+            {
+                controlledLampGroups.Add(clg);
             }
             else if (c is AreaLight al)
             {
@@ -1400,7 +1439,7 @@ internal static class ShadowCasterCuller
     // quality change), restore disabled proxies first so DistantShadow reads true non-zero bounds.
     private static void InvalidateRenderersPrefix(DistantShadow __instance)
     {
-        if (RuntimeGate.InRaid && IsUnityAlive(__instance))
+        if (!_built && RuntimeGate.InRaid && IsUnityAlive(__instance))
             _distantShadow = __instance;
 
         if (DisabledRenderers > 0 || DisabledLodGroups > 0)
@@ -1511,6 +1550,14 @@ internal static class ShadowCasterCuller
                     prefix: new HarmonyMethod(typeof(DistantShadowIdleGate), nameof(UpdatePrefix)),
                     postfix: new HarmonyMethod(typeof(DistantShadowIdleGate), nameof(UpdatePostfix)));
 
+                MethodInfo? mOnDestroy = AccessTools.Method(typeof(DistantShadow), nameof(DistantShadow.OnDestroy), Type.EmptyTypes);
+                if (mOnDestroy != null)
+                {
+                    harmony.Patch(
+                        mOnDestroy,
+                        postfix: new HarmonyMethod(typeof(DistantShadowIdleGate), nameof(OnDestroyPostfix)));
+                }
+
                 Camera.onPostRender += OnPostRender;
                 _gateInitialized = true;
             }
@@ -1559,6 +1606,14 @@ internal static class ShadowCasterCuller
             _passStartCamPos = Vector3.zero;
             _idleSunDir = Vector3.zero;
             _idleCamPos = Vector3.zero;
+        }
+
+        private static void OnDestroyPostfix(DistantShadow __instance)
+        {
+            if (ReferenceEquals(__instance, _distantShadow))
+                _distantShadow = null;
+            if (ReferenceEquals(__instance, _tracked) || ReferenceEquals(__instance, _observed))
+                Reset();
         }
 
         // Confirms MasterCamera actually rendered Frame W with a non-empty clear CommandBuffer so
@@ -1631,12 +1686,39 @@ internal static class ShadowCasterCuller
         private static void UpdatePrefix(DistantShadow __instance, out byte __state)
         {
             __state = 0;
-            if (RuntimeGate.InRaid && IsUnityAlive(__instance))
+            if (!RuntimeGate.InRaid)
+            {
+                if (_tracked is not null || _observed is not null || _clearCam is not null || _idlePaused || _clearPending || _startNextFrame || _instanceId != 0)
+                    Reset();
+                return;
+            }
+
+            bool cullNeedsWarmup = !_built && IsCullEnabled();
+            if (cullNeedsWarmup && IsUnityAlive(__instance))
                 _observed = __instance;
+            else if (!cullNeedsWarmup && _observed is not null)
+                _observed = null;
+
+            bool gateOn = IsIdleGateEnabled();
+            if (!gateOn && !_idlePaused && !_clearPending && !_startNextFrame)
+            {
+                if (_tracked is not null || _clearCam is not null || _passWasRunning || _instanceId != 0)
+                {
+                    DistantShadow? savedObserved = _observed;
+                    Reset();
+                    _observed = savedObserved;
+                }
+                return;
+            }
 
             if (!TODSkyProvider.IsAvailable || !IsUnityAlive(__instance.MasterCamera) || !__instance.MasterCamera.isActiveAndEnabled)
             {
-                if (_passWasRunning)
+                if (IsUnityAlive(__instance.MasterCamera) && __instance.MasterCamera.enabled
+                    && (_idlePaused || _clearPending || _startNextFrame || GateFields.ObjectsToRender(__instance) < 0))
+                {
+                    RecoverToVanilla(__instance);
+                }
+                else if (_passWasRunning)
                 {
                     _passWasRunning = false;
                     _sawPassRender = false;
@@ -1650,9 +1732,10 @@ internal static class ShadowCasterCuller
                 int id = __instance.GetInstanceID();
                 if (id != _instanceId)
                 {
+                    DistantShadow? savedObserved = _observed;
                     Reset();
+                    _observed = savedObserved;
                     _instanceId = id;
-                    _observed = __instance;
                     _tracked = __instance;
                 }
 
@@ -1725,8 +1808,6 @@ internal static class ShadowCasterCuller
                     return;
                 }
 
-                bool gateOn = IsIdleGateEnabled();
-
                 if (_idlePaused)
                 {
                     Vector3 camPos = __instance.MasterCamera.transform.position;
@@ -1784,7 +1865,7 @@ internal static class ShadowCasterCuller
                     List<DistantShadow.CachedParameters>? cache = GateFields.ParamsCache(__instance);
                     CommandBuffer? cmdBuf = GateFields.RenderObjectsCmdBuf(__instance);
                     int renderIdx = GateFields.ActiveRender(__instance);
-                    if (depthRts != null && depthRts.Length > 0 && (uint)renderIdx < (uint)depthRts.Length
+                    if (depthRts != null && depthRts.Length >= 2 && (uint)renderIdx < (uint)depthRts.Length
                         && IsUnityAlive(depthRts[renderIdx])
                         && depthRts[renderIdx].width == __instance.ShadowPixelsSize
                         && depthRts[renderIdx].height == __instance.ShadowPixelsSize

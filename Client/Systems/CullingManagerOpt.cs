@@ -124,7 +124,6 @@ internal static class CullingManagerOpt
     private static volatile JobSnapshot? _jobSnapshot;
     private static int _generation;
     private static int _lastJobGeneration;
-    private static Exception? _workerError;
 
     // Main-thread dense caches built only when _activeDirty is true.
     private static int _activeCount;
@@ -300,6 +299,17 @@ internal static class CullingManagerOpt
     public static void Shutdown()
     {
         _gateEnabled = false;
+        if (IsUnityAlive(_boundManager))
+        {
+            try
+            {
+                _boundManager!.FinishCullingJob();
+            }
+            catch
+            {
+                // Best-effort worker drain on teardown before clearing cached references.
+            }
+        }
         Reset();
         _initialized = false;
     }
@@ -324,7 +334,6 @@ internal static class CullingManagerOpt
         Volatile.Write(ref _dirtyOverflow, 0);
         Volatile.Write(ref _sawFallbackJob, 0);
         Interlocked.Increment(ref _generation);
-        Interlocked.Exchange(ref _workerError, null);
 
         _objectErrorLogs = 0;
         _suppressedObjectErrors = 0;
@@ -707,8 +716,8 @@ internal static class CullingManagerOpt
             {
                 int num = knownIndices[i];
                 ref CullingManager.CullingObjectData data = ref objectsData[num];
-                CullingObject co = knownObjects[i];
-                if (!ReferenceEquals(data.CullingObject, co)) continue;
+                CullingObject? co = knownObjects[i];
+                if (co is null || !ReferenceEquals(data.CullingObject, co)) continue;
 
                 bool want = data.JobVisibilityFlag;
                 if (co.IsVisible != want) InvokeVisibilitySafe(co, want);
@@ -723,8 +732,8 @@ internal static class CullingManagerOpt
             {
                 int num = knownIndices[i];
                 ref CullingManager.CullingObjectData data = ref objectsData[num];
-                CullingObject co = knownObjects[i];
-                if (!ReferenceEquals(data.CullingObject, co)) continue;
+                CullingObject? co = knownObjects[i];
+                if (co is null || !ReferenceEquals(data.CullingObject, co)) continue;
 
                 bool want = data.JobVisibilityFlag;
                 if (co.IsVisible != want) InvokeVisibilitySafe(co, want);
@@ -736,8 +745,8 @@ internal static class CullingManagerOpt
             {
                 int num = knownIndices[i];
                 ref CullingManager.CullingObjectData data = ref objectsData[num];
-                CullingObject co = knownObjects[i];
-                if (!ReferenceEquals(data.CullingObject, co)) continue;
+                CullingObject? co = knownObjects[i];
+                if (co is null || !ReferenceEquals(data.CullingObject, co)) continue;
 
                 bool want = data.JobVisibilityFlag;
                 if (co.IsVisible != want) InvokeVisibilitySafe(co, want);
@@ -793,9 +802,9 @@ internal static class CullingManagerOpt
             {
                 for (; i < plainCount; i++)
                 {
-                    CullingObject co = plainObjects[i];
+                    CullingObject? co = plainObjects[i];
                     int slot = plainSlots[i];
-                    if (!ReferenceEquals(objectsData[slot].CullingObject, co) || !co.IsAutocullVisible) continue;
+                    if (co is null || !ReferenceEquals(objectsData[slot].CullingObject, co) || !co.IsAutocullVisible) continue;
 
                     Transform? tr = co._transform;
                     if (IsUnityAlive(tr) && tr!.hasChanged)
@@ -826,9 +835,9 @@ internal static class CullingManagerOpt
             {
                 for (; i < followerCount; i++)
                 {
-                    FollowerCullingObject follower = followerObjects[i];
+                    FollowerCullingObject? follower = followerObjects[i];
                     int slot = followerSlots[i];
-                    if (!ReferenceEquals(objectsData[slot].CullingObject, follower) || !follower.IsAutocullVisible) continue;
+                    if (follower is null || !ReferenceEquals(objectsData[slot].CullingObject, follower) || !follower.IsAutocullVisible) continue;
 
                     follower.CustomUpdate();
                 }
@@ -856,9 +865,9 @@ internal static class CullingManagerOpt
             {
                 for (; i < lightCount; i++)
                 {
-                    CullingLightObject light = lights[i];
+                    CullingLightObject? light = lights[i];
                     int slot = lightSlots[i];
-                    if (!ReferenceEquals(objectsData[slot].CullingObject, light) || !light.IsAutocullVisible) continue;
+                    if (light is null || !ReferenceEquals(objectsData[slot].CullingObject, light) || !light.IsAutocullVisible) continue;
 
                     Fields.LightCurrentUpdateIndex(light) = Fields.LightUpdateIndex(light);
                     Transform? tr = light._transform;
@@ -896,9 +905,9 @@ internal static class CullingManagerOpt
             {
                 for (; i < advCount; i++)
                 {
-                    CullingAdvancedLightObject advLight = advLights[i];
+                    CullingAdvancedLightObject? advLight = advLights[i];
                     int slot = advSlots[i];
-                    if (!ReferenceEquals(objectsData[slot].CullingObject, advLight) || !advLight.IsAutocullVisible) continue;
+                    if (advLight is null || !ReferenceEquals(objectsData[slot].CullingObject, advLight) || !advLight.IsAutocullVisible) continue;
 
                     Fields.AdvLightCurrentUpdateIndex(advLight) = Fields.AdvLightUpdateIndex(advLight);
                     Transform? tr = advLight._transform;
@@ -925,13 +934,6 @@ internal static class CullingManagerOpt
         if (!RefreshMainGate())
         {
             if (_wasActive) Reset();
-            return true;
-        }
-
-        if (Interlocked.Exchange(ref _workerError, null) is { } workerEx)
-        {
-            Reset();
-            RuntimeGate.Fail(Settings.OptimizeCullingManager, workerEx, "CullingJob.Execute");
             return true;
         }
 
@@ -980,8 +982,8 @@ internal static class CullingManagerOpt
                 {
                     int num = knownIndices[i];
                     ref CullingManager.CullingObjectData data = ref objectsData[num];
-                    CullingObject co = knownObjects[i];
-                    if (!ReferenceEquals(data.CullingObject, co)) continue;
+                    CullingObject? co = knownObjects[i];
+                    if (co is null || !ReferenceEquals(data.CullingObject, co)) continue;
 
                     bool want = data.JobVisibilityFlag;
                     if (co.IsVisible != want) InvokeVisibilitySafe(co, want);
@@ -1132,7 +1134,7 @@ internal static class CullingManagerOpt
             float near = cam.nearClipPlane;
             float far = cam.farClipPlane;
             float aspect = cam.aspect;
-            bool isOptic = CameraManager.Instance?.OpticCameraManager?.Camera == cam;
+            bool isOptic = CameraManager.Exist && CameraManager.Instance?.OpticCameraManager?.Camera == cam;
 
             if (!camEnabled)
             {
@@ -1366,7 +1368,6 @@ internal static class CullingManagerOpt
             // Next main-thread UpdatePrefix / Apply() sees the gate off and calls Reset() cleanly.
             _lastJobValid = false;
             _gateEnabled = false;
-            Interlocked.CompareExchange(ref _workerError, ex, null);
             RuntimeGate.Fail(Settings.OptimizeCullingManager, ex, "CullingJob.Execute");
             return false;
         }

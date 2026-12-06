@@ -8,6 +8,9 @@ using EFT;
 using EFT.CameraControl;
 using EFT.Interactive;
 using EFT.MovingPlatforms;
+using EFT.NextObservedPlayer;
+using EFT.SynchronizableObjects;
+using EFT.Vehicle;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
@@ -33,7 +36,7 @@ namespace EngineFixes.Systems;
 /// - Samples QualitySettings.shadowDistance and QualitySettings.lodBias in Tick() (Update),
 ///   never collapsing them on Camera.onPreCull overrides (such as DERP DisableExternalShadows
 ///   or CameraLodBiasController).
-/// - All native slot operations validate live NativePtr identity and skip lodCount >= 8 via
+/// - All native slot operations validate live NativePtr identity and skip lodCount >= 7 via
 ///   LodGroupNative.
 /// - PerfectCullingCrossSceneGroup.UpdateSwitchQueuesMT hook early-returns off the main thread.
 /// </summary>
@@ -140,10 +143,12 @@ internal static class StaticLodCuller
     private static float _lastMainLodBias;
     private static bool _lastOpticActive;
     private static Camera? _lastOpticCam;
+    private static CameraLodBiasController? _lastOpticLodBiasCtrl;
     private static Vector3 _lastOpticPos;
     private static Quaternion _lastOpticRot;
     private static float _lastOpticFov;
     private static float _lastOpticAspect;
+    private static float _lastOpticLodBias;
     private static bool _dirtyFromSwitch;
 
     // Active-camera / multi-camera compatibility state (cleared in ClearData; zero Unity refs).
@@ -429,12 +434,13 @@ internal static class StaticLodCuller
             if (action == PreCullCameraAction.EvaluatePrimary)
             {
                 CameraTracker.LogActiveMode(action, primaryCam!, _log);
-                EvaluateCameras(primaryCam!, activeOpticCam);
+                bool isOpticPreCull = activeOpticCam != null && ReferenceEquals(cam, activeOpticCam);
+                EvaluateCameras(primaryCam!, activeOpticCam, isOpticPreCull);
             }
             else
             {
                 CameraTracker.LogActiveMode(action, cam, _log);
-                EvaluateCameras(cam, opticCam: null);
+                EvaluateCameras(cam, opticCam: null, isOpticPreCull: false);
             }
         }
         catch (Exception ex)
@@ -487,21 +493,35 @@ internal static class StaticLodCuller
     /// A static LODGroup stays unforced if EITHER camera needs it and forced (0x80) only when
     /// culled by BOTH cameras.
     /// </summary>
-    private static void EvaluateCameras(Camera mainCam, Camera? opticCam)
+    private static void EvaluateCameras(Camera mainCam, Camera? opticCam, bool isOpticPreCull = false)
     {
+        if (mainCam.orthographic || (opticCam != null && opticCam.orthographic))
+        {
+            if (_forcedCount > 0)
+                UnforceAll();
+            return;
+        }
+
         Transform mainTr = mainCam.transform;
         Vector3 mainEye = mainTr.position;
         Quaternion mainRot = mainTr.rotation;
         float mainFov = mainCam.fieldOfView;
         float mainAspect = mainCam.aspect;
         float keepDist = ComputeEffectiveShadowKeepDist();
-        float lodBias = ComputeEffectiveLodBias();
+        // When BaseOpticCamera is currently pre-culling, its CameraLodBiasController.OnPreCull()
+        // has already multiplied QualitySettings.lodBias; keep mainLodBias anchored to the
+        // Update()-sampled base bias so mainCam and opticCam never ping-pong the pose cache.
+        float lodBias = isOpticPreCull
+            ? (_sampledLodBias > 0f ? _sampledLodBias : 2f)
+            : ComputeEffectiveLodBias();
 
         bool opticActive = opticCam != null;
         Vector3 opticEye = default;
         Quaternion opticRot = default;
         float opticFov = 0f;
         float opticAspect = 0f;
+        float opticLodBias = lodBias;
+        CameraLodBiasController? opticLodBiasCtrl = null;
         if (opticActive)
         {
             Transform opticTr = opticCam!.transform;
@@ -509,6 +529,22 @@ internal static class StaticLodCuller
             opticRot = opticTr.rotation;
             opticFov = opticCam.fieldOfView;
             opticAspect = opticCam.aspect;
+            opticLodBiasCtrl = ReferenceEquals(_lastOpticCam, opticCam)
+                ? _lastOpticLodBiasCtrl
+                : opticCam.GetComponent<CameraLodBiasController>();
+            float opticFactor = (IsUnityAlive(opticLodBiasCtrl)
+                && opticLodBiasCtrl!.isActiveAndEnabled
+                && float.IsFinite(opticLodBiasCtrl.LodBiasFactor)
+                && opticLodBiasCtrl.LodBiasFactor > 1f)
+                ? opticLodBiasCtrl.LodBiasFactor
+                : 1f;
+            opticLodBias = lodBias * opticFactor;
+            if (isOpticPreCull)
+            {
+                float liveCur = QualitySettings.lodBias;
+                if (float.IsFinite(liveCur) && liveCur > opticLodBias)
+                    opticLodBias = liveCur;
+            }
         }
 
         if (!_dirtyFromSwitch
@@ -533,7 +569,8 @@ internal static class StaticLodCuller
 
                 if (ReferenceEquals(_lastOpticCam, opticCam)
                     && Math.Abs(opticFov - _lastOpticFov) <= ScalarEpsilon
-                    && Math.Abs(opticAspect - _lastOpticAspect) <= ScalarEpsilon)
+                    && Math.Abs(opticAspect - _lastOpticAspect) <= ScalarEpsilon
+                    && Math.Abs(opticLodBias - _lastOpticLodBias) <= ScalarEpsilon)
                 {
                     float odx = opticEye.x - _lastOpticPos.x;
                     float ody = opticEye.y - _lastOpticPos.y;
@@ -556,10 +593,12 @@ internal static class StaticLodCuller
         _lastMainPoseValid = true;
         _lastOpticActive = opticActive;
         _lastOpticCam = opticCam;
+        _lastOpticLodBiasCtrl = opticLodBiasCtrl;
         _lastOpticPos = opticEye;
         _lastOpticRot = opticRot;
         _lastOpticFov = opticFov;
         _lastOpticAspect = opticAspect;
+        _lastOpticLodBias = opticLodBias;
 
         ExtractSidePlanes(mainCam);
 
@@ -612,8 +651,9 @@ internal static class StaticLodCuller
             }
 
             // Optic FOV zoom stretches TooFar cutoff by the exact angular magnification ratio
-            // (1 / tan(opticFov / 2)) so distant scoped targets remain crisp.
-            opticScale = ComputeCameraMetricScale(opticFov, lodBias);
+            // (1 / tan(opticFov / 2)) and any BaseOpticCamera CameraLodBiasController boost so
+            // distant scoped targets remain crisp.
+            opticScale = ComputeCameraMetricScale(opticFov, opticLodBias);
         }
 
         byte[] flagsArr = _cellFlags;
@@ -821,6 +861,7 @@ internal static class StaticLodCuller
         }
 
         _forcedCount = 0;
+        LodGroupNative.ClearAllForcedBits();
         if (_cellAppliedState.Length > 0)
             Array.Clear(_cellAppliedState, 0, _cellAppliedState.Length);
         if (_cellMainViewState.Length > 0)
@@ -829,6 +870,8 @@ internal static class StaticLodCuller
         _lastMainCam = null;
         _lastOpticActive = false;
         _lastOpticCam = null;
+        _lastOpticLodBiasCtrl = null;
+        _lastOpticLodBias = 0f;
     }
 
     private static void ClearData()
@@ -869,11 +912,12 @@ internal static class StaticLodCuller
         _lastMainAspect = 0f;
         _lastOpticActive = false;
         _lastOpticCam = null;
+        _lastOpticLodBiasCtrl = null;
         _lastOpticAspect = 0f;
+        _lastOpticLodBias = 0f;
         _dirtyFromSwitch = false;
         _managedLayerMask = 0;
         CameraTracker.Reset();
-        CameraCullTracker.ResetGlobalSuspend();
         _sampledShadowDistance = 0f;
         _zeroShadowFrames = 0;
         _sampledLodBias = 2f;
@@ -948,7 +992,7 @@ internal static class StaticLodCuller
                 continue;
 
             int lodCount = group.lodCount;
-            if (lodCount <= 0 || lodCount >= 8)
+            if (lodCount <= 0 || lodCount >= 7)
                 continue;
 
             if (excludedGroups.Contains(group))
@@ -970,7 +1014,7 @@ internal static class StaticLodCuller
                 continue;
 
             LOD[] lods = group.GetLODs();
-            if (lods == null || lods.Length == 0 || lods.Length >= 8)
+            if (lods == null || lods.Length == 0 || lods.Length >= 7)
                 continue;
 
             if (!TryComputeGroupSphere(group, lods, out Vector3 center, out float radius, out bool hasSkinned, out int groupLayerMask))
@@ -1152,10 +1196,17 @@ internal static class StaticLodCuller
             || c is InteractableObject
             || c is WorldInteractiveObject
             || c is Player
+            || c is ObservedPlayerView
             || c is MovingPlatform
             || c is WindowBreaker
             || c is LampController
-            || c is PhysicsTriggerHandler;
+            || c is Turnable
+            || c is PhysicsTriggerHandler
+            || c is BTRView
+            || c is VehicleBase
+            || c is WheelDrive
+            || c is SynchronizableObject
+            || c is ExfiltrationSubscriber;
     }
 
     private static bool HasDynamicSelfComponent(GameObject go, List<Component> buffer)
@@ -1300,7 +1351,8 @@ internal static class StaticLodCuller
         {
             float maxScale = GetMaxAbsLossyScale(group.transform);
             center = worldRef;
-            radius = Math.Max(0.5f, group.size * maxScale * 0.5f);
+            // sqrt(3) / 2 (~0.866) encloses every corner of a box with max axis group.size.
+            radius = Math.Max(0.5f, group.size * maxScale * 0.87f);
         }
 
         if (!IsFiniteVector(center) || !float.IsFinite(radius) || radius <= 0f || radius >= 5000f)
@@ -1328,6 +1380,14 @@ internal static class StaticLodCuller
         }
 
         // Disabled MeshRenderer (or zero live bounds): compute world AABB directly from sharedMesh.bounds.
+        // Never transform static-batched "Combined Mesh" bounds (already baked in world space).
+        if (r.isPartOfStaticBatch)
+        {
+            worldMin = default;
+            worldMax = default;
+            return false;
+        }
+
         if (r is MeshRenderer && r.TryGetComponent(out MeshFilter mf) && IsUnityAlive(mf))
         {
             Mesh? mesh = mf.sharedMesh;
@@ -1363,15 +1423,26 @@ internal static class StaticLodCuller
 
     private static float ComputeGroupDistanceMetric(LODGroup group, LOD[] lods)
     {
-        float lastHeight = lods[lods.Length - 1].screenRelativeTransitionHeight;
-        if (!float.IsFinite(lastHeight) || lastHeight <= 1e-4f)
+        // Match Unity UpdateLODGroupParameters (0x4FD1D0): max_i(worldSize / lods[i].screenRelativeTransitionHeight),
+        // which equals worldSize / min_i(screenRelativeTransitionHeight).
+        float minHeight = float.PositiveInfinity;
+        for (int i = 0; i < lods.Length; i++)
+        {
+            float h = lods[i].screenRelativeTransitionHeight;
+            if (!float.IsFinite(h) || h <= 1e-4f)
+                return float.PositiveInfinity;
+            if (h < minHeight)
+                minHeight = h;
+        }
+
+        if (!float.IsFinite(minHeight) || minHeight <= 1e-4f)
             return float.PositiveInfinity;
 
         float worldSize = group.size * GetMaxAbsLossyScale(group.transform);
         if (!float.IsFinite(worldSize) || worldSize <= 0f)
             return float.PositiveInfinity;
 
-        float metric = worldSize / lastHeight;
+        float metric = worldSize / minHeight;
         return float.IsFinite(metric) && metric > 0f ? metric : float.PositiveInfinity;
     }
 

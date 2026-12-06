@@ -205,10 +205,18 @@ internal static class VolumetricLightOpt
                     // Release any private non-static RTs previously allocated by vanilla Update()
                     // before SetOpticTextures() overwrites renderTexture_0..4 with static optic RTs.
                     ReleasePrivateOpticRts(__instance);
-                    VolumetricLightRenderer._opticTexturesInited = false;
                     __instance._isNeedToRecreateOpticRT = false;
                     __instance._currentResolution = res;
-                    __instance.CreateOpticVolumetricRenderTexture(opticRenderResolution);
+
+                    // Reuse already-valid shared static optic RTs (renderTexture_5..9) instead of
+                    // destroying another live optic camera's textures when a second optic renderer
+                    // initializes or rebinds.
+                    if (!HasValidStaticOpticRts(opticRenderResolution, res))
+                    {
+                        VolumetricLightRenderer._opticTexturesInited = false;
+                        __instance.CreateOpticVolumetricRenderTexture(opticRenderResolution);
+                    }
+
                     __instance.SetOpticTextures();
                 }
 
@@ -465,6 +473,45 @@ internal static class VolumetricLightOpt
             VolumetricLight? vl = lights[i];
             if (vl != null)
                 vl._commandBuffer?.Clear();
+        }
+    }
+
+    private static bool HasValidStaticOpticRts(int opticResolution, VolumetricLightRenderer.VolumtericResolution res)
+    {
+        if (!VolumetricLightRenderer._opticTexturesInited
+            || VolumetricLightRenderer._opticTexturesUsedSize != opticResolution)
+        {
+            return false;
+        }
+
+        int safeRes = Math.Max(4, opticResolution);
+        RenderTexture? rtFull = VolumetricLightRenderer.renderTexture_5;
+        if (rtFull == null || rtFull.width != safeRes || rtFull.height != safeRes)
+            return false;
+
+        switch (res)
+        {
+            case VolumetricLightRenderer.VolumtericResolution.Half:
+            {
+                int halfRes = Math.Max(2, safeRes / 2);
+                RenderTexture? rtHalf = VolumetricLightRenderer.renderTexture_6;
+                RenderTexture? rtHalfDepth = VolumetricLightRenderer.renderTexture_7;
+                return rtHalf != null && rtHalf.width == halfRes && rtHalf.height == halfRes
+                    && rtHalfDepth != null && rtHalfDepth.width == halfRes && rtHalfDepth.height == halfRes;
+            }
+            case VolumetricLightRenderer.VolumtericResolution.Quarter:
+            {
+                int halfRes = Math.Max(2, safeRes / 2);
+                int quarterRes = Math.Max(1, safeRes / 4);
+                RenderTexture? rtHalfDepth = VolumetricLightRenderer.renderTexture_7;
+                RenderTexture? rtQuarter = VolumetricLightRenderer.renderTexture_8;
+                RenderTexture? rtQuarterDepth = VolumetricLightRenderer.renderTexture_9;
+                return rtHalfDepth != null && rtHalfDepth.width == halfRes && rtHalfDepth.height == halfRes
+                    && rtQuarter != null && rtQuarter.width == quarterRes && rtQuarter.height == quarterRes
+                    && rtQuarterDepth != null && rtQuarterDepth.width == quarterRes && rtQuarterDepth.height == quarterRes;
+            }
+            default:
+                return true;
         }
     }
 
