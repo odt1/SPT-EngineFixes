@@ -726,12 +726,13 @@ internal static class MipStreamingFix
             nonStreamMb,
             vanillaBudget);
 
+        // Write only Unity's live QualitySettings so EFT's static base fields
+        // (GraphicsSettingsController.MipStreamingMemoryBudget / StreamingMipmapsMaxLevelReduction)
+        // stay untouched for co-installed mods that read the vanilla map base budget.
         QualitySettings.streamingMipmapsMemoryBudget = budgetMb;
-        GraphicsSettingsController.MipStreamingMemoryBudget = budgetMb;
 
         int maxReduction = MipStreamingMath.ComputeMaxLevelReduction(quality);
         QualitySettings.streamingMipmapsMaxLevelReduction = maxReduction;
-        GraphicsSettingsController.StreamingMipmapsMaxLevelReduction = maxReduction;
 
         Texture.streamingTextureDiscardUnusedMips = false;
         _appliedStreamingOverrides = true;
@@ -805,9 +806,7 @@ internal static class MipStreamingFix
             if (QualitySettings.streamingMipmapsActive)
             {
                 QualitySettings.streamingMipmapsMemoryBudget = _vanillaBudgetMb;
-                GraphicsSettingsController.MipStreamingMemoryBudget = _vanillaBudgetMb;
                 QualitySettings.streamingMipmapsMaxLevelReduction = _vanillaMaxLevelReduction;
-                GraphicsSettingsController.StreamingMipmapsMaxLevelReduction = _vanillaMaxLevelReduction;
                 Texture.streamingTextureDiscardUnusedMips = true;
             }
 
@@ -1572,7 +1571,7 @@ internal static class MipStreamingFix
     private static float HookIncreaseMemoryBudgetForIcon()
     {
         if (IsActiveAndStreaming())
-            return Math.Max(1024f, GraphicsSettingsController.MipStreamingMemoryBudget);
+            return Math.Max(1024f, QualitySettings.streamingMipmapsMemoryBudget);
 
         return GraphicsSettingsController.IncreaseMemoryBudgetForIcon();
     }
@@ -1606,24 +1605,30 @@ internal static class MipStreamingFix
         }
     }
 
-    private static bool IncreaseMemoryBudgetForIconPrefix(ref float __result)
+    private static bool IncreaseMemoryBudgetForIconPrefix(bool __runOriginal, ref float __result)
     {
+        if (!__runOriginal)
+            return false;
         if (!IsActiveAndStreaming())
             return true;
 
         // Do NOT bump streamingMipmapsMaxLevelReduction to 4 or oscillate budget +100 MB.
         // Return a positive non-zero value so vanilla's `while (mipBudget == 0f)` never blocks.
-        __result = Math.Max(1024f, GraphicsSettingsController.MipStreamingMemoryBudget);
+        __result = Math.Max(1024f, QualitySettings.streamingMipmapsMemoryBudget);
         return false;
     }
 
-    private static bool RestoreMemoryBudgetPrefix()
+    private static bool RestoreMemoryBudgetPrefix(bool __runOriginal)
     {
+        if (!__runOriginal)
+            return false;
         return !IsActiveAndStreaming();
     }
 
-    private static bool IncreaseStreamingMipMapBiasPrefix(CameraManager __instance, ref float __result)
+    private static bool IncreaseStreamingMipMapBiasPrefix(bool __runOriginal, CameraManager __instance, ref float __result)
     {
+        if (!__runOriginal)
+            return false;
         if (!IsActiveAndStreaming())
             return true;
 

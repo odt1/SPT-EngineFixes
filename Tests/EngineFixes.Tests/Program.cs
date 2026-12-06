@@ -98,6 +98,7 @@ internal static class Program
         Run("Native PatchBytesSafe concurrent patchers + thread churn", TestNativePatchBytesSafeConcurrentAndChurn);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
         Run("BepInEx config section & key character validation", TestBepInExConfigKeys);
+        Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
@@ -728,6 +729,37 @@ internal static class Program
         };
         Assert(PhysicsTriggerPolicy.FindDeclaredTriggerListener(closedGenericOnly, mono, col, IsFakeAuditedBase, out _) == typeof(FakeSubCollider),
             "assembly with closed generic TriggerBase<Collider> subclass returns that subclass");
+
+        // Harmony target method classification (MonoBehaviour OnTrigger* methods)
+        const BindingFlags AnyInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        Assert(PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeStandaloneEnterListener).GetMethod("OnTriggerEnter", AnyInst), mono, col),
+            "concrete MonoBehaviour.OnTriggerEnter(Collider) is a Unity trigger target");
+        Assert(PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeParameterlessTrigger).GetMethod("OnTriggerEnter", AnyInst), mono, col),
+            "parameterless MonoBehaviour.OnTriggerEnter() is a Unity trigger target");
+        Assert(PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeObjectParamTrigger).GetMethod("OnTriggerEnter", AnyInst), mono, col),
+            "MonoBehaviour.OnTriggerEnter(object) is a Unity trigger target");
+        Assert(!PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeStaticAndGenericOnlyMono).GetMethod("OnTriggerEnter", BindingFlags.Static | BindingFlags.NonPublic), mono, col),
+            "static OnTriggerEnter is not a Unity trigger target");
+        Assert(!PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeNonMonoWithTrigger).GetMethod("OnTriggerEnter", AnyInst), mono, col),
+            "non-MonoBehaviour OnTriggerEnter is not a Unity trigger target");
+        Assert(!PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeAbstractMethodOnlyBase).GetMethod("OnTriggerEnter", AnyInst), mono, col),
+            "abstract OnTriggerEnter is not a Unity trigger target");
+        Assert(!PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeDerivedColliderTrigger).GetMethod("OnTriggerEnter", AnyInst), mono, col),
+            "OnTriggerEnter(DerivedCollider) is not a Unity trigger target");
+        Assert(!PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(typeof(FakeStandaloneEnterListener).GetConstructors()[0], mono, col),
+            "constructor is not a Unity trigger target");
+
+        // Known-safe audited Harmony trigger patch allowlist (Fika MineDirectional)
+        Assert(PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch("MineDirectional", "OnTriggerEnter", "com.fika.core", "Fika.Core.Main.Patches.Mines.MineDirectional_OnTriggerEnter_Patch"),
+            "Fika MineDirectional OnTriggerEnter patch is allowlisted");
+        Assert(PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch("MineDirectional", "OnTriggerEnter", "Fika.Core", null),
+            "Fika owner prefix on MineDirectional.OnTriggerEnter is allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch("MineDirectional", "OnTriggerEnter", "com.other.mod", "OtherMod.MinePatch"),
+            "unknown mod patching MineDirectional.OnTriggerEnter must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch("DamageTrigger", "OnTriggerEnter", "com.fika.core", "Fika.Core.SomePatch"),
+            "non-MineDirectional trigger patch must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch("MineDirectional", "OnTriggerStay", "com.fika.core", "Fika.Core.Main.Patches.Mines.MineDirectional_OnTriggerEnter_Patch"),
+            "OnTriggerStay on MineDirectional must not be allowlisted");
     }
 
     private static void TestRaidGcMath()
@@ -765,6 +797,25 @@ internal static class Program
         Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit, 101.0, 100.0), "continuation stops at visit cap");
         Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, -1, 101.0, 100.0), "continuation rejects negative slice count");
         Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, double.NaN, 100.0), "continuation rejects NaN now");
+
+        // External GCMode=Enabled recovery (immediate re-pause on cycle completion, bounded re-pause if stuck)
+        Assert(RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: true, consecutiveUnchangedChecks: 0), "repause immediately when GC cycle completes");
+        Assert(!RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: 0), "do not repause on 0 unchanged checks");
+        Assert(!RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: 1), "give external incremental GC one interval before repausing");
+        Assert(RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: RaidGcMath.MaxExternalEnabledChecksBeforeRepause), "repause after stuck unchanged headroom checks");
+        Assert(RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: 1, maxUnchangedChecks: 0), "non-positive threshold clamps to 1");
+
+        // Regression guards: MipStreamingFix must not overwrite EFT base static fields, and
+        // RaidGcController must prefix MemoryCollectionPatch.PatchPostfix without global Unpatch.
+        string systemsDir = Path.Combine(FindRepoRoot(), "Client", "Systems");
+        string mipSrc = File.ReadAllText(Path.Combine(systemsDir, "MipStreamingFix.cs"));
+        Assert(!Regex.IsMatch(mipSrc, @"GraphicsSettingsController\.MipStreamingMemoryBudget\s*="),
+            "MipStreamingFix must not overwrite GraphicsSettingsController.MipStreamingMemoryBudget");
+        Assert(!Regex.IsMatch(mipSrc, @"GraphicsSettingsController\.StreamingMipmapsMaxLevelReduction\s*="),
+            "MipStreamingFix must not overwrite GraphicsSettingsController.StreamingMipmapsMaxLevelReduction");
+        string gcSrc = File.ReadAllText(Path.Combine(systemsDir, "RaidGcController.cs"));
+        Assert(!gcSrc.Contains(".Unpatch(", StringComparison.Ordinal),
+            "RaidGcController must not globally Harmony.Unpatch SPT patches");
     }
 
     private static void TestCullerBuildPolicy()
@@ -1164,6 +1215,70 @@ internal static class Program
         Assert(keyCount >= 40, $"Expected >= 40 config keys, found {keyCount}");
     }
 
+    private static void TestBuildVerifierPeConstants()
+    {
+        string bvPath = Path.Combine(FindRepoRoot(), "Client", "Core", "BuildVerifier.cs");
+        string src = File.ReadAllText(bvPath);
+
+        string ParseStringConst(string name)
+        {
+            Match m = Regex.Match(src, $@"public const string {name}\s*=\s*""([^""]+)"";");
+            Assert(m.Success, $"Missing string constant {name} in BuildVerifier.cs");
+            return m.Groups[1].Value;
+        }
+
+        uint ParseHexUIntConst(string name)
+        {
+            Match m = Regex.Match(src, $@"public const uint {name}\s*=\s*0x([0-9A-Fa-f]+)u?;");
+            Assert(m.Success, $"Missing hex uint constant {name} in BuildVerifier.cs");
+            return Convert.ToUInt32(m.Groups[1].Value, 16);
+        }
+
+        string expUnityPdb = ParseStringConst("ExpectedUnityPlayerPdbId");
+        uint expUnitySize = ParseHexUIntConst("ExpectedUnityPlayerImageSize");
+        uint expUnityStamp = ParseHexUIntConst("ExpectedUnityPlayerTimeDateStamp");
+        string expMonoPdb = ParseStringConst("ExpectedMonoBdwgcPdbId");
+        uint expMonoSize = ParseHexUIntConst("ExpectedMonoBdwgcImageSize");
+        uint expMonoStamp = ParseHexUIntConst("ExpectedMonoBdwgcTimeDateStamp");
+
+        string sptPath = ResolveSptPath();
+        string unityPath = Path.Combine(sptPath, "UnityPlayer.dll");
+        string monoPath = Path.Combine(sptPath, "MonoBleedingEdge", "EmbedRuntime", "mono-2.0-bdwgc.dll");
+        if (!File.Exists(unityPath) || !File.Exists(monoPath))
+        {
+            Console.WriteLine("       [SKIP] Live UnityPlayer.dll / mono-2.0-bdwgc.dll not found under " + sptPath);
+            return;
+        }
+
+        void VerifyBinary(string path, string label, string expPdb, uint expSize, uint expStamp)
+        {
+            using FileStream fs = File.OpenRead(path);
+            using PEReader pe = new(fs);
+            PEHeaders hdr = pe.PEHeaders;
+            uint actualStamp = unchecked((uint)hdr.CoffHeader.TimeDateStamp);
+            uint actualSize = unchecked((uint)hdr.PEHeader!.SizeOfImage);
+            Assert(actualStamp == expStamp, $"{label} TimeDateStamp mismatch: 0x{actualStamp:X8} vs expected 0x{expStamp:X8}");
+            Assert(actualSize == expSize, $"{label} SizeOfImage mismatch: 0x{actualSize:X} vs expected 0x{expSize:X}");
+
+            string? actualPdb = null;
+            foreach (DebugDirectoryEntry entry in pe.ReadDebugDirectory())
+            {
+                if (entry.Type == DebugDirectoryEntryType.CodeView)
+                {
+                    CodeViewDebugDirectoryData cv = pe.ReadCodeViewDebugDirectoryData(entry);
+                    actualPdb = cv.Guid.ToString("N").ToUpperInvariant() + cv.Age.ToString("X");
+                    break;
+                }
+            }
+            Assert(string.Equals(actualPdb, expPdb, StringComparison.OrdinalIgnoreCase),
+                $"{label} RSDS PDB ID mismatch: {actualPdb} vs expected {expPdb}");
+        }
+
+        VerifyBinary(unityPath, "UnityPlayer.dll", expUnityPdb, expUnitySize, expUnityStamp);
+        VerifyBinary(monoPath, "mono-2.0-bdwgc.dll", expMonoPdb, expMonoSize, expMonoStamp);
+        Console.WriteLine($"       Verified UnityPlayer.dll (ts=0x{expUnityStamp:X8}, size=0x{expUnitySize:X}) and mono-2.0-bdwgc.dll (ts=0x{expMonoStamp:X8}, size=0x{expMonoSize:X})");
+    }
+
     private sealed class PeMetaIndex : IDisposable
     {
         private readonly FileStream _fs;
@@ -1363,7 +1478,9 @@ internal static class Program
         CheckM(asmCSharp, "BloodOnScreen", "HitBleeding", 2);
         CheckM(asmCSharp, "DeathFade", "EnableEffect", 0);
         CheckM(asmCSharp, "Posteffect", "set_EffectAmount", 1);
+        CheckF(asmCSharp, "Posteffect", "_effectAmount");
         CheckM(asmCSharp, "DistortCameraFX", "AddRenderer", 1);
+        CheckF(asmCSharp, "DistortCameraFX", "DistortNBlurRenderers");
         CheckM(asmCSharp, "MuzzleLight", "Start", 0);
         CheckM(asmCSharp, "MuzzleLight", "OnShot", 0);
         CheckF(asmCSharp, "EFT.UI.EnvironmentUI", "_currentEnvironment");
@@ -1438,6 +1555,10 @@ internal static class Program
 
         // PhysicsFixes & Combat/Vaulting & GC
         CheckM(asmCSharp, "LevelPhysicsSettings", "ApplySettings", 0);
+        CheckM(asmCSharp, "PhysicsExtensions", "SyncTransforms", 0);
+        CheckF(asmCSharp, "PhysicsExtensions+UpdateController", "_enabled");
+        CheckF(asmCSharp, "PhysicsExtensions+UpdateController", "_rigidbodies");
+        CheckM(asmCSharp, "PhysicsExtensions+UpdateController", "UnsupportRigidbody", 1);
         CheckM(asmCSharp, "PhysicsExtensions+Simulation", "SmoothSimulate", 1);
         CheckM(asmCSharp, "ColliderExtrusion", "Calculate");
         CheckM(asmCSharp, "ColliderExtrusion", "RefreshNeighbours");
@@ -1448,6 +1569,7 @@ internal static class Program
         CheckM(asmCSharp, "EFT.MovementContext", "get_AutoVaultingSettingEnabled", 0);
         CheckM(asmCSharp, "EFT.Vaulting.VaultingComponent", "DoVaultingTick", 0);
         CheckM(asmCSharp, "EFT.Vaulting.Models.ObstacleCalculatorModel", "CalculateMainObstacle", 1);
+        CheckM(asmCSharp, "EFT.Vaulting.Models.ObstacleCalculatorModel", "Clear", 0);
         CheckM(sptCustom, "SPT.Custom.Patches.MemoryCollectionPatch", "PatchPostfix", 1);
         CheckF(asmCSharp, "EFT.UI.Screens.EftScreenManager", "_instance");
 

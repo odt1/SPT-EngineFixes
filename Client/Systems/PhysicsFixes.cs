@@ -113,6 +113,7 @@ internal static class PhysicsFixes
         _assemblyLoadSubscribed = true;
 
         ScanLoadedAssembliesForTriggers();
+        ScanHarmonyTriggerPatches();
         ReconcileTriggerListenerGuard();
 
         try
@@ -161,9 +162,11 @@ internal static class PhysicsFixes
     {
         _owedPhysicsTime = 0f;
         // All BepInEx plugins have completed Awake() by raid start: drain any newly loaded
-        // assemblies and retry any that previously hit ReflectionTypeLoadException before pruning.
+        // assemblies, retry any that previously hit ReflectionTypeLoadException, and inspect
+        // Harmony patches on vanilla OnTrigger* targets before pruning.
         DrainPendingAssemblies();
         RetryDeferredAssembliesForRaidStart();
+        ScanHarmonyTriggerPatches();
         Apply();
     }
 
@@ -180,6 +183,7 @@ internal static class PhysicsFixes
     public static void Apply()
     {
         DrainPendingAssemblies();
+        ScanHarmonyTriggerPatches();
         ReconcileTriggerListenerGuard();
         ApplyBroadphaseRegions();
         ApplyHitColliderMatrix();
@@ -427,6 +431,80 @@ internal static class PhysicsFixes
 
         string asmName = asm.GetName().Name ?? "unknown";
         string desc = $"{asmName} ({listener.FullName ?? listener.Name})";
+        RecordDetectedTriggerListener(desc);
+    }
+
+    private static void ScanHarmonyTriggerPatches()
+    {
+        if (Volatile.Read(ref _uncheckedListenerDetected) != 0)
+            return;
+
+        try
+        {
+            IEnumerable<MethodBase>? patchedMethods = Harmony.GetAllPatchedMethods();
+            if (patchedMethods == null)
+                return;
+
+            foreach (MethodBase target in patchedMethods)
+            {
+                if (Volatile.Read(ref _uncheckedListenerDetected) != 0)
+                    return;
+
+                if (!PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(target, typeof(MonoBehaviour), typeof(Collider)))
+                    continue;
+
+                Patches? info = Harmony.GetPatchInfo(target);
+                if (info == null)
+                    continue;
+
+                if (CheckHarmonyPatchBucket(target, info.Prefixes)
+                    || CheckHarmonyPatchBucket(target, info.Postfixes)
+                    || CheckHarmonyPatchBucket(target, info.Transpilers)
+                    || CheckHarmonyPatchBucket(target, info.Finalizers)
+                    || CheckHarmonyPatchBucket(target, info.ILManipulators))
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (Settings.DetailedPatchLogging.Value)
+                _log?.LogWarning($"[PhysicsFixes] Harmony trigger patch scan warning: {ex.Message}");
+        }
+    }
+
+    private static bool CheckHarmonyPatchBucket(MethodBase target, IReadOnlyList<Patch>? patches)
+    {
+        if (patches == null || patches.Count == 0)
+            return false;
+
+        string? targetTypeName = target.DeclaringType?.FullName ?? target.DeclaringType?.Name;
+        for (int i = 0; i < patches.Count; i++)
+        {
+            Patch p = patches[i];
+            MethodInfo? pm = p.PatchMethod;
+            Assembly? patchAsm = pm?.DeclaringType?.Assembly;
+            if (patchAsm != null && ShouldSkipAssembly(patchAsm))
+                continue;
+
+            string? patchTypeName = pm?.DeclaringType?.FullName;
+            if (PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch(targetTypeName, target.Name, p.owner, patchTypeName))
+                continue;
+
+            string owner = !string.IsNullOrEmpty(p.owner)
+                ? p.owner
+                : (patchAsm?.GetName().Name ?? "unknown");
+            string desc = $"Harmony patch by {owner} on {targetTypeName}.{target.Name}";
+            RecordDetectedTriggerListener(desc);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void RecordDetectedTriggerListener(string desc)
+    {
         // Publish description BEFORE flipping atomic detection latch so main-thread readers see desc.
         Interlocked.CompareExchange(ref _detectedListenerDescription, desc, null);
         if (Interlocked.Exchange(ref _uncheckedListenerDetected, 1) == 0)

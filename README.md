@@ -6,7 +6,7 @@
 
 Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1.6 (`EscapeFromTushonka.exe`).
 
-**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end, but YMMV), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
+**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. No blurry downgrade presets, moar FPS (plus ~25% on my end, but YMMV), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
 
 ![User report](media/report.jpg)
 
@@ -45,7 +45,7 @@ Low-level speedups inside the game's core engine binaries (`UnityPlayer.dll` and
 - **Speed up script memory tracking**: Checks whether a memory region is already marked for cleanup before taking a CPU-wide lock, and removes dead checks that never trigger in this engine build.
 - **Skip unused script thread checks**: Returns immediately from four empty thread-pausing checkpoint stubs for a mode this Windows engine build does not use.
 - **Speed up engine visibility and AI obstacle loops**: Vectorizes visibility scans, removes thread locks on animation script checks, reads light counts directly, and fast-skips stationary AI pathing obstacles while moving doors and obstacles still update immediately.
-- **Speed up object detail distance math**: Uses AVX2/SSE2 vector math to skip hidden object groups in bulk and avoids slow square-root distance calculations across tens of thousands of props while producing the exact same detail levels.
+- **Speed up object detail distance math**: Uses AVX2/SSE2 vector math to skip hidden object groups in bulk and avoids slow square-root distance calculations across tens of thousands of props while preserving the same detail levels (sqrt-free squared-distance math).
 - **Speed up material and shader lookups**: Searches material property lists 8 at a time with AVX2/SSE2 and removes CPU memory-forwarding stalls across rendering and background worker threads.
 - **Speed up active light scanning**: Scans map lights 4 at a time and eliminates three redundant per-frame light position checks.
 - **Stop unnecessary HUD layout rebuilds**: Checks whether a UI element actually moved before marking it for redraw (~80% of HUD updates) and deduplicates redundant multi-pass canvas layout work.
@@ -63,14 +63,14 @@ Skips wasted work on off-screen, hidden, and out-of-range props, lights, and sha
 
 ### 3. Graphics, Textures, and Raid Fixes (CPU + GPU + VRAM)
 
-Lossless graphics bug fixes, wasted GPU pass skips, memory leak fixes, and a complete Texture MipStreaming overhaul.
+Graphics bug fixes, wasted GPU pass skips, memory leak fixes, optional material-order sorting and bot muzzle-shadow trims, and a complete Texture MipStreaming overhaul.
 
 - **Fix and modernize Texture MipStreaming**: Strictly honors the game's own `MIP Streaming` checkbox in Graphics settings (completely dormant when OFF). Replaces tiny 1-3.8 GB hardcoded map budgets with VRAM-aware auto sizing (default `55%` VRAM, floored above non-streaming textures + 1 GB headroom, capped at `80%`), stops discarding cached textures on head turns, fixes the native Unity engine bug where distant bots overwrote your held weapon's texture priority, pins your held weapon/attachments/hands at full detail, fixes blurry item icons and Inspect window pops, fixes upscaler mip bias with an optional scope sharpness offset, fixes decal quadtree crashes and leaks, and automatically manages the RAM staging buffer (`32/64/128 MB` by system RAM) and disk read queue (`1024`) with `0 = Auto` overrides in F12. Saves ~5-6 GB VRAM on Streets with High textures.
 - **Pause hidden main-menu background videos in raid**: Pauses hidden animated main-menu video players while you are in raid and resumes them when returning to menu.
 - **Skip off-screen ambient lighting and fix raid leaks**: Skips ambient lighting setup on non-drawing cameras, fixes bot visual reference leaks, cleans up stale spawn delay timers, and puts landed airdrop physics bodies to sleep.
 - **Skip inactive screen effects and finished shadow blends**: Skips fullscreen post-processing passes (bleeding overlay, death fade, grayscale, heat distortion) while their intensity is zero, and stops sampling two distant shadow maps once a transition finishes.
 - **Skip unused light beams and fix scope lighting textures**: Skips volumetric light passes when turned off (such as in thermal scopes) or when zero light beams intersect your view, and stops scope cameras from allocating unused textures or destroying shared ones.
-- **Group solid world geometry by material**: Orders solid world draws by material/shader on the main raid camera to reduce CPU render-state switching overhead.
+- **Group solid world geometry by material**: Orders solid world draws by material/shader instead of front-to-back distance on the main raid camera to reduce CPU render-state switching overhead (toggleable in F12).
 - **Disable shadows on other characters' muzzle flashes**: Keeps muzzle flash glow and light illumination intact while disabling real-time shadows cast by bots' and other characters' gunfire (your own gun is untouched).
 - **Cache sky cloud drawing commands**: Reuses sky-cloud camera command lookups instead of searching every frame, refreshing automatically when resolution or graphics quality changes.
 
@@ -80,7 +80,7 @@ Collision search improvements, vaulting bug fixes, combat physics trims, and an 
 
 - **Use finer map collision grid**: Divides the map's collision search area into a finer `16x16` grid on raid load so bullets, bots, and movement test far fewer unrelated nearby shapes with identical hit registration.
 - **Skip unused collision trigger checks**: Disables unused physics trigger overlap checks between hit-collider layers, automatically detecting any installed mod that listens to physics triggers and disabling itself safely if needed.
-- **Fix excessive vaulting obstacle scans**: Stops AI bots from running player auto-vault scans, eliminates ~41 wasted flat-ground obstacle scans per frame, stops scanning while airborne/prone/standing still, fixes a stuck vault key after Alt-Tab, and limits auto-vault scans to `20 Hz` (configurable). Automatically yields if `BetterClimbing` is installed.
+- **Fix excessive vaulting obstacle scans**: Guards non-local players from running local auto-vault checks, eliminates ~41 wasted flat-ground obstacle scans per frame, stops scanning while airborne/prone/standing still, fixes a stuck vault key after Alt-Tab, and limits auto-vault scans to `20 Hz` (configurable). Automatically yields if `BetterClimbing` is installed.
 - **Fix dead bot colliders, laser spam, and BTR physics**: Ignores disabled bot collision shapes parked at world origin `(0, 0, 0)`, limits spent shell casing ground-bounce physics to `25 m` (configurable, `0` = vanilla), caches laser lookups and throttles distant non-local lasers, and reduces out-of-view BTR ground-height checks.
 - **Cap raid physics simulation at 60 Hz** *(opt-in, OFF by default)*: Holds raid physics at a steady 60 steps/sec whenever FPS is above 60 instead of stepping every rendered frame, passing straight through below 60 FPS.
 
@@ -132,7 +132,7 @@ But, **Smoothie** shipped with **12 game-breaking bugs** (hard crashes, corrupte
 
 1. If you previously installed **Smoothie**, remove `BepInEx/plugins/Smoothie` (or move it out of `BepInEx/plugins/`).
 2. Extract the release archive into your SPT 4.1.6 root folder so `BepInEx/plugins/ODT-EngineFixes/` contains both `ODT-EngineFixes.dll` and `EngineFixesNative.dll`.
-3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box. Also try enabling **Mip Streaming** in game graphics options, so you can tell your friends you downloaded free VRAM from the internet.
+3. Launch the game and enjoy free frames - all the safe defaults are already on out of the box. Also try enabling **Mip Streaming** in game graphics options, so you can tell your friends you downloaded free VRAM from the internet.
 
 ## Configuration (F12)
 

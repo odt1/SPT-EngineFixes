@@ -445,7 +445,7 @@ internal static class Settings
 
         FixVaultingRaycasts = BindAdvanced(config, SectionPhysics,
             "Fix excessive vaulting obstacle scans", true,
-            "Fixes four vanilla vaulting bugs: stops AI bots from running player auto-vault scans, stops your PMC from firing ~41 obstacle distance scans (raycasts) per frame into completely flat ground, stops scanning while airborne/prone/standing still, and fixes a stuck vault key after Alt-Tab.\n"
+            "Fixes four vanilla vaulting bugs: stops non-local players from running local auto-vault checks, stops your PMC from firing ~41 obstacle distance scans (raycasts) per frame into completely flat ground, stops scanning while airborne/prone/standing still, and fixes a stuck vault key after Alt-Tab.\n"
             + "What to know: Automatically yields and turns itself off if BetterClimbing is installed (since BetterClimbing manages vaulting directly).\n"
             + "Impact: CPU (cuts wasted physics obstacle scans every frame).\n"
             + "Safety: Very high (vaulting feels identical or cleaner). Default: ON. Recommended: Keep ON.",

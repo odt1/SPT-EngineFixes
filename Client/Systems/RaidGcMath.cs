@@ -14,6 +14,7 @@ public static class RaidGcMath
     public const double InventoryResumeCooldownSec = 5.0;
     public const double InventoryContinuationIntervalSec = 0.05;
     public const int MaxInventorySlicesPerVisit = 32;
+    public const int MaxExternalEnabledChecksBeforeRepause = 2;
 
     public static int ClampHeadroomGb(int gb)
     {
@@ -109,5 +110,23 @@ public static class RaidGcMath
         double minInterval = stepIntervalSec > 0.0 ? stepIntervalSec : 0.0;
         double elapsed = nowSec - lastStepSec;
         return !double.IsNaN(elapsed) && elapsed >= minInterval;
+    }
+
+    /// <summary>
+    /// Decides whether Tick() should re-assert GarbageCollector.Mode.Disabled after GCMode was
+    /// flipped to Enabled externally during a paused raid: immediately when a collection cycle
+    /// completes (gcCountChanged), or after consecutiveUnchangedChecks headroom polls if GCMode
+    /// stays stuck Enabled without completing a collection.
+    /// </summary>
+    public static bool ShouldRepauseAfterExternalEnable(
+        bool gcCountChanged,
+        int consecutiveUnchangedChecks,
+        int maxUnchangedChecks = MaxExternalEnabledChecksBeforeRepause)
+    {
+        if (gcCountChanged)
+            return true;
+
+        int limit = maxUnchangedChecks > 0 ? maxUnchangedChecks : 1;
+        return consecutiveUnchangedChecks >= limit;
     }
 }

@@ -13,7 +13,12 @@ namespace EngineFixes.Core;
 internal static class BuildVerifier
 {
     public const string ExpectedUnityPlayerPdbId = "BD9605D7A8BC4F21AF766D4707334ADC1";
+    public const uint ExpectedUnityPlayerImageSize = 0x1E42000u;
+    public const uint ExpectedUnityPlayerTimeDateStamp = 0x66BBDD84u;
+
     public const string ExpectedMonoBdwgcPdbId = "84118EDF9E7A43D6B39AAD583715AA2F1";
+    public const uint ExpectedMonoBdwgcImageSize = 0xA53000u;
+    public const uint ExpectedMonoBdwgcTimeDateStamp = 0x66830118u;
 
     private const uint DosMagic = 0x5A4D;        // "MZ"
     private const uint PeSignature = 0x00004550; // "PE\0\0"
@@ -26,53 +31,64 @@ internal static class BuildVerifier
 
     public static IntPtr UnityPlayerBase { get; private set; }
     public static uint UnityPlayerImageSize { get; private set; }
+    public static uint UnityPlayerTimeDateStamp { get; private set; }
     public static string? UnityPlayerPdbId { get; private set; }
     public static bool UnityPlayerMatched { get; private set; }
 
     public static IntPtr MonoBdwgcBase { get; private set; }
     public static uint MonoBdwgcImageSize { get; private set; }
+    public static uint MonoBdwgcTimeDateStamp { get; private set; }
     public static string? MonoBdwgcPdbId { get; private set; }
     public static bool MonoBdwgcMatched { get; private set; }
 
     public static void Probe(ManualLogSource log)
     {
         UnityPlayerBase = GetModuleHandleW("UnityPlayer.dll");
-        if (UnityPlayerBase != IntPtr.Zero && TryReadInMemoryRsds(UnityPlayerBase, out string? uId, out uint uSize))
+        if (UnityPlayerBase != IntPtr.Zero && TryReadInMemoryRsds(UnityPlayerBase, out string? uId, out uint uSize, out uint uStamp))
         {
             UnityPlayerImageSize = uSize;
+            UnityPlayerTimeDateStamp = uStamp;
             UnityPlayerPdbId = uId;
-            UnityPlayerMatched = string.Equals(uId, ExpectedUnityPlayerPdbId, StringComparison.OrdinalIgnoreCase);
-            log.LogInfo($"[BuildVerifier] UnityPlayer.dll base=0x{UnityPlayerBase.ToInt64():X} size=0x{uSize:X} PDB={uId} match={UnityPlayerMatched}");
+            UnityPlayerMatched = string.Equals(uId, ExpectedUnityPlayerPdbId, StringComparison.OrdinalIgnoreCase)
+                && uSize == ExpectedUnityPlayerImageSize
+                && uStamp == ExpectedUnityPlayerTimeDateStamp;
+            log.LogInfo($"[BuildVerifier] UnityPlayer.dll base=0x{UnityPlayerBase.ToInt64():X} size=0x{uSize:X} ts=0x{uStamp:X8} PDB={uId} match={UnityPlayerMatched}");
         }
         else
         {
             UnityPlayerImageSize = 0;
+            UnityPlayerTimeDateStamp = 0;
             UnityPlayerPdbId = null;
             UnityPlayerMatched = false;
             log.LogWarning("[BuildVerifier] UnityPlayer.dll RSDS header not found; Unity native patches disabled.");
         }
 
         MonoBdwgcBase = GetModuleHandleW("mono-2.0-bdwgc.dll");
-        if (MonoBdwgcBase != IntPtr.Zero && TryReadInMemoryRsds(MonoBdwgcBase, out string? mId, out uint mSize))
+        if (MonoBdwgcBase != IntPtr.Zero && TryReadInMemoryRsds(MonoBdwgcBase, out string? mId, out uint mSize, out uint mStamp))
         {
             MonoBdwgcImageSize = mSize;
+            MonoBdwgcTimeDateStamp = mStamp;
             MonoBdwgcPdbId = mId;
-            MonoBdwgcMatched = string.Equals(mId, ExpectedMonoBdwgcPdbId, StringComparison.OrdinalIgnoreCase);
-            log.LogInfo($"[BuildVerifier] mono-2.0-bdwgc.dll base=0x{MonoBdwgcBase.ToInt64():X} size=0x{mSize:X} PDB={mId} match={MonoBdwgcMatched}");
+            MonoBdwgcMatched = string.Equals(mId, ExpectedMonoBdwgcPdbId, StringComparison.OrdinalIgnoreCase)
+                && mSize == ExpectedMonoBdwgcImageSize
+                && mStamp == ExpectedMonoBdwgcTimeDateStamp;
+            log.LogInfo($"[BuildVerifier] mono-2.0-bdwgc.dll base=0x{MonoBdwgcBase.ToInt64():X} size=0x{mSize:X} ts=0x{mStamp:X8} PDB={mId} match={MonoBdwgcMatched}");
         }
         else
         {
             MonoBdwgcImageSize = 0;
+            MonoBdwgcTimeDateStamp = 0;
             MonoBdwgcPdbId = null;
             MonoBdwgcMatched = false;
             log.LogWarning("[BuildVerifier] mono-2.0-bdwgc.dll RSDS header not found; Mono native patches disabled.");
         }
     }
 
-    public static unsafe bool TryReadInMemoryRsds(IntPtr moduleBase, out string? pdbId, out uint sizeOfImage)
+    public static unsafe bool TryReadInMemoryRsds(IntPtr moduleBase, out string? pdbId, out uint sizeOfImage, out uint timeDateStamp)
     {
         pdbId = null;
         sizeOfImage = 0;
+        timeDateStamp = 0;
         if (moduleBase == IntPtr.Zero)
             return false;
 
@@ -91,6 +107,8 @@ internal static class BuildVerifier
             // PE signature + COFF header (24 bytes total before OptionalHeader)
             if (*(uint*)(p + peOff) != PeSignature)
                 return false;
+
+            timeDateStamp = *(uint*)(p + peOff + 8);
 
             ushort optSize = *(ushort*)(p + peOff + 20);
             if (optSize < 168)

@@ -333,7 +333,7 @@ internal static unsafe class UnityJobWaitPatch
             && (ulong)(DefaultSpinNsRva + 8) <= BuildVerifier.UnityPlayerImageSize)
         {
             ulong raw = *(ulong*)(unityBase.ToInt64() + DefaultSpinNsRva);
-            if (raw > 0 && raw <= MaxSaneDefaultSpinNs)
+            if (raw <= MaxSaneDefaultSpinNs)
             {
                 _defaultSpinNs = raw;
                 _defaultSpinObserved = true;

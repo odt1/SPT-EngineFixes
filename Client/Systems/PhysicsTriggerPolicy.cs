@@ -133,6 +133,69 @@ internal static class PhysicsTriggerPolicy
         return false;
     }
 
+    /// <summary>
+    /// Returns true iff <paramref name="method"/> is a concrete, non-static, non-generic Unity
+    /// PhysX trigger callback (<c>OnTriggerEnter</c>/<c>OnTriggerStay</c>/<c>OnTriggerExit</c>)
+    /// declared on a <c>MonoBehaviour</c> subclass with a Unity-dispatchable parameter list.
+    /// Used to inspect Harmony-patched vanilla trigger targets in addition to declared mod types.
+    /// </summary>
+    public static bool IsUnityTriggerCallbackMethod(
+        MethodBase? method,
+        Type monoBehaviourBaseType,
+        Type? colliderType)
+    {
+        if (method is not MethodInfo mi || monoBehaviourBaseType == null)
+            return false;
+
+        if (mi.IsStatic || mi.IsAbstract || mi.IsGenericMethod || !IsUnityTriggerMethodName(mi.Name))
+            return false;
+
+        Type? decl = mi.DeclaringType;
+        if (decl == null || decl.IsInterface || decl == monoBehaviourBaseType)
+            return false;
+
+        try
+        {
+            if (!monoBehaviourBaseType.IsAssignableFrom(decl))
+                return false;
+        }
+        catch
+        {
+            return false;
+        }
+
+        return HasUnityTriggerSignature(mi, colliderType);
+    }
+
+    /// <summary>
+    /// Returns true for audited third-party Harmony patches on vanilla trigger callbacks that
+    /// resolve only character capsule/spirit colliders (never Layer 16 HitCollider).
+    /// </summary>
+    public static bool IsKnownSafeHarmonyTriggerPatch(
+        string? targetDeclaringTypeFullName,
+        string? targetMethodName,
+        string? patchOwner,
+        string? patchDeclaringTypeFullName)
+    {
+        // Fika's MineDirectional_OnTriggerEnter_Patch intercepts MineDirectional.OnTriggerEnter
+        // for multiplayer mine sync; MineDirectional resolves only via GetAlivePlayerBridgeByCollider
+        // (character capsule/spirit collider, never Layer 16 HitCollider).
+        if (string.Equals(targetDeclaringTypeFullName, "MineDirectional", StringComparison.Ordinal)
+            && string.Equals(targetMethodName, "OnTriggerEnter", StringComparison.Ordinal))
+        {
+            if ((!string.IsNullOrEmpty(patchDeclaringTypeFullName)
+                    && patchDeclaringTypeFullName!.StartsWith("Fika.", StringComparison.Ordinal))
+                || (!string.IsNullOrEmpty(patchOwner)
+                    && (patchOwner!.StartsWith("com.fika", StringComparison.OrdinalIgnoreCase)
+                        || patchOwner.StartsWith("Fika.", StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool HasDeclaredTriggerMethod(Type type, Type? colliderType, out bool inspectionFailed)
     {
         inspectionFailed = false;
@@ -155,26 +218,34 @@ internal static class PhysicsTriggerPolicy
             if (m.IsAbstract || m.IsGenericMethod || !IsUnityTriggerMethodName(m.Name))
                 continue;
 
-            ParameterInfo[] parameters;
-            try
-            {
-                parameters = m.GetParameters();
-            }
-            catch
-            {
-                // Parameter type from an unloaded soft dependency cannot be UnityEngine.Collider.
-                continue;
-            }
-
-            if (parameters.Length == 0)
+            if (HasUnityTriggerSignature(m, colliderType))
                 return true;
+        }
 
-            if (parameters.Length == 1)
-            {
-                Type paramType = parameters[0].ParameterType;
-                if (colliderType == null || paramType.IsAssignableFrom(colliderType))
-                    return true;
-            }
+        return false;
+    }
+
+    private static bool HasUnityTriggerSignature(MethodInfo method, Type? colliderType)
+    {
+        ParameterInfo[] parameters;
+        try
+        {
+            parameters = method.GetParameters();
+        }
+        catch
+        {
+            // Parameter type from an unloaded soft dependency cannot be UnityEngine.Collider.
+            return false;
+        }
+
+        if (parameters.Length == 0)
+            return true;
+
+        if (parameters.Length == 1)
+        {
+            Type paramType = parameters[0].ParameterType;
+            if (colliderType == null || paramType.IsAssignableFrom(colliderType))
+                return true;
         }
 
         return false;

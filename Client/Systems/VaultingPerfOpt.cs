@@ -19,9 +19,9 @@ namespace EngineFixes.Systems;
 /// 1. MoveInputTranslator routes both Vaulting and VaultingEnd to the same toggle, trapping
 ///    TryVaulting() running every frame after UI/Alt-Tab cancels a hold.
 /// 2. MovementContext.AutoVaultingSettingEnabled leaks the local player's Automatic vaulting
-///    setting onto AI bots, bosses, observed players, and BTR/stub controllers.
+///    setting onto non-local / observed player controllers.
 /// 3. VaultingComponent.DoVaultingTick fires ~30-65 Physics.Raycasts per frame for non-local
-///    entities and while the local player is idle, airborne, prone, or out of stamina.
+///    players and while the local player is idle, airborne, prone, or out of stamina.
 /// 4. ObstacleCalculatorModel.CalculateMainObstacle runs ~41 flat-ground raycasts when
 ///    MaxWeightPoint.Collider is null and redundantly repeats CalculateOverObstacleRatio inside
 ///    both plateau loops.
@@ -252,6 +252,7 @@ internal static class VaultingPerfOpt
         {
             if (data.MaxWeightPoint.Collider == null)
             {
+                __instance.Clear();
                 __instance.TargetCollider = null;
                 return false;
             }

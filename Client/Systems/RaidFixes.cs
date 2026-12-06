@@ -48,6 +48,7 @@ internal static class RaidFixes
     private static readonly Dictionary<int, WeakReference<MonoBehaviour>> DisabledScreenEffects = new();
     private static readonly List<WeakReference<DistortCameraFX>> DisabledDistortFx = new();
     private static readonly List<WeakReference<CC_Grayscale>> DisabledCcGrayscale = new();
+    private static readonly List<WeakReference<PostprocessGrayscale>> DisabledPostGrayscale = new();
     private static int _cachedEffectMainCamId;
     private static int _cachedEffectOpticCamId;
     private static readonly List<WeakReference<BloodOnScreen>> TrackedBloodOnScreen = new();
@@ -146,7 +147,7 @@ internal static class RaidFixes
 
         if (RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.TrimIdleGpuPasses))
         {
-            PollDisabledCcGrayscale();
+            PollDisabledScreenEffects();
 
             int frame = Time.frameCount;
             if (frame - _lastIdleCheckFrame >= IdleCheckFrameInterval)
@@ -511,7 +512,7 @@ internal static class RaidFixes
 
             Rigidbody? rb = __instance.SyncObjectRigidbody;
             if (rb != null)
-                PhysicsExtensions.UpdateController.UnsupportRigidbody(rb);
+                ReleaseAirdropRigidbody(rb, syncTransformsFirst: true);
         }
         catch (Exception ex)
         {
@@ -535,12 +536,40 @@ internal static class RaidFixes
 
             Rigidbody? rb = __instance.SyncObjectRigidbody;
             if (rb != null)
-                PhysicsExtensions.UpdateController.UnsupportRigidbody(rb);
+                ReleaseAirdropRigidbody(rb, syncTransformsFirst: false);
         }
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(ServerAirDropReturnToPoolPostfix));
         }
+    }
+
+    private static void ReleaseAirdropRigidbody(Rigidbody rb, bool syncTransformsFirst)
+    {
+        if (!PhysicsExtensions.UpdateController._enabled)
+            return;
+
+        List<PhysicsExtensions.UpdateController.RigidbodyData>? list = PhysicsExtensions.UpdateController._rigidbodies;
+        if (list == null || list.Count == 0)
+            return;
+
+        int matches = 0;
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i].rigidbody == rb)
+                matches++;
+        }
+
+        if (matches == 0)
+            return;
+
+        // Flush final landed crate transforms into PhysX before releasing simulation support,
+        // and drain any duplicate SupportRigidbody registrations cleanly.
+        if (syncTransformsFirst)
+            PhysicsExtensions.SyncTransforms();
+
+        for (int i = 0; i < matches; i++)
+            PhysicsExtensions.UpdateController.UnsupportRigidbody(rb);
     }
 
     // =========================================================================
@@ -689,6 +718,11 @@ internal static class RaidFixes
 
     private static void DistortAddRendererPrefix()
     {
+        WakeDisabledDistortFx();
+    }
+
+    private static void WakeDisabledDistortFx()
+    {
         if (DisabledDistortFx.Count == 0)
             return;
 
@@ -709,11 +743,8 @@ internal static class RaidFixes
         }
     }
 
-    private static void PollDisabledCcGrayscale()
+    private static void PollDisabledScreenEffects()
     {
-        if (DisabledCcGrayscale.Count == 0)
-            return;
-
         for (int i = DisabledCcGrayscale.Count - 1; i >= 0; i--)
         {
             if (!DisabledCcGrayscale[i].TryGetTarget(out CC_Grayscale? cc) || cc == null)
@@ -722,12 +753,52 @@ internal static class RaidFixes
                 continue;
             }
 
+            int id = cc.GetInstanceID();
+            if (!DisabledScreenEffects.ContainsKey(id))
+            {
+                DisabledCcGrayscale.RemoveAt(i);
+                continue;
+            }
+
             if (cc.amount != 0f)
             {
-                if (DisabledScreenEffects.Remove(cc.GetInstanceID()) && !cc.enabled)
+                if (DisabledScreenEffects.Remove(id) && !cc.enabled)
                     cc.enabled = true;
                 DisabledCcGrayscale.RemoveAt(i);
             }
+        }
+
+        // PostprocessGrayscale._effectAmount is a public serialized field with no managed callers
+        // of Posteffect.set_EffectAmount, so poll it every frame alongside CC_Grayscale.
+        for (int i = DisabledPostGrayscale.Count - 1; i >= 0; i--)
+        {
+            if (!DisabledPostGrayscale[i].TryGetTarget(out PostprocessGrayscale? pg) || pg == null)
+            {
+                DisabledPostGrayscale.RemoveAt(i);
+                continue;
+            }
+
+            int id = pg.GetInstanceID();
+            if (!DisabledScreenEffects.ContainsKey(id))
+            {
+                DisabledPostGrayscale.RemoveAt(i);
+                continue;
+            }
+
+            if (Math.Abs(pg._effectAmount) >= Mathf.Epsilon)
+            {
+                if (DisabledScreenEffects.Remove(id) && !pg.enabled)
+                    pg.enabled = true;
+                DisabledPostGrayscale.RemoveAt(i);
+            }
+        }
+
+        // Also poll DistortNBlurRenderers.Count in case AddRenderer was inlined or bypassed.
+        if (DisabledDistortFx.Count > 0
+            && DistortCameraFX.DistortNBlurRenderers != null
+            && DistortCameraFX.DistortNBlurRenderers.Count > 0)
+        {
+            WakeDisabledDistortFx();
         }
     }
 
@@ -786,7 +857,10 @@ internal static class RaidFixes
                 }
 
                 if (pg.enabled && pg.EffectMaterial != null && Math.Abs(pg.EffectAmount) < Mathf.Epsilon)
-                    DisableTrackedEffect(pg);
+                {
+                    if (DisableTrackedEffect(pg))
+                        DisabledPostGrayscale.Add(new WeakReference<PostprocessGrayscale>(pg));
+                }
             }
 
             for (int i = TrackedCcGrayscale.Count - 1; i >= 0; i--)
@@ -921,6 +995,7 @@ internal static class RaidFixes
             DisabledScreenEffects.Clear();
             DisabledDistortFx.Clear();
             DisabledCcGrayscale.Clear();
+            DisabledPostGrayscale.Clear();
         }
     }
 
