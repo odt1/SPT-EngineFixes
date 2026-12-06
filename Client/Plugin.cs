@@ -335,6 +335,7 @@ public sealed class Plugin : BaseUnityPlugin
         {
             LightSystemsOpt.OnRaidEnd();
             ShadowCasterCuller.OnRaidEnd();
+            CullerBuildCache.Clear();
         }
         RaidFixes.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
@@ -495,7 +496,10 @@ public sealed class Plugin : BaseUnityPlugin
             }
             CullingManagerOpt.Shutdown();
             if (!RuntimeGate.IsHeadless)
+            {
                 StaticLodCuller.Shutdown();
+                CullerBuildCache.Clear();
+            }
 
             // 2. Unpatch all Harmony hooks owned by EngineFixes
             try

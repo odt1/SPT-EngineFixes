@@ -88,7 +88,7 @@ Collision search improvements, vaulting bug fixes, combat physics trims, and an 
 
 Cuts per-frame throwaway memory and provides optional mid-raid garbage collection control.
 
-- **Keep GC paused during raids (high-RAM PCs)** *(opt-in, OFF by default)*: Keeps automatic garbage collection paused during raids to eliminate mid-firefight GC stutters on 32 GB+ RAM PCs, protected by a built-in RAM check, a RAM-growth safety valve (default `4 GB`), and optional capped `20 ms` incremental cleanup slices when opening inventory (default `512 MB` min growth, `45 s` cooldown). Always restores normal GC on raid exit.
+- **Keep GC paused during raids (high-RAM PCs)** *(opt-in, OFF by default)*: Keeps automatic garbage collection paused during raids to eliminate mid-firefight GC stutters on 64 GB RAM (or light 32 GB installs; keep OFF on 16 GB, heavily modded 32 GB installs near capacity, or alongside other GC/RAM-cleaner mods), protected by a built-in RAM check, a RAM-growth safety valve (default `4 GB`), and optional incremental inventory cleanups (default `512 MB` min growth, `45 s` cooldown, starting with a `20 ms` slice and finishing in tiny `8 ms` slices while Inventory stays open). Always restores normal GC on raid exit.
 - **Reuse encrypted network connection buffers**: Reuses 16 KB HTTPS buffers in place when talking to the local SPT server instead of allocating fresh ones on every request.
 - **Reuse empty mod overlay layout memory**: Resets and reuses untouched empty `OnGUI` layout groups in place to reduce continuous per-frame memory churn from installed mods.
 - **Remove redundant per-frame memory allocations**: Eliminates small per-frame throwaway objects (underbarrel grenade launcher checks, empty string checks, ambient shadow helpers, Hideout/world ticks).
@@ -141,7 +141,7 @@ Drop it in and forget it, or press `F12` (BepInEx ConfigurationManager) to tweak
 - **Standard view** keeps it clean: one master switch per optimization category plus the handful of high-impact knobs you might actually care about (`Job worker threads (0 for game default)`, `Fix and modernize Texture MipStreaming`, opt-in `Cap raid physics simulation at 60 Hz`, opt-in `Keep GC paused during raids (high-RAM PCs)`, and `Disable all fixes (A/B test)` so you can toggle the entire mod off mid-raid and watch your FPS tank in real time).
 - **Advanced view** (check *Advanced settings* in ConfigurationManager) unlocks all 65 settings, individual fix toggles, and tuning sliders if you like tinkering.
 
-> **High-RAM tip (32 GB+)**: Enabling `Keep GC paused during raids` eliminates mid-firefight garbage collection stutters completely. It comes with an automatic heap-growth safety valve (default `4 GB`) and bounded `20 ms` incremental cleanup slices when you open your inventory, so your RAM never runs away.
+> **High-RAM tip (64 GB, or lighter 32 GB installs)**: Enabling `Keep GC paused during raids` eliminates mid-firefight garbage collection stutters completely. It comes with an automatic heap-growth safety valve (default `4 GB`; use `2-3 GB` on 32 GB RAM) and incremental cleanups while your inventory is open, so your RAM never runs away. Leave it OFF on 16 GB PCs, heavily modded 32 GB installs already near 32 GB commit, or alongside other GC/RAM-cleaner mods.
 
 ## Compatibility
 

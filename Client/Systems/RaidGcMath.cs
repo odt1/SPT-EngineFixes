@@ -11,6 +11,10 @@ public static class RaidGcMath
     public const long BytesPerMb = 1024L * 1024L;
     public const long BytesPerGb = 1024L * 1024L * 1024L;
 
+    public const double InventoryResumeCooldownSec = 5.0;
+    public const double InventoryContinuationIntervalSec = 0.05;
+    public const int MaxInventorySlicesPerVisit = 32;
+
     public static int ClampHeadroomGb(int gb)
     {
         if (gb < MinHeadroomGb)
@@ -51,5 +55,59 @@ public static class RaidGcMath
             return false;
 
         return true;
+    }
+
+    /// <summary>
+    /// Decides whether re-opening Inventory should resume a previously started incremental GC cycle
+    /// that had not finished when Inventory closed, using a short resume cooldown (capped at
+    /// InventoryResumeCooldownSec) so rapid Tab mashing stays stutter-free without blocking
+    /// cycle completion behind the full new-cycle cooldown.
+    /// </summary>
+    public static bool ShouldResumeInventoryCycle(double nowSec, double lastSliceSec, int cooldownSec)
+    {
+        if (double.IsNaN(nowSec) || double.IsInfinity(nowSec)
+            || double.IsNaN(lastSliceSec) || double.IsInfinity(lastSliceSec))
+        {
+            return false;
+        }
+
+        double configuredCooldown = cooldownSec > 0 ? (double)cooldownSec : 0.0;
+        double effectiveCooldown = configuredCooldown < InventoryResumeCooldownSec
+            ? configuredCooldown
+            : InventoryResumeCooldownSec;
+
+        double elapsed = nowSec - lastSliceSec;
+        return !double.IsNaN(elapsed) && elapsed >= effectiveCooldown;
+    }
+
+    /// <summary>
+    /// Decides whether Tick() should advance an in-progress incremental GC cycle by one small
+    /// continuation slice while the player remains on the Inventory screen.
+    /// </summary>
+    public static bool ShouldStepInventoryContinuation(
+        bool cycleInProgress,
+        bool inInventoryScreen,
+        int visitSlicesRun,
+        double nowSec,
+        double lastStepSec,
+        int maxSlicesPerVisit = MaxInventorySlicesPerVisit,
+        double stepIntervalSec = InventoryContinuationIntervalSec)
+    {
+        if (!cycleInProgress || !inInventoryScreen)
+            return false;
+
+        if (maxSlicesPerVisit <= 0 || visitSlicesRun < 0 || visitSlicesRun >= maxSlicesPerVisit)
+            return false;
+
+        if (double.IsNaN(nowSec) || double.IsInfinity(nowSec)
+            || double.IsNaN(lastStepSec) || double.IsInfinity(lastStepSec)
+            || double.IsNaN(stepIntervalSec) || double.IsInfinity(stepIntervalSec))
+        {
+            return false;
+        }
+
+        double minInterval = stepIntervalSec > 0.0 ? stepIntervalSec : 0.0;
+        double elapsed = nowSec - lastStepSec;
+        return !double.IsNaN(elapsed) && elapsed >= minInterval;
     }
 }

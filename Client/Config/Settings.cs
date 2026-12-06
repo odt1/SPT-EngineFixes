@@ -487,10 +487,10 @@ internal static class Settings
 
         PauseRaidGc = BindStandard(config, SectionMemory,
             "Keep GC paused during raids (high-RAM PCs)", false,
-            "Opt-in: Normally the engine pauses the game briefly every so often to clean up temporary script memory (garbage collection / GC), which can cause sharp mid-firefight stutters. Turning this ON keeps automatic GC paused during raids and instead relies on a RAM-growth safety limit plus optional small cleanups when opening inventory.\n"
+            "Opt-in: Normally the engine pauses the game briefly every so often to clean up temporary script memory (garbage collection / GC), which can cause sharp mid-firefight stutters. Turning this ON keeps automatic GC paused during raids and instead relies on a RAM-growth safety limit plus optional incremental cleanups while in inventory.\n"
             + "Impact: Eliminates mid-fight GC stutters at the cost of higher RAM usage during raids (always cleans up on raid exit).\n"
-            + "What to know: Built-in RAM check refuses to pause GC on low-RAM PCs. Great for 32 GB+ RAM; keep OFF on 16 GB PCs to avoid running tight on memory on Streets/Lighthouse.\n"
-            + "Safety: High on 32 GB+ RAM (protected by the safety valve below). Default: OFF. Recommended: ON for 32-64 GB RAM, OFF for 16 GB RAM.",
+            + "What to know: Built-in RAM check refuses to pause GC on low-RAM PCs. Keep OFF on 16 GB PCs, heavily modded 32 GB installs where RAM already nears 32 GB (which can push Windows into pagefile swaps), or alongside other GC/RAM-cleaner mods.\n"
+            + "Safety: High on 64 GB RAM (or light 32 GB installs with a 2-3 GB safety limit). Default: OFF. Recommended: ON for 64 GB RAM, OFF for 16 GB or heavily modded 32 GB RAM.",
             90);
 
         RaidGcHeadroomGb = BindAdvanced(config, SectionMemory,
@@ -498,13 +498,13 @@ internal static class Settings
             "Safety valve for Keep GC paused during raids: if script memory grows by this many GB during a raid, EngineFixes forces a cleanup automatically so your PC never runs out of RAM.\n"
             + "Impact: RAM headroom vs frequency of mid-raid safety cleanups.\n"
             + "What to know: Lower (2-3 GB) is safer on 32 GB PCs; higher (4-8 GB) means most raids finish with zero forced cleanups on 64 GB PCs.\n"
-            + "Safety: High. Default: 4 GB. Recommended: 3-4 GB on 32 GB RAM, 4-8 GB on 64 GB RAM.",
+            + "Safety: High. Default: 4 GB. Recommended: 2-3 GB on 32 GB RAM, 4-8 GB on 64 GB RAM.",
             80, new AcceptableValueRange<int>(1, 32));
 
         CoordinateInventoryGc = BindAdvanced(config, SectionMemory,
             "Run small memory cleanups when opening inventory", true,
-            "Only used when Keep GC paused during raids is ON. When you open your inventory, instead of letting SPT trigger a long full-pause cleanup, this runs a tiny capped 20 ms incremental cleanup slice (only if enough RAM has grown and cooldown has elapsed).\n"
-            + "Impact: Keeps RAM from hitting the safety valve during long raids while keeping inventory opens snappy.\n"
+            "Only used when Keep GC paused during raids is ON. When you open your inventory after enough RAM has grown, instead of letting SPT trigger a long full-pause cleanup, this starts a capped 20 ms incremental cleanup slice and finishes any remaining work in tiny 8 ms slices while you stay in your inventory (pausing immediately when you close it).\n"
+            + "Impact: Completes memory cleanups even on large modded heaps while looting so RAM stays below the safety valve without mid-fight stutters or long inventory freezes.\n"
             + "Safety: High. Default: ON. Recommended: Keep ON whenever Raid GC Pause is enabled.",
             75);
 

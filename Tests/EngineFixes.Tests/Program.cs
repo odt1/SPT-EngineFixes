@@ -85,6 +85,7 @@ internal static class Program
         Run("HexParse randomized & edge parity", TestHexParse);
         Run("FastDelegateList FIFO/LIFO/re-entrancy/immutable", TestFastDelegateList);
         Run("ShadowCullMath distances, hysteresis & layers", TestShadowCullMath);
+        Run("CullerBuildPolicy build deferral, cache TTL & scene chunking", TestCullerBuildPolicy);
         Run("CameraCullPolicy active/external/multi-camera classification", TestCameraCullPolicy);
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("PhysicsTriggerPolicy declared MonoBehaviour trigger classification", TestPhysicsTriggerPolicy);
@@ -745,6 +746,66 @@ internal static class Program
         Assert(!RaidGcMath.ShouldRunInventorySlice(400L * mb, 0, 100.0, 0.0, 512, 45), "growth too small");
         Assert(!RaidGcMath.ShouldRunInventorySlice(600L * mb, 0, 30.0, 0.0, 512, 45), "cooldown active");
         Assert(RaidGcMath.ShouldRunInventorySlice(600L * mb, 0, 50.0, 0.0, 512, 45), "slice allowed");
+
+        // Resume cooldown for unfinished incremental inventory cycles
+        Assert(!RaidGcMath.ShouldResumeInventoryCycle(104.0, 100.0, 45), "resume blocked below 5 s");
+        Assert(RaidGcMath.ShouldResumeInventoryCycle(105.0, 100.0, 45), "resume allowed at 5 s despite 45 s new-cycle cooldown");
+        Assert(RaidGcMath.ShouldResumeInventoryCycle(102.0, 100.0, 2), "resume honors smaller configured cooldown");
+        Assert(RaidGcMath.ShouldResumeInventoryCycle(100.0, 100.0, 0), "resume allowed with 0 cooldown");
+        Assert(!RaidGcMath.ShouldResumeInventoryCycle(double.NaN, 100.0, 45), "resume rejects NaN now");
+        Assert(!RaidGcMath.ShouldResumeInventoryCycle(110.0, double.PositiveInfinity, 45), "resume rejects Inf last");
+
+        // In-inventory paced continuation slices
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(false, true, 1, 101.0, 100.0), "continuation requires active cycle");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, false, 1, 101.0, 100.0), "continuation requires inventory screen");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.02, 100.0), "continuation respects 50 ms pacing");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 0.05, 0.0), "continuation allowed at exact 50 ms boundary");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.06, 100.0), "continuation allowed past 50 ms");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit - 1, 101.0, 100.0), "continuation allowed below visit cap");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit, 101.0, 100.0), "continuation stops at visit cap");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, -1, 101.0, 100.0), "continuation rejects negative slice count");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, double.NaN, 100.0), "continuation rejects NaN now");
+    }
+
+    private static void TestCullerBuildPolicy()
+    {
+        // Scene hierarchy DFS chunk expansion policy
+        Assert(!CullerBuildPolicy.ShouldExpandSceneNode(0, 0), "leaf root must not expand");
+        Assert(!CullerBuildPolicy.ShouldExpandSceneNode(-1, 10), "negative depth must not expand");
+        Assert(CullerBuildPolicy.ShouldExpandSceneNode(0, 1), "depth 0 with children expands");
+        Assert(CullerBuildPolicy.ShouldExpandSceneNode(1, 2), "depth 1 with children expands");
+        Assert(!CullerBuildPolicy.ShouldExpandSceneNode(2, CullerBuildPolicy.Depth2ExpandChildThreshold), "depth 2 at threshold stays leaf chunk");
+        Assert(CullerBuildPolicy.ShouldExpandSceneNode(2, CullerBuildPolicy.Depth2ExpandChildThreshold + 1), "depth 2 above threshold expands");
+        Assert(!CullerBuildPolicy.ShouldExpandSceneNode(3, CullerBuildPolicy.Depth3ExpandChildThreshold), "depth 3 at threshold stays leaf chunk");
+        Assert(CullerBuildPolicy.ShouldExpandSceneNode(3, CullerBuildPolicy.Depth3ExpandChildThreshold + 1), "depth 3 above threshold expands");
+        Assert(!CullerBuildPolicy.ShouldExpandSceneNode(4, 10000), "depth 4+ never expands");
+
+        // Raid-start build serialization between StaticLodCuller and ShadowCasterCuller
+        Assert(CullerBuildPolicy.ShouldDeferShadowBuild(true, false, 100f, 25f), "active StaticLod build always defers Shadow build");
+        Assert(CullerBuildPolicy.ShouldDeferShadowBuild(false, true, 10f, 25f), "pending StaticLod defers Shadow before force cap");
+        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, 25f, 25f), "force cap releases pending deferral");
+        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, false, 10f, 25f), "disabled/built StaticLod does not defer Shadow");
+        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, float.NaN, 25f), "NaN time fails open");
+
+        // Raid-scoped LODGroup[] cache TTL expiry
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(-1f, 10f), "unset cache is expired");
+        Assert(!CullerBuildPolicy.IsSharedCacheExpired(10f, 10f), "fresh cache at t=0 is valid");
+        Assert(!CullerBuildPolicy.IsSharedCacheExpired(10f, 29.9f), "cache within TTL is valid");
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(10f, 30f), "cache at TTL expires");
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(10f, 9f), "backward clock jump expires cache");
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(10f, float.NaN), "NaN clock expires cache");
+
+        // Regression guard: raid-start culler and menu-video code must never re-introduce
+        // un-yieldable global FindObjectsInactive.Include / FindObjectsOfType(..., true) scans.
+        string systemsDir = Path.Combine(FindRepoRoot(), "Client", "Systems");
+        foreach (string fileName in new[] { "RaidFixes.cs", "StaticLodCuller.cs", "ShadowCasterCuller.cs" })
+        {
+            string src = File.ReadAllText(Path.Combine(systemsDir, fileName));
+            Assert(!src.Contains("FindObjectsInactive.Include", StringComparison.Ordinal),
+                $"{fileName} must not call FindObjectsByType with FindObjectsInactive.Include");
+            Assert(!Regex.IsMatch(src, @"FindObjectsOfType\s*<[^>]+>\s*\([^)]*true"),
+                $"{fileName} must not call FindObjectsOfType(..., includeInactive: true)");
+        }
     }
 
     private static void TestNativeCpuFeatures()
@@ -1247,6 +1308,8 @@ internal static class Program
 
         // Culling & Shadows
         CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneGroup", "UpdateSwitchQueuesMT", 0);
+        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneGroup", "AllCrossGroups");
+        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.ScreenDistanceSwitcher", "AllSwitchers");
         CheckM(asmCSharp, "CullingManager", "Update", 0);
         CheckM(asmCSharp, "CullingManager", "ForceEnable", 1);
         CheckM(asmCSharp, "CullingObject", "SetAutocullVisibility", 1);
@@ -1303,6 +1366,9 @@ internal static class Program
         CheckM(asmCSharp, "DistortCameraFX", "AddRenderer", 1);
         CheckM(asmCSharp, "MuzzleLight", "Start", 0);
         CheckM(asmCSharp, "MuzzleLight", "OnShot", 0);
+        CheckF(asmCSharp, "EFT.UI.EnvironmentUI", "_currentEnvironment");
+        CheckF(asmCSharp, "EFT.UI.VideoEnvironmentUIRoot", "_videoPlayers");
+        CheckF(asmCSharp, "EFT.UI.VideoEnvironmentUIRoot", "_videoHolderGameObject");
 
         // MipStreamingFix
         CheckM(asmCSharp, "LevelSettings", "ApplySettings", 0);
@@ -1383,6 +1449,7 @@ internal static class Program
         CheckM(asmCSharp, "EFT.Vaulting.VaultingComponent", "DoVaultingTick", 0);
         CheckM(asmCSharp, "EFT.Vaulting.Models.ObstacleCalculatorModel", "CalculateMainObstacle", 1);
         CheckM(sptCustom, "SPT.Custom.Patches.MemoryCollectionPatch", "PatchPostfix", 1);
+        CheckF(asmCSharp, "EFT.UI.Screens.EftScreenManager", "_instance");
 
         // FrameAllocOpt
         CheckM(unityImgui, "UnityEngine.GUILayoutUtility", "Begin", 1);

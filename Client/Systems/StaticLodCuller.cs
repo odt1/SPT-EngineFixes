@@ -94,6 +94,7 @@ internal static class StaticLodCuller
     private static IEnumerator<bool>? _buildRoutine;
     private static bool _built;
     private static float _buildAt = -1f;
+    private static int _lastBuildStepFrame = -1;
 
     // Update()-sampled settings (protected against Camera.onPreCull temporary overrides).
     private static float _sampledShadowDistance;
@@ -152,6 +153,8 @@ internal static class StaticLodCuller
     public static int ManagedGroups => _groupCount;
     public static int CellCount => _cellCount;
     public static int ForcedGroups => _forcedCount;
+    public static bool IsBuilding => (_buildRoutine != null || _lastBuildStepFrame == Time.frameCount) && RuntimeGate.InRaid && IsFeatureEnabled();
+    public static bool IsPendingBuild => _initialized && RuntimeGate.InRaid && IsFeatureEnabled() && !_built;
 
     private static AccessTools.FieldRef<UnityEngine.Object, IntPtr>? BindCachedPtr()
     {
@@ -252,6 +255,13 @@ internal static class StaticLodCuller
     {
         if (!enabled || !IsFeatureEnabled())
         {
+            if (_buildRoutine != null)
+            {
+                _buildRoutine.Dispose();
+                _buildRoutine = null;
+                _buildAt = -1f;
+            }
+            CullerBuildCache.Clear();
             if (_forcedCount > 0)
                 UnforceAll();
             return;
@@ -266,6 +276,8 @@ internal static class StaticLodCuller
     {
         if (!_initialized)
             return;
+
+        CullerBuildCache.ExpireIfStale(Time.unscaledTime);
 
         // Audit P1 fix: always sample QualitySettings.shadowDistance and lodBias in Update(),
         // NEVER letting Camera.onPreCull temporary overrides (DERP / CameraLodBiasController) collapse them.
@@ -297,6 +309,7 @@ internal static class StaticLodCuller
 
         try
         {
+            _lastBuildStepFrame = Time.frameCount;
             if (!_buildRoutine.MoveNext())
             {
                 _buildRoutine.Dispose();
@@ -821,11 +834,13 @@ internal static class StaticLodCuller
     private static void ClearData()
     {
         UnforceAll();
+        CullerBuildCache.Clear();
 
         _buildRoutine?.Dispose();
         _buildRoutine = null;
         _built = false;
         _buildAt = -1f;
+        _lastBuildStepFrame = -1;
 
         _cellCount = 0;
         _cellCenters = Array.Empty<float>();
@@ -888,24 +903,32 @@ internal static class StaticLodCuller
                 excludedLayerMask |= 1 << layer;
         }
 
-        // Collect LODGroups controlled directly by ScreenDistanceSwitcher so we never interfere.
+        // Collect LODGroups controlled directly by ScreenDistanceSwitcher via EFT's static
+        // registry so we never interfere and never run a full inactive-object table scan.
         var excludedGroups = new HashSet<LODGroup>();
-        ScreenDistanceSwitcher[] switchers = UnityEngine.Object.FindObjectsByType<ScreenDistanceSwitcher>(
-            FindObjectsInactive.Include,
-            FindObjectsSortMode.None);
-        for (int i = 0; i < switchers.Length; i++)
+        List<ScreenDistanceSwitcher>? switchers = ScreenDistanceSwitcher.AllSwitchers;
+        if (switchers != null)
         {
-            ScreenDistanceSwitcher sw = switchers[i];
-            if (IsUnityAlive(sw) && IsUnityAlive(sw._controlLodGroup))
-                excludedGroups.Add(sw._controlLodGroup);
+            for (int i = 0; i < switchers.Count; i++)
+            {
+                ScreenDistanceSwitcher sw = switchers[i];
+                if (IsUnityAlive(sw) && IsUnityAlive(sw._controlLodGroup))
+                    excludedGroups.Add(sw._controlLodGroup);
+            }
         }
 
+        // Only active LODGroups are indexed below (!group.gameObject.activeInHierarchy is skipped),
+        // so FindObjectsInactive.Exclude is lossless and avoids walking inactive prefabs/pools.
+        LODGroup[] allGroups = UnityEngine.Object.FindObjectsByType<LODGroup>(
+            FindObjectsInactive.Exclude,
+            FindObjectsSortMode.None);
+
+        if (ShadowCasterCuller.NeedsSharedLodGroups())
+            CullerBuildCache.StoreLodGroups(allGroups, Time.unscaledTime);
+
+        // Give the native LODGroup scan its own frame before starting the 2 ms candidate slices.
         yield return true;
         startTick = Stopwatch.GetTimestamp();
-
-        LODGroup[] allGroups = UnityEngine.Object.FindObjectsByType<LODGroup>(
-            FindObjectsInactive.Include,
-            FindObjectsSortMode.None);
 
         var ancestorDynamicCache = new Dictionary<Transform, bool>(1024);
         var tempComponents = new List<Component>(16);
@@ -980,6 +1003,8 @@ internal static class StaticLodCuller
         yield return true;
 
         candidates.Sort((a, b) => a.CellKey.CompareTo(b.CellKey));
+
+        yield return true;
 
         int totalGroups = candidates.Count;
         if (totalGroups == 0)

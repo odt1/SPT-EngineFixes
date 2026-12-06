@@ -226,23 +226,37 @@ internal static class RaidFixes
     {
         try
         {
+            bool inspectedEnvironmentUi = false;
             if (MonoBehaviourSingleton<EnvironmentUI>.Instantiated)
             {
                 EnvironmentUI? envUi = MonoBehaviourSingleton<EnvironmentUI>.Instance;
                 if (envUi != null)
                 {
+                    inspectedEnvironmentUi = true;
+
                     VideoPlayer[] envPlayers = envUi.GetComponentsInChildren<VideoPlayer>(includeInactive: false);
                     for (int i = 0; i < envPlayers.Length; i++)
                         TryPauseMenuVideo(envPlayers[i]);
+
+                    // EnvironmentUI parents both _currentEnvironment and VideoEnvironmentUIRoot._videoHolderGameObject
+                    // under its own transform; scanning its tiny subtree avoids a ~165 ms full-object-table scan.
+                    VideoEnvironmentUIRoot[] envRoots = envUi.GetComponentsInChildren<VideoEnvironmentUIRoot>(includeInactive: true);
+                    for (int i = 0; i < envRoots.Length; i++)
+                        PauseVideoRootPlayers(envRoots[i]);
 
                     if (envUi._currentEnvironment is VideoEnvironmentUIRoot currentVideoRoot)
                         PauseVideoRootPlayers(currentVideoRoot);
                 }
             }
 
-            VideoEnvironmentUIRoot[] roots = UnityEngine.Object.FindObjectsOfType<VideoEnvironmentUIRoot>(includeInactive: true);
-            for (int i = 0; i < roots.Length; i++)
-                PauseVideoRootPlayers(roots[i]);
+            if (!inspectedEnvironmentUi)
+            {
+                VideoEnvironmentUIRoot[] activeRoots = UnityEngine.Object.FindObjectsByType<VideoEnvironmentUIRoot>(
+                    FindObjectsInactive.Exclude,
+                    FindObjectsSortMode.None);
+                for (int i = 0; i < activeRoots.Length; i++)
+                    PauseVideoRootPlayers(activeRoots[i]);
+            }
         }
         catch (Exception ex)
         {
