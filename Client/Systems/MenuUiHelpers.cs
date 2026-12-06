@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 
 namespace EngineFixes.Systems;
@@ -61,12 +63,63 @@ internal static class HexParse
     }
 }
 
+// Zero-allocation single-cast detection on Mono via MulticastDelegate.delegates field,
+// falling back cleanly to Delegate.GetInvocationList() on non-Mono runtimes (e.g., .NET 10 tests).
+internal static class MulticastDelegateHelper
+{
+    private static readonly Func<MulticastDelegate, Delegate[]?>? _getMonoDelegates = BuildMonoDelegatesGetter();
+
+    private static Func<MulticastDelegate, Delegate[]?>? BuildMonoDelegatesGetter()
+    {
+        try
+        {
+            var field = typeof(MulticastDelegate).GetField(
+                "delegates",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            if (field == null || field.FieldType != typeof(Delegate[]))
+                return null;
+
+            var dm = new DynamicMethod(
+                "EngineFixes_GetMulticastDelegates",
+                typeof(Delegate[]),
+                new[] { typeof(MulticastDelegate) },
+                typeof(MulticastDelegateHelper).Module,
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, field);
+            il.Emit(OpCodes.Ret);
+            return (Func<MulticastDelegate, Delegate[]?>)dm.CreateDelegate(typeof(Func<MulticastDelegate, Delegate[]?>));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // Returns null when `value` is a standard single-cast delegate (zero allocations on Mono).
+    // Otherwise returns the invocation list array (callers MUST NOT mutate the returned array).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Delegate[]? GetMulticastListOrNull(Delegate value)
+    {
+        var getter = _getMonoDelegates;
+        if (getter != null)
+        {
+            return value is MulticastDelegate md ? getter(md) : null;
+        }
+
+        var inv = value.GetInvocationList();
+        return inv.Length == 1 && ReferenceEquals(inv[0], value) ? null : inv;
+    }
+}
+
 // O(1) add/remove delegate list preserving exact C# multicast semantics:
 //   - FIFO invocation order matching registration order
-//   - duplicate single-cast subscriptions allowed; Remove removes the LAST matching occurrence (LIFO)
-//     (includes a fallback for partial removal of a combined multicast delegate; callers are expected
-//     to subscribe single-cast handlers as standard C# event listeners do)
-//   - thread-safe Add / Remove / Snapshot / SnapshotImmutable / Clear
+//   - multicast inputs are flattened into single-cast nodes on Add (zero alloc for single-cast on Mono)
+//   - duplicate subscriptions allowed; Remove removes the LAST matching single-cast or contiguous
+//     multicast subsequence (LIFO), matching Delegate.Combine / Delegate.Remove parity
+//   - thread-safe Add / TryAdd / Remove / TryRemove / TrySealAndSnapshot / Unseal / SealAndClear /
+//     Snapshot / SnapshotImmutable / Clear
 //   - Snapshot returns a fresh array copy; SnapshotImmutable caches an immutable array invalidated
 //     on any Add/Remove/Clear so repeated invocations without subscriber churn allocate zero bytes
 //   - array-backed doubly-linked list with free-slot reuse: zero per-subscribe/unsubscribe
@@ -88,6 +141,7 @@ internal sealed class FastDelegateList<TDelegate> where TDelegate : Delegate
     private readonly Dictionary<TDelegate, int> _single = new();
     private Dictionary<TDelegate, List<int>>? _dups;
     private TDelegate[]? _cachedSnapshot;
+    private bool _sealed;
     private int _head = -1;
     private int _tail = -1;
     private int _free = -1;
@@ -120,31 +174,17 @@ internal sealed class FastDelegateList<TDelegate> where TDelegate : Delegate
         if (value == null) return;
         lock (_sync)
         {
-            var idx = AllocSlot();
-            _nodes[idx].Value = value;
-            _nodes[idx].Prev = _tail;
-            _nodes[idx].Next = -1;
-            if (_tail >= 0) _nodes[_tail].Next = idx;
-            else _head = idx;
-            _tail = idx;
+            AddLocked(value);
+        }
+    }
 
-            if (!_single.TryGetValue(value, out var existing))
-            {
-                _single.Add(value, idx);
-            }
-            else if (existing != MultiSentinel)
-            {
-                _dups ??= new Dictionary<TDelegate, List<int>>();
-                _dups[value] = new List<int>(4) { existing, idx };
-                _single[value] = MultiSentinel;
-            }
-            else
-            {
-                _dups![value].Add(idx);
-            }
-
-            _count++;
-            _cachedSnapshot = null;
+    internal bool TryAdd(TDelegate? value)
+    {
+        lock (_sync)
+        {
+            if (_sealed) return false;
+            if (value != null) AddLocked(value);
+            return true;
         }
     }
 
@@ -154,62 +194,55 @@ internal sealed class FastDelegateList<TDelegate> where TDelegate : Delegate
         lock (_sync)
         {
             if (_count == 0) return false;
+            return RemoveLocked(value);
+        }
+    }
 
-            if (_single.TryGetValue(value, out var idx))
+    internal bool TryRemove(TDelegate? value, out bool removed)
+    {
+        lock (_sync)
+        {
+            if (_sealed)
             {
-                if (idx != MultiSentinel)
-                {
-                    _single.Remove(value);
-                    UnlinkAndFree(idx);
-                    _cachedSnapshot = null;
-                    return true;
-                }
-
-                var list = _dups![value];
-                var lastPos = list.Count - 1;
-                idx = list[lastPos];
-                list.RemoveAt(lastPos);
-                if (list.Count == 1)
-                {
-                    _single[value] = list[0];
-                    _dups.Remove(value);
-                }
-                else if (list.Count == 0)
-                {
-                    _single.Remove(value);
-                    _dups.Remove(value);
-                }
-
-                UnlinkAndFree(idx);
-                _cachedSnapshot = null;
-                return true;
+                removed = false;
+                return false;
             }
 
-            // Rare fallback: caller subscribed a multicast delegate (a + b) and removes a sub-part (b).
-            // Walk from tail to head so the last matching occurrence is trimmed just like Delegate.Remove.
-            for (var cur = _tail; cur >= 0; cur = _nodes[cur].Prev)
+            removed = value != null && _count > 0 && RemoveLocked(value);
+            return true;
+        }
+    }
+
+    internal bool TrySealAndSnapshot(out TDelegate[]? snapshot)
+    {
+        lock (_sync)
+        {
+            if (_sealed)
             {
-                var curVal = _nodes[cur].Value;
-                if (curVal == null) continue;
-                var updated = (TDelegate?)Delegate.Remove(curVal, value);
-                if (ReferenceEquals(updated, curVal)) continue;
-
-                RemoveFromIndex(curVal, cur);
-                if (updated == null)
-                {
-                    UnlinkAndFree(cur);
-                }
-                else
-                {
-                    _nodes[cur].Value = updated;
-                    InsertIntoIndexPreservingOrder(updated, cur);
-                }
-
-                _cachedSnapshot = null;
-                return true;
+                snapshot = null;
+                return false;
             }
 
-            return false;
+            _sealed = true;
+            snapshot = BuildSnapshotLocked();
+            return true;
+        }
+    }
+
+    internal void Unseal()
+    {
+        lock (_sync)
+        {
+            _sealed = false;
+        }
+    }
+
+    internal void SealAndClear()
+    {
+        lock (_sync)
+        {
+            _sealed = true;
+            ClearLocked();
         }
     }
 
@@ -239,19 +272,169 @@ internal sealed class FastDelegateList<TDelegate> where TDelegate : Delegate
     {
         lock (_sync)
         {
-            if (_used > 0)
-            {
-                Array.Clear(_nodes, 0, _used);
-            }
-            _single.Clear();
-            _dups?.Clear();
-            _cachedSnapshot = null;
-            _head = -1;
-            _tail = -1;
-            _free = -1;
-            _used = 0;
-            _count = 0;
+            ClearLocked();
         }
+    }
+
+    private void ClearLocked()
+    {
+        if (_used > 0)
+        {
+            Array.Clear(_nodes, 0, _used);
+        }
+        _single.Clear();
+        _dups?.Clear();
+        _cachedSnapshot = null;
+        _head = -1;
+        _tail = -1;
+        _free = -1;
+        _used = 0;
+        _count = 0;
+    }
+
+    private void AddLocked(TDelegate value)
+    {
+        var list = MulticastDelegateHelper.GetMulticastListOrNull(value);
+        if (list == null)
+        {
+            AddSingleLocked(value);
+            return;
+        }
+
+        for (var i = 0; i < list.Length; i++)
+        {
+            if (list[i] is TDelegate item)
+            {
+                AddSingleLocked(item);
+            }
+        }
+    }
+
+    private void AddSingleLocked(TDelegate value)
+    {
+        var idx = AllocSlot();
+        _nodes[idx].Value = value;
+        _nodes[idx].Prev = _tail;
+        _nodes[idx].Next = -1;
+        if (_tail >= 0) _nodes[_tail].Next = idx;
+        else _head = idx;
+        _tail = idx;
+
+        if (!_single.TryGetValue(value, out var existing))
+        {
+            _single.Add(value, idx);
+        }
+        else if (existing != MultiSentinel)
+        {
+            _dups ??= new Dictionary<TDelegate, List<int>>();
+            _dups[value] = new List<int>(4) { existing, idx };
+            _single[value] = MultiSentinel;
+        }
+        else
+        {
+            _dups![value].Add(idx);
+        }
+
+        _count++;
+        _cachedSnapshot = null;
+    }
+
+    private bool RemoveLocked(TDelegate value)
+    {
+        var list = MulticastDelegateHelper.GetMulticastListOrNull(value);
+        if (list == null)
+        {
+            return RemoveSingleLocked(value);
+        }
+
+        if (list.Length == 0)
+        {
+            return false;
+        }
+
+        if (list.Length == 1)
+        {
+            return list[0] is TDelegate single && RemoveSingleLocked(single);
+        }
+
+        var len = list.Length;
+        if (_count < len)
+        {
+            return false;
+        }
+
+        // MulticastDelegate.RemoveImpl semantics: remove the right-most contiguous
+        // subsequence matching `list[0..len-1]`.
+        var remainingFromStart = _count;
+        for (var endIdx = _tail; endIdx >= 0 && remainingFromStart >= len; endIdx = _nodes[endIdx].Prev, remainingFromStart--)
+        {
+            var cur = endIdx;
+            var j = len - 1;
+            while (j >= 0 && cur >= 0)
+            {
+                var curVal = _nodes[cur].Value;
+                if (curVal == null || !curVal.Equals(list[j]))
+                    break;
+                cur = _nodes[cur].Prev;
+                j--;
+            }
+
+            if (j < 0)
+            {
+                var removeIdx = endIdx;
+                for (var k = 0; k < len; k++)
+                {
+                    var prevIdx = _nodes[removeIdx].Prev;
+                    var remVal = _nodes[removeIdx].Value;
+                    if (remVal != null)
+                    {
+                        RemoveFromIndex(remVal, removeIdx);
+                    }
+                    UnlinkAndFree(removeIdx);
+                    removeIdx = prevIdx;
+                }
+
+                _cachedSnapshot = null;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool RemoveSingleLocked(TDelegate value)
+    {
+        if (!_single.TryGetValue(value, out var idx))
+        {
+            return false;
+        }
+
+        if (idx != MultiSentinel)
+        {
+            _single.Remove(value);
+            UnlinkAndFree(idx);
+            _cachedSnapshot = null;
+            return true;
+        }
+
+        var list = _dups![value];
+        var lastPos = list.Count - 1;
+        idx = list[lastPos];
+        list.RemoveAt(lastPos);
+        if (list.Count == 1)
+        {
+            _single[value] = list[0];
+            _dups.Remove(value);
+        }
+        else if (list.Count == 0)
+        {
+            _single.Remove(value);
+            _dups.Remove(value);
+        }
+
+        UnlinkAndFree(idx);
+        _cachedSnapshot = null;
+        return true;
     }
 
     private TDelegate[]? BuildSnapshotLocked()
@@ -334,52 +517,5 @@ internal sealed class FastDelegateList<TDelegate> where TDelegate : Delegate
             _single.Remove(key);
             _dups.Remove(key);
         }
-    }
-
-    private void InsertIntoIndexPreservingOrder(TDelegate key, int idx)
-    {
-        if (!_single.TryGetValue(key, out var existing))
-        {
-            _single.Add(key, idx);
-            return;
-        }
-
-        List<int> list;
-        if (existing != MultiSentinel)
-        {
-            _dups ??= new Dictionary<TDelegate, List<int>>();
-            list = new List<int>(4);
-            if (IsBefore(existing, idx))
-            {
-                list.Add(existing);
-                list.Add(idx);
-            }
-            else
-            {
-                list.Add(idx);
-                list.Add(existing);
-            }
-            _dups[key] = list;
-            _single[key] = MultiSentinel;
-            return;
-        }
-
-        list = _dups![key];
-        var insertAt = list.Count;
-        while (insertAt > 0 && IsBefore(idx, list[insertAt - 1]))
-        {
-            insertAt--;
-        }
-        list.Insert(insertAt, idx);
-    }
-
-    private bool IsBefore(int a, int b)
-    {
-        for (var cur = _head; cur >= 0; cur = _nodes[cur].Next)
-        {
-            if (cur == a) return true;
-            if (cur == b) return false;
-        }
-        return false;
     }
 }

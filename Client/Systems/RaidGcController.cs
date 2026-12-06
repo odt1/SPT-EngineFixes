@@ -160,6 +160,17 @@ internal static class RaidGcController
             else
             {
                 _externalEnabledUnchangedChecks = 0;
+                if (gcNow != _lastGcCount)
+                {
+                    long postGcBytes = GetManagedHeapBytes();
+                    _lastGcCount = gcNow;
+                    _raidBaselineBytes = postGcBytes;
+                    _invBaselineBytes = postGcBytes;
+                    if (!_inInventoryScreen)
+                        ResetInventoryCycleState();
+                    else
+                        _inventoryCycleInProgress = false;
+                }
             }
 
             if (GarbageCollector.GCMode != GarbageCollector.Mode.Disabled)
@@ -421,6 +432,12 @@ internal static class RaidGcController
                 return;
             }
 
+            if (_visitSlicesRun == 0
+                && !RaidGcMath.ShouldResumeInventoryCycle(now, _lastSliceTime, Settings.InventoryGcCooldownSec.Value))
+            {
+                return;
+            }
+
             if (!RaidGcMath.ShouldStepInventoryContinuation(
                 _inventoryCycleInProgress,
                 _inInventoryScreen,
@@ -571,7 +588,18 @@ internal static class RaidGcController
 
             if (!shouldRun)
             {
-                _inInventoryScreen = false;
+                if (resuming)
+                {
+                    // Stay attached to the open Inventory visit so Tick() resumes continuation
+                    // slices once the 5 s resume cooldown elapses, while still skipping the
+                    // opening slice during rapid Tab mashing.
+                    _inInventoryScreen = true;
+                    _visitSlicesRun = 0;
+                }
+                else
+                {
+                    _inInventoryScreen = false;
+                }
                 InventorySlicesSkipped++;
                 return false;
             }

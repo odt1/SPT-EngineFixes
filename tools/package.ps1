@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 <#
 .SYNOPSIS
     Builds ODT-EngineFixes in Release, runs offline verification tests, and packages dist/ODT-EngineFixes-<Version>.zip.
@@ -33,7 +34,8 @@ if ($RebuildNative -or -not (Test-Path $NativeDll)) {
     $bash = $bashCandidates | Select-Object -First 1
     if (-not $bash) { throw "Git Bash not found; install Git for Windows or build Native/EngineFixesNative.dll manually." }
 
-    $nativeDirUnix = ($RepoRoot -replace '\\', '/' -replace '^([A-Za-z]):', { '/' + $_.Groups[1].Value.ToLower() }) + '/Native'
+    $nativeDir = (Join-Path $RepoRoot 'Native') -replace '\\', '/'
+    $nativeDirUnix = [regex]::Replace($nativeDir, '^([A-Za-z]):', { param($m) '/' + $m.Groups[1].Value.ToLowerInvariant() })
     $script = @"
 export PATH="/c/msys64/ucrt64/bin:`$PATH"
 cd "$nativeDirUnix"
