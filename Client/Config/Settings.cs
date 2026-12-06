@@ -264,10 +264,10 @@ internal static class Settings
             45, new AcceptableValueRange<float>(10f, 400f));
 
         DistantShadowSunDeg = BindAdvanced(config, SectionCulling,
-            "Distant shadow redraw sun movement (degrees)", 1.0f,
+            "Distant shadow redraw sun movement (degrees)", 2.0f,
             "How many degrees the sun must move across the sky before paused distant horizon shadows refresh. Only used when Pause distant terrain shadow redraws is ON.\n"
             + "Impact: CPU + GPU (higher = fewer rebuilds; lower = smoother long-range shadow movement at sunrise/sunset).\n"
-            + "Safety: High. Default: 1.0 deg. Recommended: Leave at 1.0 deg.",
+            + "Safety: High. Default: 2.0 deg. Recommended: Leave at 2.0 deg.",
             40, new AcceptableValueRange<float>(0.1f, 5.0f));
 
         // =====================================================================

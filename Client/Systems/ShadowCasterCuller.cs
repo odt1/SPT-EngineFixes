@@ -1116,7 +1116,7 @@ internal static class ShadowCasterCuller
 
     /// <summary>
     /// Pauses restarting DistantShadow's 68k-object depth render pass after warmup until the sun
-    /// direction shifts &gt;= DistantShadowSunDeg (default 1.0 deg) or the player camera moves
+    /// direction shifts &gt;= DistantShadowSunDeg (default 2.0 deg) or the player camera moves
     /// &gt;= DistantShadowMoveMeters (default 120 m) from where the active shadowmap was centered,
     /// while keeping the shadow-mask compute buffer and blend timer running to completion.
     /// </summary>

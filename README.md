@@ -59,7 +59,7 @@ Skips wasted work on off-screen, hidden, and out-of-range props, lights, and sha
 - **Speed up visibility and light range checks**: Rewrites the internal visibility manager to process only objects whose state actually changed and spreads distant light range checks cleanly across frames.
 - **Speed up map light and lamp updates**: Replaces slow per-frame scanning of every map light and breakable lamp with compact fast lists that skip unchanged lights.
 - **Skip out-of-range hidden shadow meshes**: Disables invisible shadow-only helper meshes while outside your Shadows Visibility distance (or on unused layers) and re-enables them smoothly before you get close, plus an optional tiny shadow-helper cutoff (default `0.5 m`; set `0` for 100% vanilla clutter shadows).
-- **Pause distant terrain shadow redraws when still**: Pauses the continuous ~68,000-object 4K distant horizon shadow rebuild loop once warmup completes until you move far enough (default `120 m`) or the sun moves enough (default `1.0 deg`).
+- **Pause distant terrain shadow redraws when still**: Pauses the continuous ~68,000-object 4K distant horizon shadow rebuild loop once warmup completes until you move far enough (default `120 m`) or the sun moves enough (default `2.0 deg`).
 
 ### 3. Graphics, Textures, and Raid Fixes (CPU + GPU + VRAM)
 

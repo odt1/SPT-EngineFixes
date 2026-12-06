@@ -21,9 +21,9 @@ internal static class ShadowCullMath
     public const float LocalOnlyHideDistance = LocalOnlyKeepDistance + HysteresisBand;
 
     // DistantShadow idle gate defaults and safe lower bounds: pause restarting the 68k-object depth
-    // pass once warmup completes until the sun moves >= 1.0 deg or the player camera moves >= 120 m
+    // pass once warmup completes until the sun moves >= 2.0 deg or the player camera moves >= 120 m
     // (inside the 1000 m x 1000 m DistantShadow map).
-    public const float DefaultDistantSunDeltaDeg = 1.0f;
+    public const float DefaultDistantSunDeltaDeg = 2.0f;
     public const float DefaultDistantCamMoveMeters = 120f;
     public const float MinDistantSunDeltaDeg = 0.1f;
     public const float MinDistantCamMoveMeters = 10f;
