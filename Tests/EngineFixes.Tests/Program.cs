@@ -4,10 +4,17 @@ using System.IO;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using EngineFixes.Systems;
+#if HAS_MONOMOD
+using Cecil = Mono.Cecil;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
+#endif
 
 namespace EngineFixes.Tests;
 
@@ -84,6 +91,7 @@ internal static class Program
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
         Run("MipStreamingMath budget, upscaler bias, decal mip & bounds", TestMipStreamingMath);
+        Run("MipStreamingFix IL manipulators preserve async MoveNext catch-leave & lazy hooks", TestMipStreamingIlManipulators);
         Run("Native CPUID & OSXSAVE feature detection", TestNativeCpuFeatures);
         Run("Native PatchBytesSafe multi-threaded stress (250 cycles)", TestNativePatchBytesSafeStress);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
@@ -1351,4 +1359,183 @@ internal static class Program
         Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: false, isAlive: true), "null player / Headless unpins (3)");
         Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: false, isAlive: false), "null player / Headless unpins (4)");
     }
+
+    private static float SampleVanillaIncreaseBudget() => 1024f;
+    private static void SampleVanillaRestoreBudget() { }
+    private static float SampleHookIncreaseBudget() => 4096f;
+    private static void SampleHookRestoreBudget() { }
+    private static CancellationTokenSource SampleCtsFactory() => new();
+
+    private static async Task<int> SampleAsyncRenderModel(bool fail)
+    {
+        float budget = SampleVanillaIncreaseBudget();
+        await Task.Yield();
+        if (fail)
+            throw new NullReferenceException("missing PreviewPivot");
+        SampleVanillaRestoreBudget();
+        return (int)budget;
+    }
+
+    private static void TestMipStreamingIlManipulators()
+    {
+        string repoRoot = FindRepoRoot();
+        string systemsDir = Path.Combine(repoRoot, "Client", "Systems");
+
+        // 1. Source guard: never use Harmony transpilers (HarmonyX 2.9.0.0 ILManipulator.WriteTo
+        //    corrupts catch-block `leave ret` into `leave HandlerEnd` on async MoveNext methods).
+        foreach (string csFile in Directory.GetFiles(systemsDir, "*.cs"))
+        {
+            string src = File.ReadAllText(csFile);
+            Assert(!Regex.IsMatch(src, @"\btranspiler\s*:"),
+                $"Harmony transpiler: found in {Path.GetFileName(csFile)}; use MonoMod ilmanipulator: instead");
+        }
+
+        // 2. Source guard: MipStreamingFix.Init must defer active ItemIconCreator / TextureQuadTree
+        //    patches to EnsureActivePatchesInstalled so MIP Streaming: OFF installs stay untouched.
+        string mipSrc = File.ReadAllText(Path.Combine(systemsDir, "MipStreamingFix.cs"));
+        Match initMatch = Regex.Match(mipSrc, @"public static void Init\([\s\S]*?\n    \}");
+        Assert(initMatch.Success, "Could not locate MipStreamingFix.Init");
+        Assert(!initMatch.Value.Contains("typeof(ItemIconCreator)"), "MipStreamingFix.Init must not eagerly patch ItemIconCreator");
+        Assert(!initMatch.Value.Contains("typeof(TextureQuadTree)"), "MipStreamingFix.Init must not eagerly patch TextureQuadTree");
+        Assert(!initMatch.Value.Contains("typeof(IconCreatorGraphicsSettings)"), "MipStreamingFix.Init must not eagerly patch IconCreatorGraphicsSettings");
+        Assert(mipSrc.Contains("EnsureActivePatchesInstalled"), "MipStreamingFix must use lazy EnsureActivePatchesInstalled");
+
+#if HAS_MONOMOD
+        // 3. Verify MipStreamingIlPatcher on a real compiled async Task<int> state machine MoveNext
+        string selfDll = typeof(Program).Assembly.Location;
+        Assert(File.Exists(selfDll), "EngineFixes.Tests assembly path missing");
+        using (Cecil.AssemblyDefinition selfAsm = Cecil.AssemblyDefinition.ReadAssembly(selfDll))
+        {
+            MethodInfo sampleAsync = typeof(Program).GetMethod(nameof(SampleAsyncRenderModel), BindingFlags.Static | BindingFlags.NonPublic)!;
+            Type smType = sampleAsync.GetCustomAttribute<AsyncStateMachineAttribute>()!.StateMachineType;
+            Cecil.TypeDefinition? progDef = selfAsm.MainModule.GetType(typeof(Program).FullName);
+            Assert(progDef != null, "Program Cecil type not found");
+            Cecil.TypeDefinition? smDef = null;
+            foreach (Cecil.TypeDefinition nt in progDef!.NestedTypes)
+            {
+                if (nt.Name == smType.Name) { smDef = nt; break; }
+            }
+            Assert(smDef != null, "SampleAsyncRenderModel state machine Cecil type not found");
+            Cecil.MethodDefinition? moveNextDef = null;
+            foreach (Cecil.MethodDefinition md in smDef!.Methods)
+            {
+                if (md.Name == "MoveNext") { moveNextDef = md; break; }
+            }
+            Assert(moveNextDef != null, "SampleAsyncRenderModel MoveNext not found");
+
+            MethodInfo miInc = typeof(Program).GetMethod(nameof(SampleVanillaIncreaseBudget), BindingFlags.Static | BindingFlags.NonPublic)!;
+            MethodInfo miRes = typeof(Program).GetMethod(nameof(SampleVanillaRestoreBudget), BindingFlags.Static | BindingFlags.NonPublic)!;
+            MethodInfo hookInc = typeof(Program).GetMethod(nameof(SampleHookIncreaseBudget), BindingFlags.Static | BindingFlags.NonPublic)!;
+            MethodInfo hookRes = typeof(Program).GetMethod(nameof(SampleHookRestoreBudget), BindingFlags.Static | BindingFlags.NonPublic)!;
+
+            int replaced = 0;
+            using (ILContext ctx = new(moveNextDef!))
+            {
+                ctx.Invoke(il =>
+                {
+                    replaced = MipStreamingIlPatcher.ReplaceStaticCalls(il, miInc, hookInc, miRes, hookRes);
+                });
+            }
+
+            Assert(replaced == 2, $"Expected 2 replaced calls in SampleAsyncRenderModel.MoveNext, got {replaced}");
+            AssertAsyncMoveNextCatchLeavePreserved(moveNextDef!, "SampleAsyncRenderModel.MoveNext");
+        }
+
+        // 4. Verify MipStreamingIlPatcher directly against EFT's real ItemIconCreator/CG_RenderModel::MoveNext
+        //    and TextureQuadTree..ctor() in Assembly-CSharp.dll when SPT is installed.
+        string sptPath = Environment.GetEnvironmentVariable("SPT_PATH") ?? @"C:\Games\SPT";
+        string asmCSharpPath = Path.Combine(sptPath, "EscapeFromTarkov_Data", "Managed", "Assembly-CSharp.dll");
+        if (File.Exists(asmCSharpPath))
+        {
+            using Cecil.AssemblyDefinition gameAsm = Cecil.AssemblyDefinition.ReadAssembly(asmCSharpPath);
+            Cecil.TypeDefinition? iconCreator = gameAsm.MainModule.GetType("ItemIconCreator");
+            Assert(iconCreator != null, "ItemIconCreator not found in Assembly-CSharp.dll");
+
+            Cecil.TypeDefinition? renderSm = null;
+            foreach (Cecil.TypeDefinition nt in iconCreator!.NestedTypes)
+            {
+                if (nt.Name.Contains("RenderModel", StringComparison.Ordinal)) { renderSm = nt; break; }
+            }
+            Assert(renderSm != null, "ItemIconCreator RenderModel state machine not found");
+
+            Cecil.MethodDefinition? gameMoveNext = null;
+            foreach (Cecil.MethodDefinition md in renderSm!.Methods)
+            {
+                if (md.Name == "MoveNext") { gameMoveNext = md; break; }
+            }
+            Assert(gameMoveNext != null, "ItemIconCreator RenderModel MoveNext not found");
+
+            MethodInfo hookInc = typeof(Program).GetMethod(nameof(SampleHookIncreaseBudget), BindingFlags.Static | BindingFlags.NonPublic)!;
+            MethodInfo hookRes = typeof(Program).GetMethod(nameof(SampleHookRestoreBudget), BindingFlags.Static | BindingFlags.NonPublic)!;
+
+            int gameReplaced = 0;
+            using (ILContext ctx = new(gameMoveNext!))
+            {
+                ctx.Invoke(il =>
+                {
+                    gameReplaced = MipStreamingIlPatcher.ReplaceParameterlessStaticCalls(
+                        il,
+                        "EFT.Settings.Graphics.GraphicsSettingsController",
+                        "IncreaseMemoryBudgetForIcon",
+                        hookInc,
+                        "EFT.Settings.Graphics.GraphicsSettingsController",
+                        "RestoreMemoryBudget",
+                        hookRes);
+                });
+            }
+
+            Assert(gameReplaced == 2, $"Expected 2 replaced calls in ItemIconCreator.RenderModel.MoveNext, got {gameReplaced}");
+            AssertAsyncMoveNextCatchLeavePreserved(gameMoveNext!, "ItemIconCreator.RenderModel.MoveNext");
+
+            Cecil.TypeDefinition? quadTree = gameAsm.MainModule.GetType("TextureQuadTree");
+            Assert(quadTree != null, "TextureQuadTree not found in Assembly-CSharp.dll");
+            Cecil.MethodDefinition? qtCtor = null;
+            foreach (Cecil.MethodDefinition md in quadTree!.Methods)
+            {
+                if (md.Name == ".ctor" && md.Parameters.Count == 0) { qtCtor = md; break; }
+            }
+            Assert(qtCtor != null, "TextureQuadTree..ctor() not found");
+
+            ConstructorInfo ctsCtor = typeof(CancellationTokenSource).GetConstructor(Type.EmptyTypes)!;
+            MethodInfo ctsFactory = typeof(Program).GetMethod(nameof(SampleCtsFactory), BindingFlags.Static | BindingFlags.NonPublic)!;
+            int ctorReplaced = 0;
+            using (ILContext ctx = new(qtCtor!))
+            {
+                ctx.Invoke(il =>
+                {
+                    ctorReplaced = MipStreamingIlPatcher.ReplaceNewobjWithStaticCall(il, ctsCtor, ctsFactory);
+                });
+            }
+
+            Assert(ctorReplaced == 1, $"Expected 1 replaced newobj in TextureQuadTree..ctor(), got {ctorReplaced}");
+            Console.WriteLine("       Verified ILContext manipulators against synthetic async MoveNext + live Assembly-CSharp.dll (RenderModel.MoveNext catch->ret preserved, TextureQuadTree..ctor swapped)");
+        }
+        else
+        {
+            Console.WriteLine("       [SKIP] Live Assembly-CSharp.dll ILContext verification (SPT Managed dir not found)");
+        }
+#else
+        Console.WriteLine("       [SKIP] MonoMod ILContext tests (BepInEx/core Mono.Cecil/MonoMod.Utils not found)");
+#endif
+    }
+
+#if HAS_MONOMOD
+    private static void AssertAsyncMoveNextCatchLeavePreserved(Cecil.MethodDefinition moveNext, string label)
+    {
+        Assert(moveNext.Body.ExceptionHandlers.Count == 1, $"{label}: expected 1 exception handler, got {moveNext.Body.ExceptionHandlers.Count}");
+        ExceptionHandler eh = moveNext.Body.ExceptionHandlers[0];
+        Assert(eh.HandlerType == ExceptionHandlerType.Catch, $"{label}: expected Catch handler");
+        Assert(eh.HandlerEnd != null && eh.HandlerEnd.Previous != null, $"{label}: missing HandlerEnd/Previous");
+
+        Instruction catchLeave = eh.HandlerEnd!.Previous!;
+        Assert(catchLeave.OpCode == OpCodes.Leave || catchLeave.OpCode == OpCodes.Leave_S,
+            $"{label}: expected catch exit to be Leave/Leave_S, got {catchLeave.OpCode}");
+        Instruction? target = catchLeave.Operand as Instruction;
+        Assert(target != null, $"{label}: catch exit Leave has null target");
+        Assert(!ReferenceEquals(target, eh.HandlerEnd),
+            $"{label}: catch exit Leave was corrupted to fall through into HandlerEnd (SetResult)!");
+        Assert(target!.OpCode == OpCodes.Ret,
+            $"{label}: expected catch exit Leave to target Ret, got {target.OpCode}");
+    }
+#endif
 }

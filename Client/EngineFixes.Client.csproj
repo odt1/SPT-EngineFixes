@@ -11,6 +11,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Reference Include="$(SptRoot)BepInEx\core\Mono.Cecil.dll" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\core\MonoMod.Utils.dll" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="..\Native\EngineFixesNative.dll" CopyToOutputDirectory="PreserveNewest" Link="EngineFixesNative.dll" Condition="Exists('..\Native\EngineFixesNative.dll')" />
   </ItemGroup>
 </Project>

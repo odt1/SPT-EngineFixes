@@ -20,6 +20,16 @@
     <Compile Include="..\..\Client\Systems\MipStreamingMath.cs" Link="Shared\MipStreamingMath.cs" />
   </ItemGroup>
 
+  <PropertyGroup Condition="Exists('$(SptRoot)BepInEx\core\Mono.Cecil.dll') and Exists('$(SptRoot)BepInEx\core\MonoMod.Utils.dll')">
+    <DefineConstants>$(DefineConstants);HAS_MONOMOD</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="Exists('$(SptRoot)BepInEx\core\Mono.Cecil.dll') and Exists('$(SptRoot)BepInEx\core\MonoMod.Utils.dll')">
+    <Reference Include="$(SptRoot)BepInEx\core\Mono.Cecil.dll" />
+    <Reference Include="$(SptRoot)BepInEx\core\MonoMod.Utils.dll" />
+    <Compile Include="..\..\Client\Systems\MipStreamingIlPatcher.cs" Link="Shared\MipStreamingIlPatcher.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <None Include="..\..\Native\EngineFixesNative.dll" CopyToOutputDirectory="PreserveNewest" Link="EngineFixesNative.dll" Condition="Exists('..\..\Native\EngineFixesNative.dll')" />
   </ItemGroup>
