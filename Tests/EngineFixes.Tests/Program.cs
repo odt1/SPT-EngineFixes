@@ -489,8 +489,9 @@ internal static class Program
             int stop = 0;
             int torn = 0;
             long calls = 0;
-            var workers = new Thread[4];
-            for (int w = 0; w < workers.Length; w++)
+            long heapOps = 0;
+            var workers = new Thread[5];
+            for (int w = 0; w < 4; w++)
             {
                 workers[w] = new Thread(() =>
                 {
@@ -507,6 +508,22 @@ internal static class Program
                 workers[w].Start();
             }
 
+            // Dedicated heap-contention worker: continuously acquires/releases the Windows process
+            // heap lock while PatchBytesSafe suspends sibling threads (guards against Toolhelp32
+            // snapshot-while-suspended heap-lock deadlocks).
+            workers[4] = new Thread(() =>
+            {
+                long local = 0;
+                while (Volatile.Read(ref stop) == 0)
+                {
+                    IntPtr mem = Marshal.AllocHGlobal(64 + (int)(local & 255));
+                    Marshal.FreeHGlobal(mem);
+                    local++;
+                }
+                Interlocked.Add(ref heapOps, local);
+            });
+            workers[4].Start();
+
             fixed (byte* pA = codeA)
             fixed (byte* pB = codeB)
             {
@@ -521,7 +538,7 @@ internal static class Program
             Volatile.Write(ref stop, 1);
             foreach (var t in workers) t.Join();
 
-            Console.WriteLine($"       250 stop-the-world patches across {calls:N0} concurrent calls -> torn={torn}");
+            Console.WriteLine($"       250 stop-the-world patches across {calls:N0} concurrent calls + {heapOps:N0} heap ops -> torn={torn}");
             Assert(torn == 0, $"detected {torn} torn reads");
         }
         finally

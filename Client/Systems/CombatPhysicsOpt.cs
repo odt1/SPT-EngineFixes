@@ -129,27 +129,31 @@ internal static class CombatPhysicsOpt
                     new[] { typeof(Vector3), typeof(Vector3) }),
                 nameof(ColliderExtrusionRefreshNeighboursPrefix));
 
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(
-                    typeof(Shell),
-                    nameof(Shell.ActivatePhysics),
-                    new[] { typeof(Vector3), typeof(Vector3), typeof(Vector3), typeof(Vector3) }),
-                nameof(ShellActivatePhysicsPrefix));
+            int hookCount = 2;
+            if (!RuntimeGate.IsHeadless)
+            {
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(
+                        typeof(Shell),
+                        nameof(Shell.ActivatePhysics),
+                        new[] { typeof(Vector3), typeof(Vector3), typeof(Vector3), typeof(Vector3) }),
+                    nameof(ShellActivatePhysicsPrefix));
 
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(typeof(LaserBeam), nameof(LaserBeam.LateUpdate), Type.EmptyTypes),
-                nameof(LaserBeamLateUpdatePrefix));
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(typeof(LaserBeam), nameof(LaserBeam.LateUpdate), Type.EmptyTypes),
+                    nameof(LaserBeamLateUpdatePrefix));
+                hookCount += 2;
+            }
 
-            int hookCount = 4;
             if (!RuntimeGate.IsFikaInstalled && !RuntimeGate.IsHeadless)
             {
                 PatchPrefix(
                     harmony,
                     AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.SnapToSurface), Type.EmptyTypes),
                     nameof(VehicleSnapToSurfacePrefix));
-                hookCount = 5;
+                hookCount++;
             }
             else if (Settings.DetailedPatchLogging.Value)
             {

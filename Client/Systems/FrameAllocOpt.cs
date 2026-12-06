@@ -160,7 +160,8 @@ internal static class FrameAllocOpt
         _log = log;
 
         EnableTlsBufferReuse(harmony);
-        EnableEmptyGuiLayoutReuse(harmony);
+        if (!RuntimeGate.IsHeadless)
+            EnableEmptyGuiLayoutReuse(harmony);
         if (!RuntimeGate.IsHeadless)
             EnableCloudCommandBufferCache(harmony);
         EnableWeaponUnderbarrelFastPath(harmony);

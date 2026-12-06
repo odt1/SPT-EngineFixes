@@ -65,6 +65,7 @@ public sealed class Plugin : BaseUnityPlugin
         bool fikaInstalled = Chainloader.PluginInfos.ContainsKey(FikaCoreGuid)
             || Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid);
         bool isHeadless = Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid)
+            || Application.isBatchMode
             || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null;
         RuntimeGate.SetEnvironment(fikaInstalled, isHeadless);
 
@@ -82,12 +83,17 @@ public sealed class Plugin : BaseUnityPlugin
         // Lifecycle hooks for raid/hideout transitions
         PatchLifecycle(_harmony);
 
-        // Native runtime patches (all stop-the-world via EngineFixesPatchBytesSafe)
+        // Native runtime patches (all stop-the-world via EngineFixesPatchBytesSafe).
+        // Pure-GPU native patches (LOD loop, shaders, lights, mip streaming) stay dormant on Headless;
+        // Mono, core non-GPU loops (Nav/SMB/NotifyInvisible), UI RectTransform, and JobWait remain active.
         MonoRuntimePatches.Init(Logger);
         UnityLoopPatches.Init(Logger);
-        UnityLodLoopV2Patch.Init(Logger);
-        UnityShaderPatches.Init(Logger);
-        UnityLightPatches.Init(Logger);
+        if (!isHeadless)
+        {
+            UnityLodLoopV2Patch.Init(Logger);
+            UnityShaderPatches.Init(Logger);
+            UnityLightPatches.Init(Logger);
+        }
         UnityUiPatches.Init(Logger);
         UnityJobWaitPatch.Init(Logger);
         if (!isHeadless)
@@ -181,6 +187,9 @@ public sealed class Plugin : BaseUnityPlugin
             return;
 
         const string reason = "disabled: headless mode";
+        RuntimeGate.MarkUnavailable(Settings.FastUnityLodLoopV2, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastUnityShaderProps, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
         RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
         RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);
@@ -194,6 +203,13 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.CacheCloudCommandBuffers, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseRaidGc, reason);
         RuntimeGate.MarkUnavailable(Settings.CoordinateInventoryGc, reason);
+        RuntimeGate.MarkUnavailable(Settings.ReuseEmptyGuiLayout, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastWishlistEvents, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastHandbookLookup, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastFilterPanel, reason);
+        RuntimeGate.MarkUnavailable(Settings.TrimTradingItemViewRebuilds, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastCompoundExtraSize, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastUiBindableEvents, reason);
     }
 
     private void PatchLifecycle(Harmony harmony)
@@ -346,9 +362,12 @@ public sealed class Plugin : BaseUnityPlugin
 
         MonoRuntimePatches.Apply(Logger);
         UnityLoopPatches.Apply(Logger);
-        UnityLodLoopV2Patch.Apply(Logger);
-        UnityShaderPatches.Apply(Logger);
-        UnityLightPatches.Apply(Logger);
+        if (!RuntimeGate.IsHeadless)
+        {
+            UnityLodLoopV2Patch.Apply(Logger);
+            UnityShaderPatches.Apply(Logger);
+            UnityLightPatches.Apply(Logger);
+        }
         UnityUiPatches.Apply(Logger);
         UnityJobWaitPatch.Apply(Logger);
         if (!RuntimeGate.IsHeadless)
@@ -495,9 +514,12 @@ public sealed class Plugin : BaseUnityPlugin
                 UnityMipStreamingPatch.Shutdown(Logger);
             UnityJobWaitPatch.Shutdown(Logger);
             UnityUiPatches.Shutdown(Logger);
-            UnityLightPatches.Shutdown(Logger);
-            UnityShaderPatches.Shutdown(Logger);
-            UnityLodLoopV2Patch.Shutdown(Logger);
+            if (!RuntimeGate.IsHeadless)
+            {
+                UnityLightPatches.Shutdown(Logger);
+                UnityShaderPatches.Shutdown(Logger);
+                UnityLodLoopV2Patch.Shutdown(Logger);
+            }
             UnityLoopPatches.Shutdown(Logger);
             MonoRuntimePatches.Shutdown(Logger);
 

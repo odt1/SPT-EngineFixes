@@ -393,12 +393,15 @@ internal static class MenuUiOpt
 
         EnableMongoIdFastPath(harmony);
         EnableItemDeserializerFastPath(harmony);
-        EnableWishlistEventsFastPath(harmony);
-        EnableHandbookLookupFastPath(harmony);
-        EnableFilterPanelFastPath(harmony);
-        EnableTradingUiTrimFastPath(harmony);
-        EnableCompoundExtraSizeFastPath(harmony);
-        EnableUiBindableEventsFastPath(harmony);
+        if (!RuntimeGate.IsHeadless)
+        {
+            EnableWishlistEventsFastPath(harmony);
+            EnableHandbookLookupFastPath(harmony);
+            EnableFilterPanelFastPath(harmony);
+            EnableTradingUiTrimFastPath(harmony);
+            EnableCompoundExtraSizeFastPath(harmony);
+            EnableUiBindableEventsFastPath(harmony);
+        }
 
         _initialized = true;
     }

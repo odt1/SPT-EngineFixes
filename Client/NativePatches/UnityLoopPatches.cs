@@ -262,29 +262,33 @@ internal static class UnityLoopPatches
         public readonly byte[] Original;
         public readonly byte[]? InlineReplacement;
         public readonly Func<(string CaveName, byte[] Code, (int Offset, long Rva)[] Slots)>? CaveFactory;
+        public readonly bool SkipOnHeadless;
 
         public NativePatchEngine.BytePatch? Patch;
         public IntPtr CaveAddress;
         public bool Failed;
 
-        public LoopPatchSlot(string name, long rva, byte[] original, byte[] inlineReplacement)
+        public LoopPatchSlot(string name, long rva, byte[] original, byte[] inlineReplacement, bool skipOnHeadless = false)
         {
             Name = name;
             Rva = rva;
             Original = original;
             InlineReplacement = inlineReplacement;
+            SkipOnHeadless = skipOnHeadless;
         }
 
         public LoopPatchSlot(
             string name,
             long rva,
             byte[] original,
-            Func<(string CaveName, byte[] Code, (int Offset, long Rva)[] Slots)> caveFactory)
+            Func<(string CaveName, byte[] Code, (int Offset, long Rva)[] Slots)> caveFactory,
+            bool skipOnHeadless = false)
         {
             Name = name;
             Rva = rva;
             Original = original;
             CaveFactory = caveFactory;
+            SkipOnHeadless = skipOnHeadless;
         }
 
         public void Sync(IntPtr unityBase, bool enable, ManualLogSource log)
@@ -375,14 +379,15 @@ internal static class UnityLoopPatches
         new("Unity.VisibilityScan", VisibilityScanRva, VisibilityScanOriginal, () =>
             NativeBridge.HasAvx2
                 ? ("Unity.VisibilityScan.AVX2", VisibilityScanAvx2, new[] { (VisibilityScanAvx2ExitSlot, VisibilityScanExitRva) })
-                : ("Unity.VisibilityScan.SSE2", VisibilityScanSse2, new[] { (VisibilityScanSse2ExitSlot, VisibilityScanExitRva) })),
+                : ("Unity.VisibilityScan.SSE2", VisibilityScanSse2, new[] { (VisibilityScanSse2ExitSlot, VisibilityScanExitRva) }),
+            skipOnHeadless: true),
         new("Unity.NavObsLoop", NavObsLoopRva, NavObsLoopOriginal, () =>
             ("Unity.NavObsLoop", NavObsLoopRoutine, NavObsLoopSlots)),
         new("Unity.NavVelocity", NavVelocityRva, NavVelocityOriginal, () =>
             ("Unity.NavVelocity", NavVelocityRoutine, NavVelocitySlots)),
         new("Unity.NavCrowd", NavCrowdRva, NavCrowdOriginal, () =>
             ("Unity.NavCrowd", NavCrowdRoutine, NavCrowdSlots)),
-        new("Unity.LightCount", LightCountRva, LightCountOriginal, LightCountReplacement),
+        new("Unity.LightCount", LightCountRva, LightCountOriginal, LightCountReplacement, skipOnHeadless: true),
         new("Unity.IsStateMachineBehaviour", IsSmbRva, IsSmbOriginal, IsSmbReplacement),
         new("Unity.NotifyInvisible", NotifyInvisibleRva, NotifyInvisibleOriginal, () =>
             NativeBridge.HasAvx2
@@ -414,13 +419,16 @@ internal static class UnityLoopPatches
 
         IntPtr unityBase = BuildVerifier.UnityPlayerBase;
         bool want = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastUnityCoreLoops);
+        bool isHeadless = RuntimeGate.IsHeadless;
 
-        for (int i = 0; i < Slots.Length; i++)
-            Slots[i].Sync(unityBase, want, log);
-
+        int eligible = 0;
         int applied = 0;
         for (int i = 0; i < Slots.Length; i++)
         {
+            if (isHeadless && Slots[i].SkipOnHeadless)
+                continue;
+            eligible++;
+            Slots[i].Sync(unityBase, want, log);
             if (Slots[i].Patch != null && Slots[i].Patch!.Applied)
                 applied++;
         }
@@ -430,7 +438,7 @@ internal static class UnityLoopPatches
         {
             _loggedOn = isOn;
             string isa = NativeBridge.HasAvx2 ? "AVX2" : "SSE2";
-            log.LogInfo($"[UnityLoopPatches] Core loops ({isa}): {(isOn ? $"ON ({applied}/{Slots.Length})" : "OFF")}");
+            log.LogInfo($"[UnityLoopPatches] Core loops ({isa}): {(isOn ? $"ON ({applied}/{eligible})" : "OFF")}");
         }
     }
 
