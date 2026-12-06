@@ -206,10 +206,17 @@ internal static class CombatPhysicsOpt
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsActiveCamera(Camera? cam) =>
-        IsAliveNative(cam) && cam!.enabled && cam.gameObject.activeInHierarchy;
+        IsAliveNative(cam) && cam!.isActiveAndEnabled;
 
     private static bool TryGetActiveReferenceCamera(out Camera? cam, out bool isOpticRendering)
     {
+        if (CameraCullTracker.IsMultiCameraSuspended)
+        {
+            cam = null;
+            isOpticRendering = false;
+            return false;
+        }
+
         if (CameraManager.Exist)
         {
             CameraManager? camMgr = CameraManager.Instance;

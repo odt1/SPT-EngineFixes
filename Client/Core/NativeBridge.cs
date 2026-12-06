@@ -17,6 +17,18 @@ internal static class NativeBridge
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryW(string lpLibFileName);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+    private static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void MonoGcToggleDelegate();
+
+    private static MonoGcToggleDelegate? _monoGcDisable;
+    private static MonoGcToggleDelegate? _monoGcEnable;
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe int EngineFixesPatchBytesSafe(void* target, byte* bytes, UIntPtr len);
 
@@ -55,9 +67,13 @@ internal static class NativeBridge
     {
         Available = false;
         CpuFeatures = 0;
+        _monoGcDisable = null;
+        _monoGcEnable = null;
 
         try
         {
+            ResolveMonoGcGuards();
+
             string? pluginDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
             if (!string.IsNullOrEmpty(pluginDir))
             {
@@ -85,14 +101,50 @@ internal static class NativeBridge
         }
     }
 
+    private static void ResolveMonoGcGuards()
+    {
+        // Unity's Mono Boehm GC (mono-2.0-bdwgc.dll) uses preemptive SuspendThread in GC_stop_world.
+        // Bracketing EngineFixesPatchBytesSafe with mono_unity_gc_disable/enable (nested GC_dont_gc
+        // counter protected by GC_allocate_ml) drains any in-flight GC stop-the-world and prevents
+        // a background Mono thread from suspending our thread while we suspend sibling threads.
+        IntPtr mono = GetModuleHandleW("mono-2.0-bdwgc.dll");
+        if (mono == IntPtr.Zero)
+            return;
+
+        IntPtr pDisable = GetProcAddress(mono, "mono_unity_gc_disable");
+        IntPtr pEnable = GetProcAddress(mono, "mono_unity_gc_enable");
+        if (pDisable != IntPtr.Zero && pEnable != IntPtr.Zero)
+        {
+            _monoGcDisable = Marshal.GetDelegateForFunctionPointer<MonoGcToggleDelegate>(pDisable);
+            _monoGcEnable = Marshal.GetDelegateForFunctionPointer<MonoGcToggleDelegate>(pEnable);
+        }
+    }
+
     public static unsafe bool PatchBytesSafe(IntPtr target, byte[] bytes)
     {
         if (!Available || target == IntPtr.Zero || bytes == null || bytes.Length == 0)
             return false;
 
-        fixed (byte* p = bytes)
+        MonoGcToggleDelegate? gcDisable = _monoGcDisable;
+        MonoGcToggleDelegate? gcEnable = _monoGcEnable;
+        bool gcPaused = false;
+        if (gcDisable != null && gcEnable != null)
         {
-            return EngineFixesPatchBytesSafe(target.ToPointer(), p, (UIntPtr)bytes.Length) != 0;
+            gcDisable();
+            gcPaused = true;
+        }
+
+        try
+        {
+            fixed (byte* p = bytes)
+            {
+                return EngineFixesPatchBytesSafe(target.ToPointer(), p, (UIntPtr)bytes.Length) != 0;
+            }
+        }
+        finally
+        {
+            if (gcPaused)
+                gcEnable!();
         }
     }
 

@@ -6,6 +6,9 @@
 // NtGetNextThread is unavailable) and verified not to have RIP inside the patched byte range,
 // avoiding torn instruction fetches, resuming mid-instruction, or heap-lock deadlocks.
 //
+// Caller precondition: [target, target + len) must start and end on exact instruction
+// boundaries, and no sibling thread may hold a call-stack return address inside (start, end).
+//
 // EngineFixesCpuFeatures queries CPUID (and XCR0 via raw XGETBV bytes) using baseline x86-64
 // instructions only, so the DLL compiles without requiring -mavx2 or -mxsave.
 
@@ -46,7 +49,24 @@
 #define PATCH_INIT_THREADS 2048
 
 typedef LONG EF_NTSTATUS;
-#define EF_STATUS_NO_MORE_ENTRIES ((EF_NTSTATUS)0x8000001AL)
+#define EF_STATUS_NO_MORE_ENTRIES        ((EF_NTSTATUS)0x8000001AL)
+#define EF_STATUS_NOT_IMPLEMENTED        ((EF_NTSTATUS)0xC0000002L)
+#define EF_STATUS_INVALID_SYSTEM_SERVICE ((EF_NTSTATUS)0xC000001CL)
+#define EF_STATUS_ACCESS_DENIED          ((EF_NTSTATUS)0xC0000022L)
+#define EF_STATUS_NOT_SUPPORTED          ((EF_NTSTATUS)0xC00000BBL)
+
+// Lock-free serialization flag preventing two concurrent EngineFixesPatchBytesSafe callers
+// from mutually suspending each other. Acquired BEFORE suspending any sibling thread so a
+// contending thread yields safely while the owner finishes and resumes all threads.
+static volatile LONG g_patch_lock = 0;
+
+static int is_nt_get_next_thread_unsupported(EF_NTSTATUS st)
+{
+    return st == EF_STATUS_NOT_IMPLEMENTED
+        || st == EF_STATUS_INVALID_SYSTEM_SERVICE
+        || st == EF_STATUS_NOT_SUPPORTED
+        || st == EF_STATUS_ACCESS_DENIED;
+}
 
 typedef EF_NTSTATUS (NTAPI *PFN_NtGetNextThread)(
     HANDLE ProcessHandle,
@@ -109,7 +129,10 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
     DWORD selfTid = GetCurrentThreadId();
     HANDLE heap = GetProcessHeap();
     const ACCESS_MASK threadAccess =
-        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+
+    while (InterlockedCompareExchange(&g_patch_lock, 1, 0) != 0)
+        SwitchToThread();
 
     // Resolve NtGetNextThread before suspending any sibling thread (never touch loader/heap locks
     // while threads are suspended). NtGetNextThread is a direct kernel syscall walking only this
@@ -155,10 +178,10 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
             {
                 HANDLE cur = NULL;
                 int curOwned = 0;
-                int fellBackToToolhelp = 0;
 
                 for (;;)
                 {
+                    int isFirstCall = (cur == NULL);
                     HANDLE next = NULL;
                     EF_NTSTATUS st = fnNtGetNextThread(selfProc, cur, threadAccess, 0, 0, &next);
                     if (curOwned && cur != NULL)
@@ -171,19 +194,32 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
 
                     if (st < 0 || next == NULL)
                     {
-                        if (pass == 0 && count == 0)
+                        if (pass == 0 && isFirstCall && (next == NULL || is_nt_get_next_thread_unsupported(st)))
                         {
-                            // Environment blocked or lacks NtGetNextThread: switch to pre-suspend
-                            // Toolhelp32 fallback for subsequent attempts without hanging.
+                            // Environment blocked or lacks NtGetNextThread on the very first call:
+                            // switch to pre-suspend Toolhelp32 fallback for subsequent attempts.
                             fnNtGetNextThread = NULL;
-                            fellBackToToolhelp = 1;
                         }
                         busy = 1;
                         break;
                     }
 
                     DWORD tid = GetThreadId(next);
-                    if (tid == 0 || tid == selfTid || has_tid(slots, count, tid))
+                    if (tid == 0)
+                    {
+                        // Fail closed: skip only if proven terminated; otherwise abort this pass.
+                        if (WaitForSingleObject(next, 0) == WAIT_OBJECT_0)
+                        {
+                            cur = next;
+                            curOwned = 1;
+                            continue;
+                        }
+                        CloseHandle(next);
+                        busy = 1;
+                        break;
+                    }
+
+                    if (tid == selfTid || has_tid(slots, count, tid))
                     {
                         cur = next;
                         curOwned = 1;
@@ -211,7 +247,7 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
                 if (curOwned && cur != NULL)
                     CloseHandle(cur);
 
-                if (fellBackToToolhelp || busy)
+                if (busy)
                     break;
             }
             else
@@ -296,8 +332,8 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
                 }
                 else
                 {
-                    DWORD exitCode = 0;
-                    if (!GetExitCodeThread(slots[i].handle, &exitCode) || exitCode == STILL_ACTIVE)
+                    // Direct zero-heap NtWaitForSingleObject check (avoids STILL_ACTIVE == 259 ambiguity).
+                    if (WaitForSingleObject(slots[i].handle, 0) != WAIT_OBJECT_0)
                     {
                         busy = 1;
                         break;
@@ -348,7 +384,7 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
                 memcpy(target, bytes, len);
                 DWORD dummy = 0;
                 VirtualProtect(target, len, oldProtect, &dummy);
-                FlushInstructionCache(GetCurrentProcess(), target, len);
+                FlushInstructionCache(selfProc, target, len);
                 ok = 1;
             }
         }
@@ -363,7 +399,7 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
         if (fatal || !busy)
             break;
 
-        if (needGrow)
+        if (needGrow && attempt + 1 < PATCH_MAX_ATTEMPTS)
         {
             size_t newCap = capacity * 2;
             if (heap == NULL || newCap < capacity || newCap > SIZE_MAX / sizeof(ThreadSlot))
@@ -387,6 +423,7 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
     if (slots != stackSlots)
         HeapFree(heap, 0, slots);
 
+    InterlockedExchange(&g_patch_lock, 0);
     return ok;
 }
 

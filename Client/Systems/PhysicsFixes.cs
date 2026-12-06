@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using BepInEx.Logging;
@@ -12,8 +14,9 @@ namespace EngineFixes.Systems;
 /// <summary>
 /// Clean-room physics optimizations verified against EFT 0.16.9.40743:
 /// 1. 16x16 Multi-Box Pruning broadphase regions on scene load (LevelPhysicsSettings.ApplySettings).
-/// 2. Safe HitCollider layer trigger matrix pruning with loaded + dynamic AssemblyLoad third-party
-///    trigger-listener detection and full symmetrical restore.
+/// 2. Safe HitCollider (16) vs Triggers (13) matrix pruning with loaded + dynamic AssemblyLoad
+///    third-party trigger-listener detection, raid-start retry for deferred dependencies, and
+///    exact flipped-bit restore.
 /// 3. Opt-in steady 60 Hz fixed-step accumulator on PhysicsExtensions.Simulation.SmoothSimulate
 ///    (backed by PhysicsRateMath).
 /// </summary>
@@ -22,74 +25,47 @@ internal static class PhysicsFixes
     private const int TargetBroadphaseSubdivisions = 16;
     private const float FallbackMaxSmoothPhysicsDt = 0.03f;
 
-    // Layers verified against globalgamemanagers PhysicsManager + Assembly-CSharp:
-    // HitCollider (16) only needs SceneQueries (Raycast/OverlapBox); vanilla Triggers (13) listeners
-    // match Player layer (8) via PlayersColliders or run explicit HitColliderMask OverlapBox queries.
+    // Verified against globalgamemanagers PhysicsManager.m_LayerCollisionMatrix:
+    // Layer 16 (HitCollider) collides only with Layer 13 (Triggers) among named layers (all other
+    // named layers are already ignored in vanilla). Restricting mutations to Triggers avoids
+    // clobbering any third-party mod that enables HitCollider OnCollision* pairs on other layers.
     private static readonly string[] SafeHitColliderIgnoreLayerNames =
     {
         "Triggers",
-        "DisablerCullingObject",
-        "HitCollider",
-        "Player",
-        "Default",
-        "Terrain",
-        "HighPolyCollider",
-        "LowPolyCollider",
-        "DoorLowPolyCollider",
-        "Loot",
-        "Interactive",
     };
 
-    private static readonly string[] SkipAssemblyPrefixes =
+    // Tight fallback denylist used ONLY when Assembly.Location is empty/unreadable.
+    // Third-party assemblies residing under BepInEx\plugins\ (outside \BepInEx\plugins\spt\) are
+    // never skipped by name prefix so mods named SPT.*, spt-*, Unity*, etc. are always scanned.
+    private static readonly string[] FallbackSkipExactNames =
     {
-        "Assembly-CSharp",
-        "Unity",
-        "System",
         "mscorlib",
-        "Mono",
-        "BepInEx",
-        "0Harmony",
-        "HarmonyX",
-        "spt-",
-        "SPT.",
-        "Comfort",
-        "Diz",
-        "Newtonsoft",
-        "ODT-",
-        "ODT.",
-        "Sirenix",
-        "GPUInstancer",
-        "Dissonance",
-        "NLog",
         "netstandard",
-        "Microsoft",
-        "BSG.",
-        "bsg.",
-        "Cinemachine",
-        "DOTween",
-        "AmplifyMotion",
-        "ConfigurationManager",
-        "Meta.XR",
-        "Coffee.",
-        "JBooth.",
-        "Accessibility",
-        "Novell",
-        "CommonExtensions",
-        "AnimationSystem",
-        "ItemComponent",
-        "ItemTemplate",
-        "FilesChecker",
-        "LibraryLoaderUtility",
-        "Autodesk",
-        "FbxBuildTestAssets",
-        "com.nvidia",
-        "kcp",
-        "websocket-sharp",
-        "where-allocations",
+        "System",
+        "UnityEngine",
+        "0Harmony",
+        "BepInEx",
+        "Assembly-CSharp",
+        "Assembly-CSharp-firstpass",
+        "spt-common",
+        "spt-core",
+        "spt-custom",
+        "spt-debugging",
+        "spt-reflection",
+        "spt-singleplayer",
+    };
+
+    private static readonly string[] FallbackSkipPrefixes =
+    {
+        "System.",
+        "Mono.",
+        "UnityEngine.",
+        "HarmonyX",
+        "BepInEx.",
     };
 
     private static ManualLogSource? _log;
-    private static bool _initialized;
+    private static int _initializedFlag;
     private static bool _assemblyLoadSubscribed;
 
     // Broadphase region state
@@ -102,12 +78,17 @@ internal static class PhysicsFixes
     // HitCollider trigger matrix state
     private static int _hitColliderLayer = -1;
     private static int[] _safeIgnoreLayers = Array.Empty<int>();
-    private static readonly bool[] SavedHitLayerIgnore = new bool[32];
-    private static bool _savedHitLayerMatrixValid;
+    private static uint _flippedLayerMask;
     private static bool _hitTriggersApplied;
     private static int _uncheckedListenerDetected;
     private static bool _uncheckedListenerReported;
     private static volatile string? _detectedListenerDescription;
+
+    // Main-thread assembly inspection state (OnAssemblyLoaded only enqueues; never calls GetTypes()
+    // synchronously inside Assembly.LoadFile before a plugin's Awake/AssemblyResolve runs).
+    private static readonly ConcurrentQueue<Assembly> PendingAssemblies = new();
+    private static readonly HashSet<Assembly> ScannedAssemblies = new();
+    private static readonly HashSet<Assembly> RetryOnRaidStartAssemblies = new();
 
     // 60 Hz SmoothSimulate accumulator state
     private static float _owedPhysicsTime;
@@ -117,19 +98,21 @@ internal static class PhysicsFixes
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
-        if (_initialized)
+        if (Interlocked.Exchange(ref _initializedFlag, 1) != 0)
             return;
-        _initialized = true;
         _log = log;
         _owedPhysicsTime = 0f;
+        _flippedLayerMask = 0;
+        _hitTriggersApplied = false;
 
         ResolveHitColliderLayers();
 
-        // Scan already-loaded assemblies and watch future dynamic plugin loads for third-party trigger listeners.
-        ScanLoadedAssembliesForTriggers();
+        // Subscribe BEFORE initial enumeration so no dynamically loaded assembly is missed in the
+        // window between GetAssemblies() and event hookup.
         AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoaded;
         _assemblyLoadSubscribed = true;
 
+        ScanLoadedAssembliesForTriggers();
         ReconcileTriggerListenerGuard();
 
         try
@@ -177,6 +160,10 @@ internal static class PhysicsFixes
     public static void OnRaidStart()
     {
         _owedPhysicsTime = 0f;
+        // All BepInEx plugins have completed Awake() by raid start: drain any newly loaded
+        // assemblies and retry any that previously hit ReflectionTypeLoadException before pruning.
+        DrainPendingAssemblies();
+        RetryDeferredAssembliesForRaidStart();
         Apply();
     }
 
@@ -192,6 +179,7 @@ internal static class PhysicsFixes
 
     public static void Apply()
     {
+        DrainPendingAssemblies();
         ReconcileTriggerListenerGuard();
         ApplyBroadphaseRegions();
         ApplyHitColliderMatrix();
@@ -202,11 +190,17 @@ internal static class PhysicsFixes
 
     public static void Shutdown()
     {
+        Interlocked.Exchange(ref _initializedFlag, 0);
+
         if (_assemblyLoadSubscribed)
         {
             AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoaded;
             _assemblyLoadSubscribed = false;
         }
+
+        while (PendingAssemblies.TryDequeue(out _)) { }
+        ScannedAssemblies.Clear();
+        RetryOnRaidStartAssemblies.Clear();
 
         _owedPhysicsTime = 0f;
         RestoreBroadphaseRegionsIfApplied();
@@ -216,12 +210,11 @@ internal static class PhysicsFixes
         _appliedFinerRegions = false;
 
         RestoreHitColliderMatrix();
-        _savedHitLayerMatrixValid = false;
+        _flippedLayerMask = 0;
         Interlocked.Exchange(ref _uncheckedListenerDetected, 0);
         _uncheckedListenerReported = false;
         _detectedListenerDescription = null;
         _log = null;
-        _initialized = false;
     }
 
     private static void RestoreBroadphaseRegionsIfApplied()
@@ -346,24 +339,62 @@ internal static class PhysicsFixes
         {
             if (Volatile.Read(ref _uncheckedListenerDetected) != 0)
                 return;
-            InspectAssemblyForTriggers(loaded[i]);
+            InspectAssemblyForTriggers(loaded[i], isRetry: false);
         }
     }
 
     private static void OnAssemblyLoaded(object? sender, AssemblyLoadEventArgs args)
     {
-        if (Volatile.Read(ref _uncheckedListenerDetected) != 0 || args?.LoadedAssembly == null)
+        if (Volatile.Read(ref _initializedFlag) == 0
+            || Volatile.Read(ref _uncheckedListenerDetected) != 0
+            || args?.LoadedAssembly == null)
+        {
             return;
+        }
 
-        InspectAssemblyForTriggers(args.LoadedAssembly);
+        // Enqueue only: never call asm.GetTypes() synchronously inside Assembly.LoadFile before
+        // the newly loaded plugin's Awake() can register custom AssemblyResolve handlers.
+        PendingAssemblies.Enqueue(args.LoadedAssembly);
+        RuntimeGate.RequestApplyFixes();
     }
 
-    private static void InspectAssemblyForTriggers(Assembly asm)
+    private static void DrainPendingAssemblies()
+    {
+        while (PendingAssemblies.TryDequeue(out Assembly? asm))
+        {
+            if (Volatile.Read(ref _uncheckedListenerDetected) != 0)
+                continue;
+            if (asm != null)
+                InspectAssemblyForTriggers(asm, isRetry: false);
+        }
+    }
+
+    private static void RetryDeferredAssembliesForRaidStart()
+    {
+        if (RetryOnRaidStartAssemblies.Count == 0 || Volatile.Read(ref _uncheckedListenerDetected) != 0)
+            return;
+
+        Assembly[] toRetry = new Assembly[RetryOnRaidStartAssemblies.Count];
+        RetryOnRaidStartAssemblies.CopyTo(toRetry);
+        RetryOnRaidStartAssemblies.Clear();
+
+        for (int i = 0; i < toRetry.Length; i++)
+        {
+            if (Volatile.Read(ref _uncheckedListenerDetected) != 0)
+                return;
+            InspectAssemblyForTriggers(toRetry[i], isRetry: true);
+        }
+    }
+
+    private static void InspectAssemblyForTriggers(Assembly asm, bool isRetry)
     {
         if (ShouldSkipAssembly(asm))
             return;
+        if (!isRetry && !ScannedAssemblies.Add(asm))
+            return;
 
         Type?[] types;
+        bool hadPartialLoad = false;
         try
         {
             types = asm.GetTypes();
@@ -371,18 +402,28 @@ internal static class PhysicsFixes
         catch (ReflectionTypeLoadException rtle)
         {
             types = rtle.Types;
+            hadPartialLoad = true;
         }
         catch
         {
+            if (!isRetry)
+                RetryOnRaidStartAssemblies.Add(asm);
             return;
         }
 
         Type? listener = PhysicsTriggerPolicy.FindDeclaredTriggerListener(
             types,
             typeof(MonoBehaviour),
-            typeof(Collider));
+            typeof(Collider),
+            IsAuditedTriggerBaseType,
+            out bool hadInspectionFailure);
+
         if (listener == null)
+        {
+            if (!isRetry && (hadPartialLoad || hadInspectionFailure))
+                RetryOnRaidStartAssemblies.Add(asm);
             return;
+        }
 
         string asmName = asm.GetName().Name ?? "unknown";
         string desc = $"{asmName} ({listener.FullName ?? listener.Name})";
@@ -395,38 +436,56 @@ internal static class PhysicsFixes
         }
     }
 
-    private static bool ShouldSkipAssembly(Assembly asm)
+    private static bool IsAuditedTriggerBaseType(Type baseType)
+    {
+        return ShouldSkipAssembly(baseType.Assembly);
+    }
+
+    internal static bool ShouldSkipAssembly(Assembly asm)
     {
         if (asm == null || asm.IsDynamic || asm == typeof(PhysicsFixes).Assembly)
             return true;
+
+        // Check physical path FIRST so third-party plugins under BepInEx\plugins\ (outside \spt\)
+        // are NEVER skipped by broad name prefixes (e.g. spt-realism-common-lib, UnityToolkit, ODT-*).
+        string? location = null;
+        try
+        {
+            location = asm.Location;
+        }
+        catch
+        {
+            // In-memory assemblies may throw on Location; fall through to tight name fallback.
+        }
+
+        if (!string.IsNullOrEmpty(location))
+        {
+            string norm = location!.Replace('/', '\\');
+            if (norm.IndexOf("\\EscapeFromTarkov_Data\\Managed\\", StringComparison.OrdinalIgnoreCase) >= 0
+                || norm.IndexOf("\\BepInEx\\core\\", StringComparison.OrdinalIgnoreCase) >= 0
+                || norm.IndexOf("\\BepInEx\\plugins\\spt\\", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            if (norm.IndexOf("\\BepInEx\\plugins\\", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+        }
 
         string? name = asm.GetName().Name;
         if (string.IsNullOrEmpty(name))
             return true;
 
-        for (int i = 0; i < SkipAssemblyPrefixes.Length; i++)
+        for (int i = 0; i < FallbackSkipExactNames.Length; i++)
         {
-            if (name.StartsWith(SkipAssemblyPrefixes[i], StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(name, FallbackSkipExactNames[i], StringComparison.OrdinalIgnoreCase))
                 return true;
         }
 
-        try
+        for (int i = 0; i < FallbackSkipPrefixes.Length; i++)
         {
-            string location = asm.Location;
-            if (!string.IsNullOrEmpty(location))
-            {
-                string norm = location.Replace('/', '\\');
-                if (norm.IndexOf("\\EscapeFromTarkov_Data\\Managed\\", StringComparison.OrdinalIgnoreCase) >= 0
-                    || norm.IndexOf("\\BepInEx\\core\\", StringComparison.OrdinalIgnoreCase) >= 0
-                    || norm.IndexOf("\\BepInEx\\plugins\\spt\\", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return true;
-                }
-            }
-        }
-        catch
-        {
-            // Dynamic or in-memory assemblies may throw on Location; keep scanning them.
+            if (name!.StartsWith(FallbackSkipPrefixes[i], StringComparison.OrdinalIgnoreCase))
+                return true;
         }
 
         return false;
@@ -459,15 +518,16 @@ internal static class PhysicsFixes
         {
             if (wantPrune && !_hitTriggersApplied)
             {
-                if (!_savedHitLayerMatrixValid)
-                {
-                    for (int i = 0; i < 32; i++)
-                        SavedHitLayerIgnore[i] = Physics.GetIgnoreLayerCollision(_hitColliderLayer, i);
-                    _savedHitLayerMatrixValid = true;
-                }
-
+                _flippedLayerMask = 0;
                 for (int i = 0; i < _safeIgnoreLayers.Length; i++)
-                    Physics.IgnoreLayerCollision(_hitColliderLayer, _safeIgnoreLayers[i], true);
+                {
+                    int targetLayer = _safeIgnoreLayers[i];
+                    if (!Physics.GetIgnoreLayerCollision(_hitColliderLayer, targetLayer))
+                    {
+                        Physics.IgnoreLayerCollision(_hitColliderLayer, targetLayer, true);
+                        _flippedLayerMask |= 1u << targetLayer;
+                    }
+                }
 
                 _hitTriggersApplied = true;
             }
@@ -485,24 +545,24 @@ internal static class PhysicsFixes
 
     private static void RestoreHitColliderMatrix()
     {
-        if (!_hitTriggersApplied || !_savedHitLayerMatrixValid || _hitColliderLayer < 0 || _hitColliderLayer >= 32)
-        {
-            _hitTriggersApplied = false;
+        uint flipped = _flippedLayerMask;
+        _flippedLayerMask = 0;
+        _hitTriggersApplied = false;
+
+        if (flipped == 0 || _hitColliderLayer < 0 || _hitColliderLayer >= 32)
             return;
-        }
 
         try
         {
             for (int i = 0; i < 32; i++)
-                Physics.IgnoreLayerCollision(_hitColliderLayer, i, SavedHitLayerIgnore[i]);
+            {
+                if ((flipped & (1u << i)) != 0)
+                    Physics.IgnoreLayerCollision(_hitColliderLayer, i, false);
+            }
         }
         catch (Exception ex)
         {
             _log?.LogWarning($"[PhysicsFixes] Error restoring HitCollider collision matrix: {ex.Message}");
-        }
-        finally
-        {
-            _hitTriggersApplied = false;
         }
     }
 

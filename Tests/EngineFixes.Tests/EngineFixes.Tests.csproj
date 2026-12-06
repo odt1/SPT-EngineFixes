@@ -30,6 +30,13 @@
     <Compile Include="..\..\Client\Systems\MipStreamingIlPatcher.cs" Link="Shared\MipStreamingIlPatcher.cs" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(SptRoot)' != ''">
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>SptRoot</_Parameter1>
+      <_Parameter2>$(SptRoot)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
   <ItemGroup>
     <None Include="..\..\Native\EngineFixesNative.dll" CopyToOutputDirectory="PreserveNewest" Link="EngineFixesNative.dll" Condition="Exists('..\..\Native\EngineFixesNative.dll')" />
   </ItemGroup>

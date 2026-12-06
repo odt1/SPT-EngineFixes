@@ -6,7 +6,7 @@
 
 Clean-room, MIT-licensed client engine performance and bugfix plugin for SPT 4.1.6 (`EscapeFromTushonka.exe`).
 
-**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end, but YMMW), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
+**EngineFixes** focuses exclusively on verified and measured, lossless or tightly bounded Tushonka 𝓭𝓮𝓮𝓹 𝓯𝓻𝓲𝓮𝓭 engine, rendering, culling, shadow, physics, allocation, garbage-collection, and menu/UI optimizations. Zero graphics degradation, moar FPS (plus ~25% on my end, but YMMV), better CPU and GPU utilization, less bugs. Highly compatible with core community mods. Made with [science™](https://github.com/odt1/SPT-Telemetry), not vibes.
 
 ![User report](media/report.jpg)
 
@@ -119,7 +119,7 @@ Cuts max menu freezes by over 55% and drops menu memory churn by ~50-80%.
 
 Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with *a ton* of custom new features and fixes bolted on top.
 
-But, **Smoothie** shiped with **12 game-breaking bugs** (hard crashes, corrupted low-level engine patches, thread-sync bugs that scramble swapped data buffers, permanently bricked recycled weapons, corpses waking their ragdoll animation rigs back up, completely broken bot movement in `SAIN` and `ORBIT`, network crashes when exiting to the main menu, missing building boundaries turning whole structures invisible like a wallhack, and a garbage-collector leak that permanently traps dead object references) plus **17 major bugs** that account for *every single issue players have reported* - including broken bot AI that persists even after you turn off bot animation throttling. 
+But, **Smoothie** shipped with **12 game-breaking bugs** (hard crashes, corrupted low-level engine patches, thread-sync bugs that scramble swapped data buffers, permanently bricked recycled weapons, corpses waking their ragdoll animation rigs back up, completely broken bot movement in `SAIN` and `ORBIT`, network crashes when exiting to the main menu, missing building boundaries turning whole structures invisible like a wallhack, and a garbage-collector leak that permanently traps dead object references) plus **17 major bugs** that account for *every single issue players have reported* - including broken bot AI that persists even after you turn off bot animation throttling.
 
 **EngineFixes** has none of those.
 
@@ -132,7 +132,7 @@ But, **Smoothie** shiped with **12 game-breaking bugs** (hard crashes, corrupted
 
 1. If you previously installed **Smoothie**, remove `BepInEx/plugins/Smoothie` (or move it out of `BepInEx/plugins/`).
 2. Extract the release archive into your SPT 4.1.6 root folder so `BepInEx/plugins/ODT-EngineFixes/` contains both `ODT-EngineFixes.dll` and `EngineFixesNative.dll`.
-3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box. Also try enabling **Mip Steaming** in game graphics options, so you can tell your friends you downloaded free VRAM from the internet.
+3. Launch the game and enjoy free frames - everything safe and lossless is already on out of the box. Also try enabling **Mip Streaming** in game graphics options, so you can tell your friends you downloaded free VRAM from the internet.
 
 ## Configuration (F12)
 

@@ -15,47 +15,7 @@ namespace EngineFixes.Systems;
 /// </summary>
 internal static class MipStreamingIlPatcher
 {
-    public static int ReplaceStaticCalls(
-        ILContext il,
-        MethodInfo? targetA,
-        MethodInfo? replacementA,
-        MethodInfo? targetB,
-        MethodInfo? replacementB)
-    {
-        if (il == null)
-            return 0;
-
-        MethodReference? repRefA = null;
-        MethodReference? repRefB = null;
-        int replaced = 0;
-
-        foreach (Instruction ins in il.Instrs)
-        {
-            if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt)
-                continue;
-            if (ins.Operand is not MethodReference mr)
-                continue;
-
-            if (targetA != null && replacementA != null && MatchesMethod(mr, targetA))
-            {
-                repRefA ??= il.Import(replacementA);
-                ins.OpCode = OpCodes.Call;
-                ins.Operand = repRefA;
-                replaced++;
-            }
-            else if (targetB != null && replacementB != null && MatchesMethod(mr, targetB))
-            {
-                repRefB ??= il.Import(replacementB);
-                ins.OpCode = OpCodes.Call;
-                ins.Operand = repRefB;
-                replaced++;
-            }
-        }
-
-        return replaced;
-    }
-
-    public static int ReplaceParameterlessStaticCalls(
+    public static (int ReplacedA, int ReplacedB) ReplaceParameterlessStaticCalls(
         ILContext il,
         string targetDeclaringTypeA,
         string targetNameA,
@@ -65,17 +25,18 @@ internal static class MipStreamingIlPatcher
         MethodInfo? replacementB)
     {
         if (il == null)
-            return 0;
+            return (0, 0);
 
         MethodReference? repRefA = null;
         MethodReference? repRefB = null;
-        int replaced = 0;
+        int replacedA = 0;
+        int replacedB = 0;
 
         foreach (Instruction ins in il.Instrs)
         {
             if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt)
                 continue;
-            if (ins.Operand is not MethodReference mr || mr.Parameters.Count != 0)
+            if (ins.Operand is not MethodReference mr || mr.HasThis || mr.Parameters.Count != 0)
                 continue;
 
             if (replacementA != null && MatchesDeclaringAndName(mr, targetDeclaringTypeA, targetNameA))
@@ -83,18 +44,18 @@ internal static class MipStreamingIlPatcher
                 repRefA ??= il.Import(replacementA);
                 ins.OpCode = OpCodes.Call;
                 ins.Operand = repRefA;
-                replaced++;
+                replacedA++;
             }
             else if (replacementB != null && MatchesDeclaringAndName(mr, targetDeclaringTypeB, targetNameB))
             {
                 repRefB ??= il.Import(replacementB);
                 ins.OpCode = OpCodes.Call;
                 ins.Operand = repRefB;
-                replaced++;
+                replacedB++;
             }
         }
 
-        return replaced;
+        return (replacedA, replacedB);
     }
 
     public static int ReplaceNewobjWithStaticCall(
@@ -142,6 +103,9 @@ internal static class MipStreamingIlPatcher
 
     private static bool MatchesMethod(MethodReference mr, MethodBase target)
     {
+        if (mr.HasThis == target.IsStatic)
+            return false;
+
         Type? decl = target.DeclaringType;
         if (decl == null || !MatchesDeclaringAndName(mr, decl.FullName ?? decl.Name, target.Name))
             return false;

@@ -58,7 +58,7 @@ if (-not $SkipTests) {
     $prevSptPath = $env:SPT_PATH
     try {
         if ($SptPath) { $env:SPT_PATH = $SptPath }
-        & dotnet run --project (Join-Path $RepoRoot 'Tests\EngineFixes.Tests\EngineFixes.Tests.csproj') -c Release
+        & dotnet run --project (Join-Path $RepoRoot 'Tests\EngineFixes.Tests\EngineFixes.Tests.csproj') -c Release @extra
         if ($LASTEXITCODE -ne 0) { throw "EngineFixes.Tests failed" }
     }
     finally {

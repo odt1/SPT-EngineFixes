@@ -413,7 +413,7 @@ internal static class Settings
 
         EnablePhysicsAndMovement = BindStandard(config, SectionPhysics,
             "Enable physics and movement fixes", true,
-            "Master switch for collision grid improvements, dead bot collider cleanup, vaulting scan fixes, distant shell physics culling, and optional 60 Hz raid physics capping.\n"
+            "Master switch for collision grid improvements, dead bot collider cleanup, vaulting scan fixes, and distant shell physics culling (Cap raid physics simulation at 60 Hz below is an independent opt-in toggle).\n"
             + "Impact: CPU (noticeable savings in heavy bot raids and high-FPS movement).\n"
             + "Safety: High (strictly preserves gameplay feel; auto-disables individual sub-fixes if incompatible mods are detected).\n"
             + "Default: ON. Recommended: Keep ON.",
@@ -438,7 +438,7 @@ internal static class Settings
         SkipUnusedHitTriggers = BindAdvanced(config, SectionPhysics,
             "Skip unused collision trigger checks", true,
             "Turns off Unity physics overlap checks between character hit-collider layers that vanilla never listens to.\n"
-            + "What to know: Automatically detects if any installed mod (such as WTT-ClientCommonLib, DoorDash, or trigger-based mods) listens to physics triggers and safely disables itself to avoid breaking mod interactions.\n"
+            + "What to know: Automatically detects if any installed mod (such as DoorDash or custom trigger-based mods) listens to physics triggers and safely disables itself to avoid breaking mod interactions.\n"
             + "Impact: CPU (fewer wasted physics overlap checks around bots and players).\n"
             + "Safety: Very high (self-disables when other mods need triggers). Default: ON. Recommended: Keep ON.",
             70);
