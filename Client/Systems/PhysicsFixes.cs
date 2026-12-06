@@ -377,46 +377,21 @@ internal static class PhysicsFixes
             return;
         }
 
+        Type? listener = PhysicsTriggerPolicy.FindDeclaredTriggerListener(
+            types,
+            typeof(MonoBehaviour),
+            typeof(Collider));
+        if (listener == null)
+            return;
+
         string asmName = asm.GetName().Name ?? "unknown";
-        const BindingFlags TriggerFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-
-        for (int i = 0; i < types.Length; i++)
+        string desc = $"{asmName} ({listener.FullName ?? listener.Name})";
+        // Publish description BEFORE flipping atomic detection latch so main-thread readers see desc.
+        Interlocked.CompareExchange(ref _detectedListenerDescription, desc, null);
+        if (Interlocked.Exchange(ref _uncheckedListenerDetected, 1) == 0)
         {
-            Type? t = types[i];
-            if (t == null || t.IsInterface || t.IsAbstract)
-                continue;
-
-            bool hasTrigger = false;
-            try
-            {
-                if (typeof(IPhysicsTrigger).IsAssignableFrom(t))
-                {
-                    hasTrigger = true;
-                }
-                else if (typeof(MonoBehaviour).IsAssignableFrom(t))
-                {
-                    hasTrigger = t.GetMethod("OnTriggerEnter", TriggerFlags) != null
-                        || t.GetMethod("OnTriggerStay", TriggerFlags) != null
-                        || t.GetMethod("OnTriggerExit", TriggerFlags) != null;
-                }
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (hasTrigger)
-            {
-                string desc = $"{asmName} ({t.FullName ?? t.Name})";
-                // Publish description BEFORE flipping atomic detection latch so main-thread readers see desc.
-                Interlocked.CompareExchange(ref _detectedListenerDescription, desc, null);
-                if (Interlocked.Exchange(ref _uncheckedListenerDetected, 1) == 0)
-                {
-                    _log?.LogInfo($"[PhysicsFixes] Third-party physics trigger listener detected in {desc}; disabling SkipUnusedHitTriggers for compatibility.");
-                    RuntimeGate.RequestApplyFixes();
-                }
-                return;
-            }
+            _log?.LogInfo($"[PhysicsFixes] Third-party physics trigger listener detected in {desc}; disabling SkipUnusedHitTriggers for compatibility.");
+            RuntimeGate.RequestApplyFixes();
         }
     }
 

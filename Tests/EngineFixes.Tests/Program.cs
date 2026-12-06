@@ -80,6 +80,7 @@ internal static class Program
         Run("ShadowCullMath distances, hysteresis & layers", TestShadowCullMath);
         Run("CameraCullPolicy active/external/multi-camera classification", TestCameraCullPolicy);
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
+        Run("PhysicsTriggerPolicy declared MonoBehaviour trigger classification", TestPhysicsTriggerPolicy);
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
         Run("MipStreamingMath budget, upscaler bias, decal mip & bounds", TestMipStreamingMath);
@@ -441,6 +442,177 @@ internal static class Program
             owed = 0.005f;
             Assert(PhysicsRateMath.TryConsumeStep(ref owed, 0f, maxStep, out _) && owed == 0f, "zero dt");
         }
+    }
+
+    // Minimal zero-Unity stand-ins mirroring UnityEngine.MonoBehaviour, UnityEngine.Collider,
+    // IPhysicsTrigger, and EFT.Interactive.TriggerWithId for PhysicsTriggerPolicy tests.
+    private class FakeMonoBehaviour { }
+    private class FakeCollider { }
+    private interface IFakePhysicsTrigger
+    {
+        void OnTriggerEnter(FakeCollider col);
+        void OnTriggerExit(FakeCollider col);
+    }
+    private class FakeVanillaTriggerWithId : FakeMonoBehaviour, IFakePhysicsTrigger
+    {
+        public void OnTriggerEnter(FakeCollider col) { }
+        public void OnTriggerExit(FakeCollider col) { }
+        public virtual void TriggerEnter(object player) { }
+    }
+    private sealed class FakeSalvageItemTrigger : FakeVanillaTriggerWithId { }
+    private sealed class FakeZoneFlareTrigger : FakeVanillaTriggerWithId
+    {
+        public override void TriggerEnter(object player) { }
+    }
+    private sealed class FakeExplicitPhysicsTrigger : FakeMonoBehaviour, IFakePhysicsTrigger
+    {
+        void IFakePhysicsTrigger.OnTriggerEnter(FakeCollider col) { }
+        void IFakePhysicsTrigger.OnTriggerExit(FakeCollider col) { }
+    }
+    private sealed class FakeImplicitPhysicsTrigger : FakeMonoBehaviour, IFakePhysicsTrigger
+    {
+        public void OnTriggerEnter(FakeCollider col) { }
+        public void OnTriggerExit(FakeCollider col) { }
+    }
+    private sealed class FakeShadowTriggerWithId : FakeVanillaTriggerWithId
+    {
+        private new void OnTriggerEnter(FakeCollider col) { }
+    }
+    private sealed class FakeStayTriggerWithId : FakeVanillaTriggerWithId
+    {
+        private void OnTriggerStay(FakeCollider col) { }
+    }
+    private sealed class FakeStandaloneEnterListener : FakeMonoBehaviour
+    {
+        private void OnTriggerEnter(FakeCollider other) { }
+    }
+    private sealed class FakeStandaloneExitListener : FakeMonoBehaviour
+    {
+        private void OnTriggerExit(FakeCollider other) { }
+    }
+    private sealed class FakeParameterlessTrigger : FakeMonoBehaviour
+    {
+        private void OnTriggerEnter() { }
+    }
+    private sealed class FakeCoroutineTrigger : FakeMonoBehaviour
+    {
+        private System.Collections.IEnumerator OnTriggerEnter(FakeCollider other) { yield break; }
+    }
+    private sealed class FakeOverloadedTrigger : FakeMonoBehaviour
+    {
+        private void OnTriggerEnter(int customId) { }
+        private void OnTriggerEnter(FakeCollider other) { }
+    }
+    private abstract class FakeAbstractConcreteTriggerBase : FakeMonoBehaviour
+    {
+        protected void OnTriggerStay(FakeCollider other) { }
+    }
+    private sealed class FakeDerivedFromAbstractBase : FakeAbstractConcreteTriggerBase { }
+    private abstract class FakeAbstractMethodOnlyBase : FakeMonoBehaviour
+    {
+        protected abstract void OnTriggerEnter(FakeCollider other);
+    }
+    private sealed class FakeConcreteOverrideOfAbstract : FakeAbstractMethodOnlyBase
+    {
+        protected override void OnTriggerEnter(FakeCollider other) { }
+    }
+    private abstract class FakeGenericTriggerBase<T> : FakeMonoBehaviour
+    {
+        private void OnTriggerEnter(FakeCollider other) { }
+    }
+    private sealed class FakeNonColliderParamMono : FakeMonoBehaviour
+    {
+        private void OnTriggerEnter(string customEvent) { }
+        private void OnTriggerStay(FakeCollider entered, FakeCollider trigger) { }
+        private void OnTriggerExit(ref FakeCollider byRef) { }
+    }
+    private sealed class FakeStaticAndGenericOnlyMono : FakeMonoBehaviour
+    {
+        private static void OnTriggerEnter(FakeCollider other) { }
+        private void OnTriggerEnter<T>(T value) { }
+    }
+    private sealed class FakeNonMonoWithTrigger
+    {
+        public void OnTriggerEnter(FakeCollider other) { }
+    }
+
+    private static void TestPhysicsTriggerPolicy()
+    {
+        Type mono = typeof(FakeMonoBehaviour);
+        Type col = typeof(FakeCollider);
+
+        // Safe types (must NOT trigger false positives)
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeSalvageItemTrigger), mono, col),
+            "WTT-style TriggerWithId data subclass must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeZoneFlareTrigger), mono, col),
+            "WTT-style TriggerWithId overriding TriggerEnter(player) must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeExplicitPhysicsTrigger), mono, col),
+            "explicit IPhysicsTrigger implementation must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeNonColliderParamMono), mono, col),
+            "non-Collider, 2-arg, or ref-param methods must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeStaticAndGenericOnlyMono), mono, col),
+            "static or generic OnTriggerEnter must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeNonMonoWithTrigger), mono, col),
+            "non-MonoBehaviour POCO must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(IFakePhysicsTrigger), mono, col),
+            "interface must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(mono, mono, col),
+            "MonoBehaviour base itself must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeAbstractMethodOnlyBase), mono, col),
+            "unimplemented abstract method signature alone must not be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(null, mono, col),
+            "null type must not be flagged");
+
+        // Real Unity PhysX trigger listeners (MUST be caught)
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeImplicitPhysicsTrigger), mono, col),
+            "implicit third-party IPhysicsTrigger on MonoBehaviour must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeShadowTriggerWithId), mono, col),
+            "TriggerWithId subclass shadowing OnTriggerEnter must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeStayTriggerWithId), mono, col),
+            "TriggerWithId subclass adding OnTriggerStay must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeStandaloneEnterListener), mono, col),
+            "standalone MonoBehaviour OnTriggerEnter must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeStandaloneExitListener), mono, col),
+            "standalone MonoBehaviour OnTriggerExit must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeParameterlessTrigger), mono, col),
+            "parameterless MonoBehaviour OnTriggerEnter() must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeCoroutineTrigger), mono, col),
+            "coroutine IEnumerator OnTriggerEnter(Collider) must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeOverloadedTrigger), mono, col),
+            "overloaded OnTriggerEnter must be caught without AmbiguousMatchException");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeAbstractConcreteTriggerBase), mono, col),
+            "abstract MonoBehaviour base declaring concrete OnTriggerStay must be caught");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeDerivedFromAbstractBase), mono, col),
+            "empty derived subclass itself does not declare trigger (abstract base catches assembly)");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeConcreteOverrideOfAbstract), mono, col),
+            "concrete override of abstract OnTriggerEnter must be caught");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(FakeGenericTriggerBase<>), mono, col),
+            "open generic MonoBehaviour base declaring OnTriggerEnter must be caught");
+
+        // Assembly-type array scan
+        Type?[] safeAssembly =
+        {
+            null,
+            typeof(FakeSalvageItemTrigger),
+            typeof(FakeZoneFlareTrigger),
+            typeof(FakeExplicitPhysicsTrigger),
+            typeof(FakeNonColliderParamMono),
+            typeof(FakeStaticAndGenericOnlyMono),
+            typeof(FakeNonMonoWithTrigger),
+            typeof(IFakePhysicsTrigger),
+        };
+        Assert(PhysicsTriggerPolicy.FindDeclaredTriggerListener(safeAssembly, mono, col) == null,
+            "assembly containing only WTT-like and non-Unity triggers returns null");
+
+        Type?[] mixedWithAbstractBase =
+        {
+            null,
+            typeof(FakeSalvageItemTrigger),
+            typeof(FakeAbstractConcreteTriggerBase),
+            typeof(FakeDerivedFromAbstractBase),
+        };
+        Assert(PhysicsTriggerPolicy.FindDeclaredTriggerListener(mixedWithAbstractBase, mono, col) == typeof(FakeAbstractConcreteTriggerBase),
+            "assembly with abstract MonoBehaviour trigger base returns that base type");
     }
 
     private static void TestRaidGcMath()
