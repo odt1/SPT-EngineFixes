@@ -51,37 +51,35 @@ ef_vis_scan_sse2:
     jmp     .Ls_done
 
 .Ls_vec_hit:
-    # r8d holds remaining hit bitmask inside current 16-byte chunk
-    # (preserved across virtual call? NO - r8 is volatile! Use rsi to hold mask;
-    # rsi is callee-saved and overwritten at 0x3EE981!).
-    mov     esi, eax
+    # Walk the 16-byte chunk scalarly, reloading r14=[rbx+0xC8] and re-checking
+    # byte [r14+rdi] == 1 before every call so re-entrant OnBecameVisible callbacks
+    # that mutate later lanes in the same chunk never fire on stale flags.
+    # rsi is callee-saved and restored at 0x3EE981.
+    mov     esi, 16
 .Ls_hit_loop:
-    bsf     ecx, esi
-    lea     eax, [esi - 1]
-    and     esi, eax
-    add     rcx, rdi                    # rcx = absolute renderer index
-    lea     rax, [rcx + rcx*2]          # index * 3
+    mov     r14, qword ptr [rbx + 0xC8]
+    cmp     byte ptr [r14 + rdi], 1
+    jne     .Ls_hit_next
+    lea     rax, [rdi + rdi*2]          # index * 3
     shl     rax, 3                      # index * 24 (0x18)
     mov     rdx, qword ptr [rbx + 0x88]
     mov     rdx, qword ptr [rdx + rax]
-    # Save index across call in r14 (callee-saved, reloaded from [rbx+0xC8] right after!)
-    mov     r14, rcx
     test    rdx, rdx
     lea     rcx, [rdx - 0x38]
     cmove   rcx, r13
     mov     rax, qword ptr [rcx]
     call    qword ptr [rax + 0xD8]
-    mov     rcx, r14
     mov     r14, qword ptr [rbx + 0xC8]
-    or      byte ptr [r14 + rcx], 4
-    test    esi, esi
+    or      byte ptr [r14 + rdi], 4
+.Ls_hit_next:
+    inc     rdi
+    dec     esi
     jnz     .Ls_hit_loop
 
-    # Restore xmm1 = 0x01 * 16 after virtual call(s)
+    # Restore xmm1 = 0x01 * 16 after virtual call(s); r14 already freshly loaded from [rbx+0xC8]
     mov     eax, 0x01010101
     movd    xmm1, eax
     pshufd  xmm1, xmm1, 0
-    add     rdi, 16
     sub     r15, 16
     jnz     .Ls_vec_loop
     jmp     .Ls_done
@@ -90,6 +88,7 @@ ef_vis_scan_sse2:
     test    r15, r15
     jz      .Ls_done
 .Ls_tail_loop:
+    mov     r14, qword ptr [rbx + 0xC8]
     cmp     byte ptr [r14 + rdi], 1
     jne     .Ls_tail_next
     lea     rax, [rdi + rdi*2]
@@ -144,41 +143,42 @@ ef_vis_scan_avx2:
 
 .La_vec_hit:
     vzeroupper
-    mov     esi, eax
+    mov     esi, 32
 .La_hit_loop:
-    bsf     ecx, esi
-    lea     eax, [esi - 1]
-    and     esi, eax
-    add     rcx, rdi
-    lea     rax, [rcx + rcx*2]
+    mov     r14, qword ptr [rbx + 0xC8]
+    cmp     byte ptr [r14 + rdi], 1
+    jne     .La_hit_next
+    lea     rax, [rdi + rdi*2]
     shl     rax, 3
     mov     rdx, qword ptr [rbx + 0x88]
     mov     rdx, qword ptr [rdx + rax]
-    mov     r14, rcx
     test    rdx, rdx
     lea     rcx, [rdx - 0x38]
     cmove   rcx, r13
     mov     rax, qword ptr [rcx]
     call    qword ptr [rax + 0xD8]
-    mov     rcx, r14
     mov     r14, qword ptr [rbx + 0xC8]
-    or      byte ptr [r14 + rcx], 4
-    test    esi, esi
+    or      byte ptr [r14 + rdi], 4
+.La_hit_next:
+    inc     rdi
+    dec     esi
     jnz     .La_hit_loop
 
+    sub     r15, 32
+    jz      .La_done_clean
+    cmp     r15, 32
+    jb      .La_tail_loop
     mov     eax, 0x01010101
     vmovd   xmm1, eax
     vpbroadcastb ymm1, xmm1
-    add     rdi, 32
-    sub     r15, 32
-    jnz     .La_vec_loop
-    jmp     .La_done
+    jmp     .La_vec_loop
 
 .La_tail_start:
     vzeroupper
     test    r15, r15
     jz      .La_done_clean
 .La_tail_loop:
+    mov     r14, qword ptr [rbx + 0xC8]
     cmp     byte ptr [r14 + rdi], 1
     jne     .La_tail_next
     lea     rax, [rdi + rdi*2]

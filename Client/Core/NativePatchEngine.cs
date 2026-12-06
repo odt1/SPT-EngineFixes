@@ -90,7 +90,7 @@ public static class NativePatchEngine
             return IntPtr.Zero;
 
         int allocSize = Math.Max(4096, (code.Length + 4095) & ~4095);
-        IntPtr mem = AllocNear(nearAddress, (UIntPtr)allocSize, PageExecuteReadWrite);
+        IntPtr mem = AllocNear(nearAddress, (UIntPtr)allocSize, PageReadWrite);
         if (mem == IntPtr.Zero)
         {
             _log?.LogError($"[NativePatchEngine] Failed to allocate near cave '{name}' ({allocSize} B near 0x{nearAddress.ToInt64():X}).");
@@ -98,9 +98,13 @@ public static class NativePatchEngine
         }
 
         Marshal.Copy(code, 0, mem, code.Length);
-        if (!keepWritable)
+        uint targetProtect = keepWritable ? PageExecuteReadWrite : PageExecuteRead;
+        if (!VirtualProtect(mem, (UIntPtr)allocSize, targetProtect, out _))
         {
-            VirtualProtect(mem, (UIntPtr)allocSize, PageExecuteRead, out _);
+            int err = Marshal.GetLastWin32Error();
+            _log?.LogError($"[NativePatchEngine] VirtualProtect(0x{targetProtect:X}) failed for cave '{name}' at 0x{mem.ToInt64():X} (Win32 error {err}).");
+            VirtualFree(mem, UIntPtr.Zero, MemRelease);
+            return IntPtr.Zero;
         }
         FlushInstructionCache(GetCurrentProcess(), mem, (UIntPtr)code.Length);
 
@@ -260,11 +264,14 @@ public static class NativePatchEngine
 
     internal sealed class BytePatch
     {
+        private readonly object _sync = new();
+        private volatile bool _applied;
+
         public string Name { get; }
         public IntPtr Address { get; }
         public byte[] Original { get; }
         public byte[] Patched { get; }
-        public bool Applied { get; private set; }
+        public bool Applied => _applied;
 
         public BytePatch(string name, IntPtr address, byte[] original, byte[] patched)
         {
@@ -278,39 +285,48 @@ public static class NativePatchEngine
 
         public bool SetEnabled(bool enable, ManualLogSource? log = null)
         {
-            if (enable == Applied)
-                return true;
-
-            if (enable)
+            if (!RuntimeGate.IsMainThread)
             {
-                if (!VerifyBytes(Address, Original))
-                {
-                    log?.LogWarning($"[NativePatchEngine] Byte mismatch before applying '{Name}' at 0x{Address.ToInt64():X}; skipping.");
-                    return false;
-                }
-                if (!NativeBridge.PatchBytesSafe(Address, Patched))
-                {
-                    log?.LogError($"[NativePatchEngine] PatchBytesSafe failed applying '{Name}' at 0x{Address.ToInt64():X}.");
-                    return false;
-                }
-                Applied = true;
-                return true;
+                log?.LogError($"[NativePatchEngine] SetEnabled('{Name}', {enable}) refused off main thread.");
+                return false;
             }
-            else
+
+            lock (_sync)
             {
-                if (!VerifyBytes(Address, Patched))
+                if (enable == _applied)
+                    return true;
+
+                if (enable)
                 {
-                    log?.LogWarning($"[NativePatchEngine] Byte mismatch before restoring '{Name}' at 0x{Address.ToInt64():X}; leaving untouched.");
-                    Applied = false;
-                    return false;
+                    if (!VerifyBytes(Address, Original))
+                    {
+                        log?.LogWarning($"[NativePatchEngine] Byte mismatch before applying '{Name}' at 0x{Address.ToInt64():X}; skipping.");
+                        return false;
+                    }
+                    if (!NativeBridge.PatchBytesSafe(Address, Patched))
+                    {
+                        log?.LogError($"[NativePatchEngine] PatchBytesSafe failed applying '{Name}' at 0x{Address.ToInt64():X}.");
+                        return false;
+                    }
+                    _applied = true;
+                    return true;
                 }
-                if (!NativeBridge.PatchBytesSafe(Address, Original))
+                else
                 {
-                    log?.LogError($"[NativePatchEngine] PatchBytesSafe failed restoring '{Name}' at 0x{Address.ToInt64():X}.");
-                    return false;
+                    if (!VerifyBytes(Address, Patched))
+                    {
+                        log?.LogWarning($"[NativePatchEngine] Byte mismatch before restoring '{Name}' at 0x{Address.ToInt64():X}; leaving untouched.");
+                        _applied = false;
+                        return false;
+                    }
+                    if (!NativeBridge.PatchBytesSafe(Address, Original))
+                    {
+                        log?.LogError($"[NativePatchEngine] PatchBytesSafe failed restoring '{Name}' at 0x{Address.ToInt64():X}.");
+                        return false;
+                    }
+                    _applied = false;
+                    return true;
                 }
-                Applied = false;
-                return true;
             }
         }
     }

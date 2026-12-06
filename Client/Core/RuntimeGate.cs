@@ -13,12 +13,15 @@ namespace EngineFixes.Core;
 /// </summary>
 internal static class RuntimeGate
 {
+    private static readonly object GateSync = new();
     private static readonly ConcurrentDictionary<ConfigEntryBase, string> FailedFeatures = new();
+    private static readonly ConcurrentDictionary<string, byte> FailedNullContexts = new(StringComparer.Ordinal);
     private static readonly ConcurrentQueue<string> PendingWarnings = new();
+    private static readonly ConcurrentQueue<(ConfigEntryBase Entry, string Reason)> PendingAnnotations = new();
 
     private static ManualLogSource? _log;
     private static int _mainThreadId;
-    private static volatile bool _applyFixesPending;
+    private static int _applyFixesPending;
     private static volatile bool _disabledAll;
     private static volatile bool _inHideout;
     private static volatile bool _inRaid;
@@ -53,8 +56,10 @@ internal static class RuntimeGate
         _log = log;
         _mainThreadId = Thread.CurrentThread.ManagedThreadId;
         FailedFeatures.Clear();
+        FailedNullContexts.Clear();
         while (PendingWarnings.TryDequeue(out _)) { }
-        _applyFixesPending = false;
+        while (PendingAnnotations.TryDequeue(out _)) { }
+        Interlocked.Exchange(ref _applyFixesPending, 0);
         _inHideout = false;
         _inRaid = false;
         _isFikaInstalled = false;
@@ -116,26 +121,29 @@ internal static class RuntimeGate
 
     public static void SyncVolatileGates()
     {
-        _disabledAll = Settings.DisableAllFixes != null && Settings.DisableAllFixes.Value;
+        lock (GateSync)
+        {
+            _disabledAll = Settings.DisableAllFixes != null && Settings.DisableAllFixes.Value;
 
-        if (Settings.EnableMemoryAndAllocOpt == null)
-            return;
+            if (Settings.EnableMemoryAndAllocOpt == null)
+                return;
 
-        GateReuseTlsBuffers = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseTlsBuffers);
-        GateReuseEmptyGuiLayout = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseEmptyGuiLayout);
-        GateTrimVanillaFrameAllocs = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.TrimVanillaFrameAllocs);
-        GateCacheCloudCommandBuffers = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.CacheCloudCommandBuffers);
-        GateOptimizeVolumetricLights = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.OptimizeVolumetricLights);
-        GateFixMipStreaming = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixMipStreaming);
+            GateReuseTlsBuffers = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseTlsBuffers);
+            GateReuseEmptyGuiLayout = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseEmptyGuiLayout);
+            GateTrimVanillaFrameAllocs = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.TrimVanillaFrameAllocs);
+            GateCacheCloudCommandBuffers = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.CacheCloudCommandBuffers);
+            GateOptimizeVolumetricLights = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.OptimizeVolumetricLights);
+            GateFixMipStreaming = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixMipStreaming);
 
-        GateFastMongoIdParse = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastMongoIdParse);
-        GateFastItemDeserializer = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastItemDeserializer);
-        GateFastWishlistEvents = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastWishlistEvents);
-        GateFastHandbookLookup = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastHandbookLookup);
-        GateFastFilterPanel = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastFilterPanel);
-        GateTrimTradingItemViewRebuilds = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.TrimTradingItemViewRebuilds);
-        GateFastCompoundExtraSize = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastCompoundExtraSize);
-        GateFastUiBindableEvents = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastUiBindableEvents);
+            GateFastMongoIdParse = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastMongoIdParse);
+            GateFastItemDeserializer = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastItemDeserializer);
+            GateFastWishlistEvents = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastWishlistEvents);
+            GateFastHandbookLookup = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastHandbookLookup);
+            GateFastFilterPanel = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastFilterPanel);
+            GateTrimTradingItemViewRebuilds = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.TrimTradingItemViewRebuilds);
+            GateFastCompoundExtraSize = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastCompoundExtraSize);
+            GateFastUiBindableEvents = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastUiBindableEvents);
+        }
     }
 
     /// <summary>
@@ -160,28 +168,40 @@ internal static class RuntimeGate
     /// </summary>
     public static void Fail(ConfigEntryBase? entry, Exception ex, string? context = null)
     {
+        string ctx = string.IsNullOrEmpty(context) ? "hook" : context!;
         string name = entry != null ? entry.Definition.Key : (context ?? "EngineFixes");
         string reason = $"{ex.GetType().Name}: {ex.Message}";
-        if (entry == null || FailedFeatures.TryAdd(entry, reason))
+        bool firstFailure = entry != null
+            ? FailedFeatures.TryAdd(entry, reason)
+            : FailedNullContexts.TryAdd(ctx, 0);
+
+        if (firstFailure)
         {
             SyncVolatileGates();
-            _log?.LogError($"[{name}] disabled after runtime error ({context ?? "hook"}): {ex}");
+            if (entry != null)
+                PendingAnnotations.Enqueue((entry, $"failed: {ctx}"));
+            _log?.LogError($"[{name}] disabled after runtime error ({ctx}): {ex}");
             PendingWarnings.Enqueue($"EngineFixes disabled '{name}' after an error (see LogOutput.log).");
-            _applyFixesPending = true;
+            Interlocked.Exchange(ref _applyFixesPending, 1);
+        }
+    }
+
+    public static void FlushPendingAnnotations()
+    {
+        while (PendingAnnotations.TryDequeue(out var item))
+        {
+            AnnotateConfigEntry(item.Entry, item.Reason);
         }
     }
 
     public static void RequestApplyFixes()
     {
-        _applyFixesPending = true;
+        Interlocked.Exchange(ref _applyFixesPending, 1);
     }
 
     public static bool ConsumeApplyFixesPending()
     {
-        if (!_applyFixesPending)
-            return false;
-        _applyFixesPending = false;
-        return true;
+        return Interlocked.Exchange(ref _applyFixesPending, 0) != 0;
     }
 
     public static void QueueWarning(string message)
@@ -213,8 +233,10 @@ internal static class RuntimeGate
     public static void ResetAll()
     {
         FailedFeatures.Clear();
+        FailedNullContexts.Clear();
         while (PendingWarnings.TryDequeue(out _)) { }
-        _applyFixesPending = false;
+        while (PendingAnnotations.TryDequeue(out _)) { }
+        Interlocked.Exchange(ref _applyFixesPending, 0);
         _disabledAll = false;
         _inHideout = false;
         _inRaid = false;

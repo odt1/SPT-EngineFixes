@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -d "/c/msys64/ucrt64/bin" ]]; then
+    export PATH="/c/msys64/ucrt64/bin:$PATH"
+fi
+
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 

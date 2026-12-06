@@ -101,7 +101,7 @@ internal static class BuildVerifier
                 return false;
 
             uint peOff = *(uint*)(p + 0x3C);
-            if (peOff < 0x40 || peOff > 0x10000)
+            if (peOff < 0x40 || peOff > 0x1000)
                 return false;
 
             // PE signature + COFF header (24 bytes total before OptionalHeader)

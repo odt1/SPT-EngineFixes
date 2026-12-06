@@ -483,12 +483,12 @@ internal static class UnityShaderPatches
     };
 
     private static bool _ready;
-    private static bool _loggedOn;
+    private static int _loggedAppliedCount = -1;
 
     internal static void Init(ManualLogSource log)
     {
         _ready = BuildVerifier.UnityPlayerMatched && BuildVerifier.UnityPlayerBase != IntPtr.Zero && NativeBridge.Available;
-        _loggedOn = false;
+        _loggedAppliedCount = -1;
 
         if (!_ready && Settings.FastUnityShaderProps != null)
         {
@@ -525,12 +525,11 @@ internal static class UnityShaderPatches
                 applied++;
         }
 
-        bool isOn = applied > 0;
-        if (isOn != _loggedOn)
+        if (applied != _loggedAppliedCount && (_loggedAppliedCount >= 0 || applied > 0))
         {
-            _loggedOn = isOn;
+            _loggedAppliedCount = applied;
             string isa = NativeBridge.HasAvx2 ? "AVX2" : "SSE2";
-            log.LogInfo($"[UnityShaderPatches] Shader property & packing patches ({isa}): {(isOn ? $"ON ({applied}/{Slots.Length})" : "OFF")}");
+            log.LogInfo($"[UnityShaderPatches] Shader property & packing patches ({isa}): {(applied > 0 ? $"ON ({applied}/{Slots.Length})" : "OFF")}");
         }
     }
 
@@ -539,6 +538,6 @@ internal static class UnityShaderPatches
         for (int i = Slots.Length - 1; i >= 0; i--)
             Slots[i].Shutdown(log);
         _ready = false;
-        _loggedOn = false;
+        _loggedAppliedCount = -1;
     }
 }

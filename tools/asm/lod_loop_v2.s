@@ -38,12 +38,15 @@
 #    sqrtss + mask_slot (with vzeroupper in AVX2) for percentage/SpeedTree/animated fades,
 #    negative dist2, or any NaN input.
 #
-# Patch site: exact 19 bytes at RVA 0x4FC7C0 -> jmp [rip+0] + cave + 5 nops.
+# Patch site: exact 19 bytes at RVA 0x4FC7C0 -> E9 rel32 (5B) + 14 nops.
 # Address slots per routine (filled at runtime):
 #   *_back_slot = RVA 0x4FC872
 #   *_mask_slot = RVA 0x4FC400 (LODGroupManager::CalculateLODMask)
 #   *_sqrt_slot = RVA 0x18343FC (CRT sqrtf negative-input helper)
-#   *_cell_slot = writable 8-byte pass counter (allocated by UnityLodLoopV2Patch)
+#   *_cell_slot = writable 16-byte LodGroupNative BitsetControl block:
+#                 [+0x00] uint32 passCounter (atomically incremented via lock xadd)
+#                 [+0x04] uint32 bitCapacity (slot bits covered by bitsPtr; multiple of 256, 0 = inactive)
+#                 [+0x08] uint8_t* bitsPtr   (out-of-band forced-cull bitset; bit i == 1 iff force-culled by us)
 
 .globl lod_loop_v2_avx2, lod_loop_v2_avx2_end
 .globl lod_loop_v2_avx2_back_slot, lod_loop_v2_avx2_mask_slot
@@ -58,9 +61,9 @@
 # ==============================================================================
 lod_loop_v2_avx2:
     mov       rax, qword ptr [rip + lod_loop_v2_avx2_cell_slot]
-    mov       edx, dword ptr [rax]
+    mov       edx, 1
+    lock xadd dword ptr [rax], edx
     inc       edx
-    mov       dword ptr [rax], edx
     mov       dword ptr [rsp + 0x3c], edx
 
     cmp       rbx, r14
@@ -91,8 +94,23 @@ lod_loop_v2_avx2:
     cmp       al, byte ptr [rsp + 0x3c]
     je        .La_refresh32
 
+    mov       rdx, qword ptr [rip + lod_loop_v2_avx2_cell_slot]
+    mov       ecx, dword ptr [rdx + 4]
+    lea       rax, [rbx + 32]
+    cmp       rax, rcx
+    ja        .La_refresh32
+    mov       rdx, qword ptr [rdx + 8]
+    test      rdx, rdx
+    jz        .La_refresh32
+    mov       rcx, rbx
+    shr       rcx, 3
+    mov       eax, dword ptr [rdx + rcx]
+    test      eax, eax
+    jz        .La_refresh32
+
     vpcmpeqb  ymm0, ymm5, ymmword ptr [r8 + rbx]
     vpmovmskb r11d, ymm0
+    and       r11d, eax
     xor       r11d, -1
     jz        .La_skip32
     jmp       .La_bit_loop
@@ -134,7 +152,21 @@ lod_loop_v2_avx2:
     mov       eax, ebx
     shr       eax, 13
     cmp       al, byte ptr [rsp + 0x3c]
-    jne       .La_next1
+    je        .La_scalar_eval
+    mov       rdx, qword ptr [rip + lod_loop_v2_avx2_cell_slot]
+    mov       ecx, dword ptr [rdx + 4]
+    cmp       rbx, rcx
+    jae       .La_scalar_eval
+    mov       rdx, qword ptr [rdx + 8]
+    test      rdx, rdx
+    jz        .La_scalar_eval
+    mov       rcx, rbx
+    shr       rcx, 3
+    movzx     eax, byte ptr [rdx + rcx]
+    mov       ecx, ebx
+    and       ecx, 7
+    bt        eax, ecx
+    jc        .La_next1
 .La_scalar_eval:
     lea       r13, [r10 + rdi]
     mov       rdx, rbp
@@ -296,9 +328,9 @@ lod_loop_v2_avx2_end:
 .balign 16, 0x90
 lod_loop_v2_sse2:
     mov       rax, qword ptr [rip + lod_loop_v2_sse2_cell_slot]
-    mov       edx, dword ptr [rax]
+    mov       edx, 1
+    lock xadd dword ptr [rax], edx
     inc       edx
-    mov       dword ptr [rax], edx
     mov       dword ptr [rsp + 0x3c], edx
 
     cmp       rbx, r14
@@ -329,9 +361,24 @@ lod_loop_v2_sse2:
     cmp       al, byte ptr [rsp + 0x3c]
     je        .Ls_refresh16
 
+    mov       rdx, qword ptr [rip + lod_loop_v2_sse2_cell_slot]
+    mov       ecx, dword ptr [rdx + 4]
+    lea       rax, [rbx + 16]
+    cmp       rax, rcx
+    ja        .Ls_refresh16
+    mov       rdx, qword ptr [rdx + 8]
+    test      rdx, rdx
+    jz        .Ls_refresh16
+    mov       rcx, rbx
+    shr       rcx, 3
+    movzx     eax, word ptr [rdx + rcx]
+    test      eax, eax
+    jz        .Ls_refresh16
+
     movdqu    xmm0, xmmword ptr [r8 + rbx]
     pcmpeqb   xmm0, xmm5
     pmovmskb  r11d, xmm0
+    and       r11d, eax
     xor       r11d, 0xffff
     jz        .Ls_skip16
     jmp       .Ls_bit_loop
@@ -373,7 +420,21 @@ lod_loop_v2_sse2:
     mov       eax, ebx
     shr       eax, 13
     cmp       al, byte ptr [rsp + 0x3c]
-    jne       .Ls_next1
+    je        .Ls_scalar_eval
+    mov       rdx, qword ptr [rip + lod_loop_v2_sse2_cell_slot]
+    mov       ecx, dword ptr [rdx + 4]
+    cmp       rbx, rcx
+    jae       .Ls_scalar_eval
+    mov       rdx, qword ptr [rdx + 8]
+    test      rdx, rdx
+    jz        .Ls_scalar_eval
+    mov       rcx, rbx
+    shr       rcx, 3
+    movzx     eax, byte ptr [rdx + rcx]
+    mov       ecx, ebx
+    and       ecx, 7
+    bt        eax, ecx
+    jc        .Ls_next1
 .Ls_scalar_eval:
     lea       r13, [r10 + rdi]
     mov       rdx, rbp

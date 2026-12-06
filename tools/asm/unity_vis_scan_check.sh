@@ -3,17 +3,19 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$DIR"
 DLL="${1:-${SPT_PATH:-/c/Games/SPT}/UnityPlayer.dll}"
 PY="$(command -v python3 || command -v python)"
+TMPDIR_WORK=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
 
-as --64 unity_vis_scan.s -o unity_vis_scan.o
+as --64 "$DIR/unity_vis_scan.s" -o "$TMPDIR_WORK/unity_vis_scan.o"
 
-"$PY" - "$DIR/../../Client/NativePatches/UnityLoopPatches.cs" "$DLL" <<'PY'
-import re, struct, subprocess, sys
+"$PY" - "$DIR/../../Client/NativePatches/UnityLoopPatches.cs" "$DLL" "$TMPDIR_WORK" <<'PY'
+import os, re, struct, subprocess, sys
 
-cs_path, dll_path = sys.argv[1:]
-obj = "unity_vis_scan.o"
+cs_path, dll_path, work = sys.argv[1:]
+obj = os.path.join(work, "unity_vis_scan.o")
+bin_path = os.path.join(work, "unity_vis_scan.bin")
 nm = subprocess.check_output(["nm", "-n", obj], text=True)
 syms = {}
 for line in nm.splitlines():
@@ -21,8 +23,8 @@ for line in nm.splitlines():
     if len(parts) == 3:
         syms[parts[2]] = int(parts[0], 16)
 
-subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, "unity_vis_scan.bin"])
-data = open("unity_vis_scan.bin", "rb").read()
+subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, bin_path])
+data = open(bin_path, "rb").read()
 
 src = open(cs_path, encoding="utf-8").read()
 def extract_array(name):
@@ -67,7 +69,7 @@ for sym_name, cs_arr, cs_slot in [
 print("bytes OK: VisibilityScanOriginal (14B @ 0x3EE942) matches UnityPlayer.dll & UnityLoopPatches.cs")
 PY
 
-cat > _tramp_vis.s <<'EOF'
+cat > "$TMPDIR_WORK/_tramp_vis.s" <<'EOF'
     .intel_syntax noprefix
     .text
     .globl run_vis_cave_tramp
@@ -98,9 +100,9 @@ ef_test_vis_ret:
     pop     rbx
     ret
 EOF
-as --64 _tramp_vis.s -o _tramp_vis.o
+as --64 "$TMPDIR_WORK/_tramp_vis.s" -o "$TMPDIR_WORK/_tramp_vis.o"
 
-cat > _test_vis_scan.c <<'EOF'
+cat > "$TMPDIR_WORK/_test_vis_scan.c" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -146,6 +148,11 @@ _Static_assert(sizeof(FakeNodeSlot) == 0x18, "node stride");
 static FakeRendererScene *g_scene = NULL;
 static uint8_t *g_alt_flags = NULL;
 static int g_realloc_on_id = -1;
+static int g_mutate_on_id = -1;
+static int g_mutate_clear_id1 = -1;
+static int g_mutate_clear_id2 = -1;
+static int g_mutate_set_id1 = -1;
+static int g_mutate_set_id2 = -1;
 static int g_call_order[512];
 static int g_call_count = 0;
 
@@ -157,6 +164,13 @@ static void __attribute__((noinline)) fake_notify_visible(void *self) {
     // Simulate reallocation of [rbx + 0xC8] inside virtual callback
     if (r->id == g_realloc_on_id && g_alt_flags != NULL) {
         g_scene->flags = g_alt_flags;
+    }
+    // Simulate re-entrant mutation of later lanes inside the same 16B/32B chunk
+    if (r->id == g_mutate_on_id) {
+        if (g_mutate_clear_id1 >= 0) g_scene->flags[g_mutate_clear_id1] = 5;
+        if (g_mutate_clear_id2 >= 0) g_scene->flags[g_mutate_clear_id2] = 0;
+        if (g_mutate_set_id1 >= 0)   g_scene->flags[g_mutate_set_id1] = 1;
+        if (g_mutate_set_id2 >= 0)   g_scene->flags[g_mutate_set_id2] = 1;
     }
 }
 
@@ -197,6 +211,8 @@ static int test_variant(const char *name, const unsigned char *code, size_t len,
         g_scene = &scene;
         g_alt_flags = flags2;
         g_realloc_on_id = (expected_n > 0) ? expected_ids[0] : -1;
+        g_mutate_on_id = -1;
+        g_mutate_clear_id1 = g_mutate_clear_id2 = g_mutate_set_id1 = g_mutate_set_id2 = -1;
         g_call_count = 0;
 
         run_vis_cave_tramp(mem, &scene, (uint64_t)n);
@@ -234,8 +250,79 @@ static int test_variant(const char *name, const unsigned char *code, size_t len,
         free(flags2);
     }
 
+    // Re-entrant callback mutation test (with and without simultaneous flags reallocation):
+    // Inside a single 16B & 32B chunk [0..31], lanes 2, 11, 25 start as 1; lanes 14, 29 start as 0.
+    // Callback on lane 2 sets lane 11 -> 5, lane 25 -> 0, lane 14 -> 1, lane 29 -> 1.
+    // Lanes 11 and 25 MUST NOT fire; lanes 14 and 29 MUST fire; exact order: [2, 14, 29, 40].
+    for (int with_realloc = 0; with_realloc <= 1; with_realloc++) {
+        enum { N = 69 };
+        FakeRenderer *rends = (FakeRenderer *)calloc(N, sizeof(FakeRenderer));
+        FakeNodeSlot *nodes = (FakeNodeSlot *)calloc(N, sizeof(FakeNodeSlot));
+        uint8_t *flags1 = (uint8_t *)calloc(N + 64, 1);
+        uint8_t *flags2 = (uint8_t *)calloc(N + 64, 1);
+        for (int i = 0; i < N; i++) {
+            rends[i].vtbl = g_vtbl;
+            rends[i].id = i;
+            nodes[i].nodePtr = (uint8_t *)&rends[i] + 0x38;
+        }
+        flags1[2] = flags2[2] = 1;
+        flags1[11] = flags2[11] = 1;
+        flags1[25] = flags2[25] = 1;
+        flags1[40] = flags2[40] = 1;
+        flags1[67] = flags2[67] = 1; // tail lane
+
+        FakeRendererScene scene;
+        memset(&scene, 0, sizeof(scene));
+        scene.nodes = nodes;
+        scene.flags = flags1;
+        g_scene = &scene;
+        g_alt_flags = flags2;
+        g_realloc_on_id = with_realloc ? 2 : -1;
+        g_mutate_on_id = 2;
+        g_mutate_clear_id1 = 11;
+        g_mutate_clear_id2 = 25;
+        g_mutate_set_id1 = 14;
+        g_mutate_set_id2 = 29;
+        g_call_count = 0;
+
+        run_vis_cave_tramp(mem, &scene, N);
+
+        const int want_order[] = { 2, 14, 29, 40, 67 };
+        const int want_n = (int)(sizeof(want_order) / sizeof(want_order[0]));
+        if (g_call_count != want_n) {
+            fprintf(stderr, "FAIL %s reentrant(realloc=%d): call_count=%d expected=%d\n",
+                    name, with_realloc, g_call_count, want_n);
+            return 1;
+        }
+        for (int k = 0; k < want_n; k++) {
+            if (g_call_order[k] != want_order[k]) {
+                fprintf(stderr, "FAIL %s reentrant(realloc=%d): order[%d]=%d expected=%d\n",
+                        name, with_realloc, k, g_call_order[k], want_order[k]);
+                return 1;
+            }
+        }
+        if (rends[11].called != 0 || rends[25].called != 0) {
+            fprintf(stderr, "FAIL %s reentrant(realloc=%d): mutated lanes fired! called[11]=%d called[25]=%d\n",
+                    name, with_realloc, rends[11].called, rends[25].called);
+            return 1;
+        }
+        if (scene.flags[2] != 5 || scene.flags[11] != 5 || scene.flags[25] != 0 ||
+            scene.flags[14] != 5 || scene.flags[29] != 5 || scene.flags[40] != 5 || scene.flags[67] != 5) {
+            fprintf(stderr, "FAIL %s reentrant(realloc=%d): bad final flags [%u,%u,%u,%u,%u,%u,%u]\n",
+                    name, with_realloc, scene.flags[2], scene.flags[11], scene.flags[25],
+                    scene.flags[14], scene.flags[29], scene.flags[40], scene.flags[67]);
+            return 1;
+        }
+
+        free(rends);
+        free(nodes);
+        free(flags1);
+        free(flags2);
+    }
+
     VirtualFree(mem, 0, MEM_RELEASE);
-    printf("PASS %s (%zu bytes, realloc-safe, all %zu sizes)\n", name, len, sizeof(sizes) / sizeof(sizes[0]));
+    printf("PASS %s (%zu bytes, realloc-safe + reentrant same-chunk mutation safe, all %zu sizes)\n",
+           name, len, sizeof(sizes) / sizeof(sizes[0]));
     return 0;
 }
 
@@ -252,6 +339,5 @@ int main(void) {
 }
 EOF
 
-gcc -O2 _test_vis_scan.c _tramp_vis.o unity_vis_scan.o -o _test_vis_scan.exe
-./_test_vis_scan.exe
-rm -f _test_vis_scan.c _tramp_vis.s _tramp_vis.o _test_vis_scan.exe unity_vis_scan.o unity_vis_scan.bin
+gcc -O2 "$TMPDIR_WORK/_test_vis_scan.c" "$TMPDIR_WORK/_tramp_vis.o" "$TMPDIR_WORK/unity_vis_scan.o" -o "$TMPDIR_WORK/_test_vis_scan.exe"
+"$TMPDIR_WORK/_test_vis_scan.exe"

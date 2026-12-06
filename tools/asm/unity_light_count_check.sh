@@ -3,17 +3,19 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$DIR"
 DLL="${1:-${SPT_PATH:-/c/Games/SPT}/UnityPlayer.dll}"
 PY="$(command -v python3 || command -v python)"
+TMPDIR_WORK=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
 
-as --64 unity_light_count.s -o unity_light_count.o
+as --64 "$DIR/unity_light_count.s" -o "$TMPDIR_WORK/unity_light_count.o"
 
-"$PY" - "$DIR/../../Client/NativePatches/UnityLoopPatches.cs" "$DLL" <<'PY'
-import re, struct, subprocess, sys
+"$PY" - "$DIR/../../Client/NativePatches/UnityLoopPatches.cs" "$DLL" "$TMPDIR_WORK" <<'PY'
+import os, re, struct, subprocess, sys
 
-cs_path, dll_path = sys.argv[1:]
-obj = "unity_light_count.o"
+cs_path, dll_path, work = sys.argv[1:]
+obj = os.path.join(work, "unity_light_count.o")
+bin_path = os.path.join(work, "unity_light_count.bin")
 nm = subprocess.check_output(["nm", "-n", obj], text=True)
 syms = {}
 for line in nm.splitlines():
@@ -21,8 +23,8 @@ for line in nm.splitlines():
     if len(parts) == 3:
         syms[parts[2]] = int(parts[0], 16)
 
-subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, "unity_light_count.bin"])
-data = open("unity_light_count.bin", "rb").read()
+subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, bin_path])
+data = open(bin_path, "rb").read()
 s = syms["ef_light_count_inline"]
 e = syms["ef_light_count_inline_end"]
 chunk = data[s:e]
@@ -54,7 +56,7 @@ assert extract_array("LightCountReplacement") == chunk, "LightCountReplacement d
 print(f"bytes OK: LightCount (32B @ 0x3FC771) matches UnityPlayer.dll & UnityLoopPatches.cs")
 PY
 
-cat > _test_light_count.c <<'EOF'
+cat > "$TMPDIR_WORK/_test_light_count.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -136,6 +138,5 @@ int main(void) {
 }
 EOF
 
-gcc -O2 _test_light_count.c unity_light_count.o -o _test_light_count.exe
-./_test_light_count.exe
-rm -f _test_light_count.c _test_light_count.exe unity_light_count.o unity_light_count.bin
+gcc -O2 "$TMPDIR_WORK/_test_light_count.c" "$TMPDIR_WORK/unity_light_count.o" -o "$TMPDIR_WORK/_test_light_count.exe"
+"$TMPDIR_WORK/_test_light_count.exe"

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks UnityLodLoopV2Patch:
-# 1. lod_loop_v2.s assembles with 0 relocations to exact AVX2 (712B) and SSE2 (704B) routines
+# 1. lod_loop_v2.s assembles with 0 relocations to exact AVX2 and SSE2 routines
 #    delimited by explicit *_end symbols, with all trailing COFF padding bytes == 0x90.
 # 2. Original (19B) matches UnityPlayer.dll at RVA 0x4FC7C0; RoutineAvx2, RoutineSse2, slot
 #    offsets, RVAs, and consistent line endings in UnityLodLoopV2Patch.cs match byte-for-byte.
@@ -511,6 +511,26 @@ struct LodParams {
     float camZ;      /* +0x0C */
 };
 
+struct BitsetControl {
+    uint32_t passCounter; /* +0x00 (atomic lock xadd) */
+    uint32_t bitCapacity; /* +0x04 (slot bits covered by bitsPtr; multiple of 256) */
+    uint8_t *bitsPtr;     /* +0x08 (out-of-band forced-cull bitset) */
+};
+_Static_assert(sizeof(struct BitsetControl) == 16, "BitsetControl size == 16");
+_Static_assert(offsetof(struct BitsetControl, passCounter) == 0, "passCounter == 0");
+_Static_assert(offsetof(struct BitsetControl, bitCapacity) == 4, "bitCapacity == 4");
+_Static_assert(offsetof(struct BitsetControl, bitsPtr) == 8, "bitsPtr == 8");
+
+static void set_bit(uint8_t *bits, uint64_t idx)
+{
+    bits[idx >> 3] |= (uint8_t)(1u << (idx & 7));
+}
+
+static void clear_bit(uint8_t *bits, uint64_t idx)
+{
+    bits[idx >> 3] &= (uint8_t)~(1u << (idx & 7));
+}
+
 struct RunArgs {
     struct LodManager *manager;
     const struct LodParams *params;
@@ -680,10 +700,12 @@ void mock_mask_c(const struct LodSlot *slot, float dist, uint32_t max_lod,
 static void oracle_run_perspective(const struct LodManager *mgr, const struct LodParams *p,
                                    uint8_t *masks, float *fades, uint64_t count,
                                    float scale2, float fade_param, uint8_t max_lod_bit,
-                                   uint32_t next_counter)
+                                   uint32_t next_counter, const struct BitsetControl *ctrl)
 {
     for (uint64_t i = 1; i < count; i++) {
-        if (masks[i] == 0x80 && (((uint32_t)(i >> 13) & 255u) != (next_counter & 255u)))
+        int forced_bit = (i < ctrl->bitCapacity && ctrl->bitsPtr != NULL &&
+                          (((ctrl->bitsPtr[i >> 3] >> (i & 7)) & 1u) != 0));
+        if (masks[i] == 0x80 && forced_bit && (((uint32_t)(i >> 13) & 255u) != (next_counter & 255u)))
             continue;
         const struct LodSlot *s = &mgr->slots[i];
         float dx = s->x - p->camX;
@@ -758,7 +780,7 @@ static struct LodSlot make_slot(float x, float y, float z, float max_d, uint32_t
 
 static void *alloc_cave(const unsigned char *code, size_t len,
                         size_t back_off, size_t mask_off, size_t sqrt_off, size_t cell_off,
-                        uint64_t *cell)
+                        struct BitsetControl *ctrl)
 {
     uint8_t *mem = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!mem) { fprintf(stderr, "VirtualAlloc failed\n"); exit(1); }
@@ -766,7 +788,7 @@ static void *alloc_cave(const unsigned char *code, size_t len,
     *(uint64_t *)(mem + back_off) = (uint64_t)(uintptr_t)lod_v2_back;
     *(uint64_t *)(mem + mask_off) = (uint64_t)(uintptr_t)mock_mask_thunk;
     *(uint64_t *)(mem + sqrt_off) = (uint64_t)(uintptr_t)mock_sqrt_thunk;
-    *(uint64_t *)(mem + cell_off) = (uint64_t)(uintptr_t)cell;
+    *(uint64_t *)(mem + cell_off) = (uint64_t)(uintptr_t)ctrl;
     DWORD oldp;
     VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &oldp);
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
@@ -779,11 +801,16 @@ static uint8_t max_lod_bit_of(uint32_t max_lod)
     return (uint8_t)(1u << c);
 }
 
-static int run_suite(const char *vname, void *cave, uint64_t *cell)
+static int run_suite(const char *vname, void *cave, struct BitsetControl *ctrl)
 {
     int failed = 0;
     uint64_t regs[29];
     struct LodParams params = { 0, 10.0f, -5.0f, 20.0f };
+    enum { BITS_CAP = 32768, BITS_BYTES = BITS_CAP / 8 };
+    uint8_t *bits_buf = (uint8_t *)calloc(BITS_BYTES, 1);
+    if (!bits_buf) { fprintf(stderr, "calloc(bits_buf) failed\n"); return 1; }
+    ctrl->bitCapacity = BITS_CAP;
+    ctrl->bitsPtr = bits_buf;
 
     /* --- Test 1: Boundary counts (1, 2, 16, 17, 32, 33, 64, 65) with zero-call fast path --- */
     const uint64_t counts[] = { 1, 2, 16, 17, 32, 33, 64, 65 };
@@ -796,18 +823,20 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         uint8_t *ref_m = (uint8_t *)calloc(n + 4, 1);
         float *got_f = (float *)calloc(n + 4, sizeof(float));
         float *ref_f = (float *)calloc(n + 4, sizeof(float));
+        memset(bits_buf, 0, BITS_BYTES);
         for (uint64_t i = 1; i < n; i++) {
             float dist = (float)((i * 17) % 260);
             slots[i] = make_slot(params.camX + dist, params.camY, params.camZ, 200.0f, 4, d4, f0, (i % 7 == 0) ? 0x04 : 0);
             got_m[i] = ref_m[i] = (i % 5 == 0) ? 0x80 : 0x01;
+            if (i % 5 == 0) set_bit(bits_buf, i);
             got_f[i] = ref_f[i] = 0.25f;
         }
         struct LodManager mgr = { .slots = slots, .maxLod = 0 };
-        *cell = 5; /* block 5 -> block 0 NOT refreshed */
+        ctrl->passCounter = 5; /* block 5 -> block 0 NOT refreshed */
         g_mask_calls = g_sqrt_calls = g_misaligned_calls = 0;
         struct RunArgs args = { &mgr, &params, got_m, got_f, n, 1.0f, 0.1f, max_lod_bit_of(0) };
         run_lod_v2(cave, &args, regs);
-        oracle_run_perspective(&mgr, &params, ref_m, ref_f, n, 1.0f, 0.1f, max_lod_bit_of(0), 6);
+        oracle_run_perspective(&mgr, &params, ref_m, ref_f, n, 1.0f, 0.1f, max_lod_bit_of(0), 6, ctrl);
         char tag[64];
         snprintf(tag, sizeof tag, "%s/count=%llu", vname, (unsigned long long)n);
         failed |= check_regs(tag, regs, &args);
@@ -817,7 +846,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
                     tag, (unsigned long long)g_mask_calls, (unsigned long long)g_sqrt_calls);
             failed = 1;
         }
-        if (*cell != 6) { fprintf(stderr, "FAIL [%s]: cell=%llu want 6\n", tag, (unsigned long long)*cell); failed = 1; }
+        if (ctrl->passCounter != 6) { fprintf(stderr, "FAIL [%s]: passCounter=%u want 6\n", tag, ctrl->passCounter); failed = 1; }
         free(slots); free(got_m); free(ref_m); free(got_f); free(ref_f);
     }
 
@@ -832,6 +861,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             memset(slots, 0, sizeof slots);
             memset(got_m, 0x80, sizeof got_m);
             memset(got_f, 0, sizeof got_f);
+            memset(bits_buf, 0xFF, (N + 7) / 8);
             for (int i = 1; i < N; i++) {
                 /* Deliberately make forced=0 on 0x80 slots so skipping vs reading is distinguishable */
                 slots[i] = make_slot(params.camX + 5.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0);
@@ -844,11 +874,11 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             memcpy(ref_f, got_f, sizeof got_f);
 
             struct LodManager mgr = { .slots = slots, .maxLod = 0 };
-            *cell = 10; /* next = 11 -> block 0 not refreshed */
+            ctrl->passCounter = 10; /* next = 11 -> block 0 not refreshed */
             g_mask_calls = g_sqrt_calls = 0;
             struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.1f, max_lod_bit_of(0) };
             run_lod_v2(cave, &args, regs);
-            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.1f, max_lod_bit_of(0), 11);
+            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.1f, max_lod_bit_of(0), 11, ctrl);
             char tag[64];
             snprintf(tag, sizeof tag, "%s/bit=%d", vname, k);
             failed |= check_regs(tag, regs, &args);
@@ -867,6 +897,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         uint8_t *masks = (uint8_t *)malloc(N);
         float *fades = (float *)calloc(N, sizeof(float));
         memset(masks, 0x80, N);
+        memset(bits_buf, 0xFF, (N + 7) / 8);
         for (uint64_t i = 1; i < N; i++) {
             slots[i] = make_slot(params.camX + 15.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0x80);
         }
@@ -877,7 +908,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         }
 
         struct LodManager mgr = { .slots = slots, .maxLod = 0 };
-        *cell = 0;
+        ctrl->passCounter = 0;
         g_mask_calls = g_sqrt_calls = 0;
 
         /* Pass 1: counter=1 -> ONLY block 1 (8192..16383) refreshed! */
@@ -897,7 +928,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             failed = 1;
         }
         /* Jump counter to 254 -> pass 255: block 255 -> block 0 STILL 0x80! */
-        *cell = 254;
+        ctrl->passCounter = 254;
         run_lod_v2(cave, &args, regs);
         if (masks[1] != 0x80 || masks[31] != 0x80 || masks[32] != 0x80 || masks[8191] != 0x80) {
             fprintf(stderr, "FAIL [%s/refresh/pass255]: block 0 refreshed early: m[1]=%#x m[31]=%#x m[32]=%#x m[8191]=%#x\n",
@@ -906,10 +937,10 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         }
         /* Pass 256: counter=256 (low byte == 0) -> block 0 (1..8191) refreshed! */
         run_lod_v2(cave, &args, regs);
-        if (*cell != 256 || masks[1] != 0x02 || masks[15] != 0x02 || masks[16] != 0x02 ||
+        if (ctrl->passCounter != 256 || masks[1] != 0x02 || masks[15] != 0x02 || masks[16] != 0x02 ||
             masks[31] != 0x02 || masks[32] != 0x02 || masks[8190] != 0x02 || masks[8191] != 0x02) {
-            fprintf(stderr, "FAIL [%s/refresh/pass256]: block 0 missed: cell=%llu m[1]=%#x m[31]=%#x m[32]=%#x m[8191]=%#x\n",
-                    vname, (unsigned long long)*cell, masks[1], masks[31], masks[32], masks[8191]);
+            fprintf(stderr, "FAIL [%s/refresh/pass256]: block 0 missed: passCounter=%u m[1]=%#x m[31]=%#x m[32]=%#x m[8191]=%#x\n",
+                    vname, ctrl->passCounter, masks[1], masks[31], masks[32], masks[8191]);
             failed = 1;
         }
         if (g_mask_calls != 0 || g_sqrt_calls != 0) {
@@ -937,6 +968,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             float got_f[N], ref_f[N];
             memset(slots, 0, sizeof slots);
             memset(got_m, 0x01, sizeof got_m);
+            memset(bits_buf, 0, (N + 7) / 8);
             for (int i = 0; i < N; i++) got_f[i] = 0.75f;
 
             int idx = 1;
@@ -973,17 +1005,20 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             for (; idx < N; idx++) {
                 float d = (float)((idx * 13) % 230);
                 slots[idx] = make_slot(params.camX + d * 0.6f, params.camY + d * 0.8f, params.camZ, 200.0f, 8, d8, f8, 0);
-                if (idx % 4 == 0) got_m[idx] = 0x80;
+                if (idx % 4 == 0) {
+                    got_m[idx] = 0x80;
+                    if (idx % 8 == 0) set_bit(bits_buf, (uint64_t)idx);
+                }
             }
 
             memcpy(ref_m, got_m, sizeof got_m);
             memcpy(ref_f, got_f, sizeof got_f);
             struct LodManager mgr = { .slots = slots, .maxLod = ml };
-            *cell = 10;
+            ctrl->passCounter = 10;
             g_mask_calls = g_sqrt_calls = 0;
             struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.5f * 1.5f, 0.25f, mlb };
             run_lod_v2(cave, &args, regs);
-            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.5f * 1.5f, 0.25f, mlb, 11);
+            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.5f * 1.5f, 0.25f, mlb, 11, ctrl);
             char tag[64];
             snprintf(tag, sizeof tag, "%s/fast_maxLod=%u", vname, ml);
             failed |= check_regs(tag, regs, &args);
@@ -1005,6 +1040,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         memset(slots, 0, sizeof slots);
         memset(got_m, 0x80, sizeof got_m);
         memset(got_f, 0, sizeof got_f);
+        memset(bits_buf, 0xFF, (N + 7) / 8);
 
         /* Place fade cases both in scalar prefix (1..31) and in vector chunk [32..63] */
         const int bases[2] = { 1, 32 };
@@ -1012,31 +1048,31 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             int k = bases[b];
             /* Percentage cross-fade: inside transition zone & outside transition zone */
             uint32_t f_pct[4] = { f2u(4.0f), f2u(5.0f), f2u(10.0f), f2u(20.0f) };
-            slots[k]   = make_slot(params.camX + 8.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_pct, 0); got_m[k]   = 0x01; k++;
-            slots[k]   = make_slot(params.camX + 3.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_pct, 0); got_m[k]   = 0x01; k++;
+            slots[k]   = make_slot(params.camX + 8.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_pct, 0); got_m[k]   = 0x01; clear_bit(bits_buf, (uint64_t)k); k++;
+            slots[k]   = make_slot(params.camX + 3.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_pct, 0); got_m[k]   = 0x01; clear_bit(bits_buf, (uint64_t)k); k++;
             /* SpeedTree: LOD 0 (uses slot.size) and LOD 2 (uses distances[1]) */
             uint32_t f_st[4] = { 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u };
-            slots[k]   = make_slot(params.camX + 5.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_st,  0); got_m[k]   = 0x01; k++;
-            slots[k]   = make_slot(params.camX + 50.0f, params.camY, params.camZ, 200.0f, 4, d4, f_st,  0); got_m[k]   = 0x04; k++;
+            slots[k]   = make_slot(params.camX + 5.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_st,  0); got_m[k]   = 0x01; clear_bit(bits_buf, (uint64_t)k); k++;
+            slots[k]   = make_slot(params.camX + 50.0f, params.camY, params.camZ, 200.0f, 4, d4, f_st,  0); got_m[k]   = 0x04; clear_bit(bits_buf, (uint64_t)k); k++;
             /* Animated cross-fade 0x80000001 (fade-in from higher LOD) and 0x80000003 (both directions) */
             uint32_t f_an1[4] = { 0x80000001u, 0x80000001u, 0x80000001u, 0x80000001u };
             uint32_t f_an3[4] = { 0x80000003u, 0x80000003u, 0x80000003u, 0x80000003u };
-            slots[k]   = make_slot(params.camX + 5.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_an1, 0); got_m[k]   = 0x02; k++;
-            slots[k]   = make_slot(params.camX + 20.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an3, 0); got_m[k]   = 0x01; k++;
-            slots[k]   = make_slot(params.camX + 20.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an3, 0); got_m[k]   = 0x04; k++;
+            slots[k]   = make_slot(params.camX + 5.0f,  params.camY, params.camZ, 200.0f, 4, d4, f_an1, 0); got_m[k]   = 0x02; clear_bit(bits_buf, (uint64_t)k); k++;
+            slots[k]   = make_slot(params.camX + 20.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an3, 0); got_m[k]   = 0x01; clear_bit(bits_buf, (uint64_t)k); k++;
+            slots[k]   = make_slot(params.camX + 20.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an3, 0); got_m[k]   = 0x04; clear_bit(bits_buf, (uint64_t)k); k++;
             /* Culled animated cross-fade out of last LOD (lodCount = 4, 0x80000001 & 0x80000003) */
-            slots[k]   = make_slot(params.camX + 250.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an1, 0); got_m[k]   = 0x08; k++;
-            slots[k]   = make_slot(params.camX + 250.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an3, 0); got_m[k]   = 0x08; k++;
+            slots[k]   = make_slot(params.camX + 250.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an1, 0); got_m[k]   = 0x08; clear_bit(bits_buf, (uint64_t)k); k++;
+            slots[k]   = make_slot(params.camX + 250.0f, params.camY, params.camZ, 200.0f, 4, d4, f_an3, 0); got_m[k]   = 0x08; clear_bit(bits_buf, (uint64_t)k); k++;
             /* Interleave a fast-path LODFadeMode.None slot RIGHT AFTER slow calls to verify ymm5/xmm4/r8/r10 reload! */
-            slots[k]   = make_slot(params.camX + 18.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[k]   = 0x01; k++;
-            /* Interleave a forced 0x80 slot */
+            slots[k]   = make_slot(params.camX + 18.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[k]   = 0x01; clear_bit(bits_buf, (uint64_t)k); k++;
+            /* Interleave a forced 0x80 slot (bit remains 1) */
             slots[k]   = make_slot(params.camX + 18.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[k]   = 0x80; k++;
         }
 
         memcpy(ref_m, got_m, sizeof got_m);
         memcpy(ref_f, got_f, sizeof got_f);
         struct LodManager mgr = { .slots = slots, .maxLod = 0 };
-        *cell = 20;
+        ctrl->passCounter = 20;
 
         /* Run 6 consecutive frames to step animated cross-fades from start -> mid -> finish, plus fade_param = 0 */
         const float fparams[6] = { 0.35f, 0.35f, 0.35f, 0.35f, 0.0f, -0.1f };
@@ -1044,7 +1080,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             g_mask_calls = g_sqrt_calls = 0;
             struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, fparams[step], max_lod_bit_of(0) };
             run_lod_v2(cave, &args, regs);
-            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, fparams[step], max_lod_bit_of(0), (uint32_t)(21 + step));
+            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, fparams[step], max_lod_bit_of(0), (uint32_t)(21 + step), ctrl);
             char tag[64];
             snprintf(tag, sizeof tag, "%s/fades_step=%d", vname, step);
             failed |= check_regs(tag, regs, &args);
@@ -1073,19 +1109,20 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         memset(slots, 0, sizeof slots);
         memset(got_m, 0x80, sizeof got_m);
         memset(got_f, 0, sizeof got_f);
-        slots[5]  = make_slot(params.camX + 3.0f, params.camY + 4.0f, params.camZ, 200.0f, 4, d4, f0, 0); got_m[5]  = 0x01;
-        slots[35] = make_slot(params.camX + 5.0f, params.camY, params.camZ + 12.0f, 200.0f, 4, d4, f0, 0); got_m[35] = 0x01;
+        memset(bits_buf, 0xFF, (N + 7) / 8);
+        slots[5]  = make_slot(params.camX + 3.0f, params.camY + 4.0f, params.camZ, 200.0f, 4, d4, f0, 0); got_m[5]  = 0x01; clear_bit(bits_buf, 5);
+        slots[35] = make_slot(params.camX + 5.0f, params.camY, params.camZ + 12.0f, 200.0f, 4, d4, f0, 0); got_m[35] = 0x01; clear_bit(bits_buf, 35);
         /* Slot with dist2 == 0.0f * -1.0f == -0.0f (NOT strictly < 0 -> must NOT call sqrt_slot!) */
-        slots[40] = make_slot(params.camX, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[40] = 0x01;
+        slots[40] = make_slot(params.camX, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[40] = 0x01; clear_bit(bits_buf, 40);
         memcpy(ref_m, got_m, sizeof got_m);
         memcpy(ref_f, got_f, sizeof got_f);
 
         struct LodManager mgr = { .slots = slots, .maxLod = 0 };
-        *cell = 30;
+        ctrl->passCounter = 30;
         g_mask_calls = g_sqrt_calls = 0;
         struct RunArgs args = { &mgr, &params, got_m, got_f, N, -1.0f, 0.1f, max_lod_bit_of(0) };
         run_lod_v2(cave, &args, regs);
-        oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, -1.0f, 0.1f, max_lod_bit_of(0), 31);
+        oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, -1.0f, 0.1f, max_lod_bit_of(0), 31, ctrl);
         char tag[64];
         snprintf(tag, sizeof tag, "%s/neg_dist2", vname);
         failed |= check_regs(tag, regs, &args);
@@ -1100,23 +1137,24 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         memset(slots, 0, sizeof slots);
         memset(got_m, 0x80, sizeof got_m);
         memset(got_f, 0, sizeof got_f);
+        memset(bits_buf, 0xFF, (N + 7) / 8);
         float d_nan[4] = { 10.0f, qnan, 80.0f, 200.0f };
-        slots[2]  = make_slot(qnan, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[2]  = 0x01;
-        slots[3]  = make_slot(params.camX, qnan, params.camZ, 200.0f, 4, d4, f0, 0); got_m[3]  = 0x01;
-        slots[4]  = make_slot(params.camX, params.camY, qnan, 200.0f, 4, d4, f0, 0); got_m[4]  = 0x01;
-        slots[33] = make_slot(params.camX + 20.0f, params.camY, params.camZ, qnan, 4, d4, f0, 0); got_m[33] = 0x01;
-        slots[34] = make_slot(params.camX + 20.0f, params.camY, params.camZ, qnan, 0, d4, f0, 0); got_m[34] = 0x01; /* maxLod>=lodCount -> culled fast! */
-        slots[36] = make_slot(params.camX + 20.0f, params.camY, params.camZ, 200.0f, 4, d_nan, f0, 0); got_m[36] = 0x01;
+        slots[2]  = make_slot(qnan, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[2]  = 0x01; clear_bit(bits_buf, 2);
+        slots[3]  = make_slot(params.camX, qnan, params.camZ, 200.0f, 4, d4, f0, 0); got_m[3]  = 0x01; clear_bit(bits_buf, 3);
+        slots[4]  = make_slot(params.camX, params.camY, qnan, 200.0f, 4, d4, f0, 0); got_m[4]  = 0x01; clear_bit(bits_buf, 4);
+        slots[33] = make_slot(params.camX + 20.0f, params.camY, params.camZ, qnan, 4, d4, f0, 0); got_m[33] = 0x01; clear_bit(bits_buf, 33);
+        slots[34] = make_slot(params.camX + 20.0f, params.camY, params.camZ, qnan, 0, d4, f0, 0); got_m[34] = 0x01; clear_bit(bits_buf, 34); /* maxLod>=lodCount -> culled fast! */
+        slots[36] = make_slot(params.camX + 20.0f, params.camY, params.camZ, 200.0f, 4, d_nan, f0, 0); got_m[36] = 0x01; clear_bit(bits_buf, 36);
         /* Follow-up normal fast-path slot in same chunk */
-        slots[45] = make_slot(params.camX + 50.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[45] = 0x01;
+        slots[45] = make_slot(params.camX + 50.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0); got_m[45] = 0x01; clear_bit(bits_buf, 45);
         memcpy(ref_m, got_m, sizeof got_m);
         memcpy(ref_f, got_f, sizeof got_f);
 
-        *cell = 40;
+        ctrl->passCounter = 40;
         g_mask_calls = g_sqrt_calls = 0;
         struct RunArgs args2 = { &mgr, &params, got_m, got_f, N, 1.0f, 0.1f, max_lod_bit_of(0) };
         run_lod_v2(cave, &args2, regs);
-        oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.1f, max_lod_bit_of(0), 41);
+        oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.1f, max_lod_bit_of(0), 41, ctrl);
         snprintf(tag, sizeof tag, "%s/nan_inputs", vname);
         failed |= check_regs(tag, regs, &args2);
         failed |= compare_outputs(tag, got_m, got_f, ref_m, ref_f, N);
@@ -1127,42 +1165,46 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         }
     }
 
-    /* --- Test 7: Hardware PAGE_NOACCESS proof that skipped 0x80 chunks NEVER read slots[] --- */
+    /* --- Test 7: Hardware PAGE_NOACCESS proof that skipped forced 0x80 chunks NEVER read slots[] --- */
     {
         /* Allocate 3 pages (12288 bytes >= 118 slots); protect middle page [4096..8191] as PAGE_NOACCESS.
          * Slots whose bytes fall entirely or partly in [4096..8191] are indices 39..78.
-         * Mark chunk [32..95] all-0x80 so any read into [4096..8191] would immediately fault! */
+         * Mark chunk [32..95] all-0x80 AND forced-bit=1 so any read into [4096..8191] immediately faults! */
         uint8_t *slot_mem = (uint8_t *)VirtualAlloc(NULL, 3 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!slot_mem) { fprintf(stderr, "VirtualAlloc(guard) failed\n"); return 1; }
+        if (!slot_mem) { fprintf(stderr, "VirtualAlloc(guard) failed\n"); free(bits_buf); return 1; }
         enum { N = 112 };
         struct LodSlot *slots = (struct LodSlot *)slot_mem;
         uint8_t got_m[N], ref_m[N];
         float got_f[N], ref_f[N];
         memset(got_m, 0x80, sizeof got_m);
         memset(got_f, 0, sizeof got_f);
+        memset(bits_buf, 0xFF, (N + 7) / 8);
         /* Populate accessible prefix [1..31] and suffix [96..111] with active slots */
         for (int i = 1; i < 32; i++) {
             slots[i] = make_slot(params.camX + (float)(i * 3), params.camY, params.camZ, 200.0f, 4, d4, f0, 0);
             got_m[i] = 0x01;
+            clear_bit(bits_buf, (uint64_t)i);
         }
         for (int i = 96; i < N; i++) {
             slots[i] = make_slot(params.camX + (float)((i - 90) * 5), params.camY, params.camZ, 200.0f, 4, d4, f0, 0);
             got_m[i] = 0x02;
+            clear_bit(bits_buf, (uint64_t)i);
         }
         DWORD oldp;
         if (!VirtualProtect(slot_mem + 4096, 4096, PAGE_NOACCESS, &oldp)) {
             fprintf(stderr, "VirtualProtect(PAGE_NOACCESS) failed\n");
             VirtualFree(slot_mem, 0, MEM_RELEASE);
+            free(bits_buf);
             return 1;
         }
         memcpy(ref_m, got_m, sizeof got_m);
         memcpy(ref_f, got_f, sizeof got_f);
         struct LodManager mgr = { .slots = slots, .maxLod = 0 };
-        *cell = 50; /* block 0 NOT refreshed */
+        ctrl->passCounter = 50; /* block 0 NOT refreshed */
         g_mask_calls = g_sqrt_calls = 0;
         struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.1f, max_lod_bit_of(0) };
         run_lod_v2(cave, &args, regs);
-        oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.1f, max_lod_bit_of(0), 51);
+        oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.1f, max_lod_bit_of(0), 51, ctrl);
         char tag[64];
         snprintf(tag, sizeof tag, "%s/guard_page_0x80", vname);
         failed |= check_regs(tag, regs, &args);
@@ -1175,7 +1217,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         VirtualFree(slot_mem, 0, MEM_RELEASE);
     }
 
-    /* --- Test 8: Randomized 2048-slot multi-pass oracle stress test --- */
+    /* --- Test 8: Randomized 2048-slot multi-pass oracle stress test (mixed forced & unforced 0x80) --- */
     {
         enum { N = 2048 };
         struct LodSlot *slots = (struct LodSlot *)calloc(N, sizeof *slots);
@@ -1186,6 +1228,7 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         uint32_t rng = 0x13579BDFu;
         #define NEXT_U32() (rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5, rng)
 
+        memset(bits_buf, 0, (N + 7) / 8);
         for (int i = 1; i < N; i++) {
             uint32_t r = NEXT_U32();
             /* Integer coordinates & half-integer distances avoid 1-ULP sqrt boundary ambiguity */
@@ -1211,20 +1254,21 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
             uint8_t force = (NEXT_U32() % 8 == 0) ? (uint8_t)(1u << (NEXT_U32() % 8)) : 0;
             slots[i] = make_slot(params.camX + dx, params.camY + dy, params.camZ + dz, max_d, lc, dd, fi, force);
             got_m[i] = (NEXT_U32() % 3 == 0) ? 0x80 : (uint8_t)(1u << (NEXT_U32() % 5));
+            if ((NEXT_U32() & 1u) != 0) set_bit(bits_buf, (uint64_t)i);
             got_f[i] = (float)(NEXT_U32() % 10) * 0.1f;
         }
         #undef NEXT_U32
 
         memcpy(ref_m, got_m, N);
         memcpy(ref_f, got_f, N * sizeof(float));
-        *cell = 253;
+        ctrl->passCounter = 253;
         for (int pass = 0; pass < 4; pass++) {
             uint32_t ml = (uint32_t)(pass % 3);
             uint8_t mlb = max_lod_bit_of(ml);
             struct LodManager mgr = { .slots = slots, .maxLod = ml };
             struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.25f, mlb };
             run_lod_v2(cave, &args, regs);
-            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.25f, mlb, (uint32_t)(254 + pass));
+            oracle_run_perspective(&mgr, &params, ref_m, ref_f, N, 1.0f, 0.25f, mlb, (uint32_t)(254 + pass), ctrl);
             char tag[64];
             snprintf(tag, sizeof tag, "%s/fuzz_pass=%d", vname, pass);
             failed |= check_regs(tag, regs, &args);
@@ -1233,25 +1277,164 @@ static int run_suite(const char *vname, void *cave, uint64_t *cell)
         free(slots); free(got_m); free(ref_m); free(got_f); free(ref_f);
     }
 
+    /* --- Test 9: Out-of-band bitset correctness & safety invariants (H1 + M2 + F6) --- */
+    {
+        enum { N = 96 };
+        const float d8[8] = { 5.0f, 10.0f, 20.0f, 40.0f, 60.0f, 80.0f, 120.0f, 200.0f };
+        const uint32_t f8z[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        const uint32_t f7anim[7] = { 0, 0, 0, 0, 0, 0, 0x80000001u };
+        struct LodSlot slots[N];
+        uint8_t got_m[N];
+        float got_f[N];
+
+        /* 9A+9B+9C+9D: Unforced lodCount==8 (0x80, bit=0), unforced lodCount==7 anim crossfade (0x80, bit=0),
+         * swap-removed (0x01, bit=1), and forced (0x80, bit=1) in BOTH scalar prefix and vector chunk! */
+        memset(slots, 0, sizeof slots);
+        memset(got_m, 0x80, sizeof got_m);
+        memset(got_f, 0, sizeof got_f);
+        memset(bits_buf, 0xFF, (N + 7) / 8); /* surround everything with forced bits = 1 */
+        for (int i = 1; i < N; i++) {
+            slots[i] = make_slot(params.camX + 15.0f, params.camY, params.camZ, 200.0f, 4, d4, f0, 0);
+        }
+
+        /* 9A: Unforced lodCount==8 with masks[i]==0x80 (LOD7) and bit[i]==0 -> MUST evaluate to LOD0 (0x01)! */
+        slots[5]  = make_slot(params.camX + 2.0f, params.camY, params.camZ, 200.0f, 8, d8, f8z, 0); clear_bit(bits_buf, 5);
+        slots[37] = make_slot(params.camX + 2.0f, params.camY, params.camZ, 200.0f, 8, d8, f8z, 0); clear_bit(bits_buf, 37);
+
+        /* 9B: Unforced lodCount==7 animated crossfade with masks[i]==0x80 (1<<7) and bit[i]==0 -> MUST call slow mask (0x80 -> 0xC0)! */
+        slots[7]  = make_slot(params.camX + 100.0f, params.camY, params.camZ, 200.0f, 7, d8, f7anim, 0); clear_bit(bits_buf, 7);
+        slots[41] = make_slot(params.camX + 100.0f, params.camY, params.camZ, 200.0f, 7, d8, f7anim, 0); clear_bit(bits_buf, 41);
+
+        /* 9C: Swap-removed slot with bit[i]==1 and masks[i]==0x01 (!= 0x80) -> MUST evaluate immediately to LOD1 (0x02)! */
+        got_m[9]  = 0x01; /* bit[9] == 1 */
+        got_m[45] = 0x01; /* bit[45] == 1 */
+
+        /* 9D: Forced slots at 11 (scalar) and 47 (vector): masks==0x80, bit==1, forceLodMask==0 ->
+         * MUST be skipped on passes 1..255 and refreshed on pass 256! */
+        struct LodManager mgr = { .slots = slots, .maxLod = 0 };
+        ctrl->bitCapacity = BITS_CAP;
+        ctrl->bitsPtr = bits_buf;
+        ctrl->passCounter = 0;
+
+        for (int pass = 1; pass <= 255; pass++) {
+            g_mask_calls = g_sqrt_calls = 0;
+            struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.25f, max_lod_bit_of(0) };
+            run_lod_v2(cave, &args, regs);
+            if (pass == 1) {
+                failed |= check_regs("test9/pass1", regs, &args);
+                if (got_m[5] != 0x01 || got_m[37] != 0x01) {
+                    fprintf(stderr, "FAIL [%s/9A_lod8_unforced]: m[5]=%#x m[37]=%#x want 0x01\n", vname, got_m[5], got_m[37]);
+                    failed = 1;
+                }
+                if (got_m[7] != 0xC0 || got_m[41] != 0xC0 || g_mask_calls != 2) {
+                    fprintf(stderr, "FAIL [%s/9B_lod7_anim_unforced]: m[7]=%#x m[41]=%#x mask_calls=%llu want 0xC0/2\n",
+                            vname, got_m[7], got_m[41], (unsigned long long)g_mask_calls);
+                    failed = 1;
+                }
+                if (got_m[9] != 0x02 || got_m[45] != 0x02) {
+                    fprintf(stderr, "FAIL [%s/9C_swap_removed]: m[9]=%#x m[45]=%#x want 0x02\n", vname, got_m[9], got_m[45]);
+                    failed = 1;
+                }
+            }
+            if (got_m[11] != 0x80 || got_m[47] != 0x80 || got_m[32] != 0x80) {
+                fprintf(stderr, "FAIL [%s/9D_forced_skip pass=%d]: m[11]=%#x m[32]=%#x m[47]=%#x want 0x80\n",
+                        vname, pass, got_m[11], got_m[32], got_m[47]);
+                failed = 1;
+                break;
+            }
+        }
+        /* Pass 256 (low byte == 0): block 0 refreshes -> forced slots 11, 32, 47 now evaluate to LOD1 (0x02)! */
+        {
+            struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.25f, max_lod_bit_of(0) };
+            run_lod_v2(cave, &args, regs);
+            if (ctrl->passCounter != 256 || got_m[11] != 0x02 || got_m[32] != 0x02 || got_m[47] != 0x02) {
+                fprintf(stderr, "FAIL [%s/9D_forced_refresh256]: ctr=%u m[11]=%#x m[32]=%#x m[47]=%#x want 256/0x02\n",
+                        vname, ctrl->passCounter, got_m[11], got_m[32], got_m[47]);
+                failed = 1;
+            }
+        }
+
+        /* 9E: bitCapacity == 0 with non-null all-1s bitsPtr -> MUST NOT CRASH, evaluates ALL 0x80 slots! */
+        memset(got_m, 0x80, sizeof got_m);
+        memset(bits_buf, 0xFF, (N + 7) / 8);
+        ctrl->bitCapacity = 0;
+        ctrl->bitsPtr = bits_buf;
+        ctrl->passCounter = 10;
+        {
+            struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.25f, max_lod_bit_of(0) };
+            run_lod_v2(cave, &args, regs);
+            failed |= check_regs("test9/cap0", regs, &args);
+            if (got_m[11] != 0x02 || got_m[32] != 0x02 || got_m[47] != 0x02 || got_m[63] != 0x02) {
+                fprintf(stderr, "FAIL [%s/9E_cap0]: m[11]=%#x m[32]=%#x m[47]=%#x m[63]=%#x want 0x02\n",
+                        vname, got_m[11], got_m[32], got_m[47], got_m[63]);
+                failed = 1;
+            }
+        }
+
+        /* 9F: bitsPtr == NULL with non-zero bitCapacity -> MUST NOT CRASH, evaluates ALL 0x80 slots! */
+        memset(got_m, 0x80, sizeof got_m);
+        ctrl->bitCapacity = BITS_CAP;
+        ctrl->bitsPtr = NULL;
+        ctrl->passCounter = 10;
+        {
+            struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.25f, max_lod_bit_of(0) };
+            run_lod_v2(cave, &args, regs);
+            failed |= check_regs("test9/null_ptr", regs, &args);
+            if (got_m[11] != 0x02 || got_m[32] != 0x02 || got_m[47] != 0x02 || got_m[63] != 0x02) {
+                fprintf(stderr, "FAIL [%s/9F_null_ptr]: m[11]=%#x m[32]=%#x m[47]=%#x m[63]=%#x want 0x02\n",
+                        vname, got_m[11], got_m[32], got_m[47], got_m[63]);
+                failed = 1;
+            }
+        }
+
+        /* 9G: Hardware PAGE_NOACCESS guard proving bitCapacity < count NEVER reads OOB past bitsPtr[bitCapacity/8]! */
+        {
+            uint8_t *guard_mem = (uint8_t *)VirtualAlloc(NULL, 2 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!guard_mem) { fprintf(stderr, "VirtualAlloc(bits guard) failed\n"); free(bits_buf); return 1; }
+            DWORD oldp;
+            VirtualProtect(guard_mem + 4096, 4096, PAGE_NOACCESS, &oldp);
+            uint8_t *tail_bits = guard_mem + 4096 - 4; /* exact 4 bytes = 32 bits right before PAGE_NOACCESS */
+            memset(tail_bits, 0xFF, 4);
+            memset(got_m, 0x80, sizeof got_m);
+            ctrl->bitCapacity = 32;
+            ctrl->bitsPtr = tail_bits;
+            ctrl->passCounter = 10;
+            struct RunArgs args = { &mgr, &params, got_m, got_f, N, 1.0f, 0.25f, max_lod_bit_of(0) };
+            run_lod_v2(cave, &args, regs);
+            failed |= check_regs("test9/guard_bits_oob", regs, &args);
+            /* [1..31] skipped (0x80), [32..95] evaluated (0x02, or 0x01/0xC0 for special slots) with zero OOB fault! */
+            if (got_m[11] != 0x80 || got_m[31] != 0x80 || got_m[32] != 0x02 || got_m[63] != 0x02 || got_m[95] != 0x02) {
+                fprintf(stderr, "FAIL [%s/9G_guard_bits]: m[11]=%#x m[31]=%#x m[32]=%#x m[63]=%#x m[95]=%#x\n",
+                        vname, got_m[11], got_m[31], got_m[32], got_m[63], got_m[95]);
+                failed = 1;
+            }
+            VirtualFree(guard_mem, 0, MEM_RELEASE);
+        }
+
+        ctrl->bitCapacity = BITS_CAP;
+        ctrl->bitsPtr = bits_buf;
+    }
+
+    free(bits_buf);
     return failed;
 }
 
 int main(void)
 {
     int failed = 0;
-    static uint64_t cell_avx2 = 0, cell_sse2 = 0;
+    static struct BitsetControl ctrl_avx2 = {0}, ctrl_sse2 = {0};
 
     void *cave_sse2 = alloc_cave(routine_sse2, sizeof routine_sse2,
                                  SSE2_BACK_SLOT, SSE2_MASK_SLOT, SSE2_SQRT_SLOT, SSE2_CELL_SLOT,
-                                 &cell_sse2);
-    failed |= run_suite("SSE2", cave_sse2, &cell_sse2);
+                                 &ctrl_sse2);
+    failed |= run_suite("SSE2", cave_sse2, &ctrl_sse2);
     VirtualFree(cave_sse2, 0, MEM_RELEASE);
 
     if (__builtin_cpu_supports("avx2")) {
         void *cave_avx2 = alloc_cave(routine_avx2, sizeof routine_avx2,
                                      AVX2_BACK_SLOT, AVX2_MASK_SLOT, AVX2_SQRT_SLOT, AVX2_CELL_SLOT,
-                                     &cell_avx2);
-        failed |= run_suite("AVX2", cave_avx2, &cell_avx2);
+                                     &ctrl_avx2);
+        failed |= run_suite("AVX2", cave_avx2, &ctrl_avx2);
         VirtualFree(cave_avx2, 0, MEM_RELEASE);
     } else {
         fprintf(stderr, "FAIL: CPU lacks AVX2; expected AVX2 verification on this host\n");
@@ -1259,9 +1442,10 @@ int main(void)
     }
 
     if (!failed)
-        printf("OK: lod_loop_v2 passed full bit-exact oracle suite for BOTH AVX2 (712B) and SSE2 (704B) "
-               "(counts, 32+ 0x80 runs, bit offsets 0..31, 1/256 refresh boundaries, forced/culled/None 0-call fast path, "
-               "all fade modes, neg dist2, NaN, stack alignment, canary, and callee-saved ABI regs)\n");
+        printf("OK: lod_loop_v2 passed full bit-exact oracle suite for BOTH AVX2 (%zuB) and SSE2 (%zuB) "
+               "(counts, 32+ forced runs, bit offsets 0..31, 1/256 refresh boundaries, out-of-band bitset lod8/lod7/swap/null/cap0/OOB-guard, "
+               "forced/culled/None 0-call fast path, all fade modes, neg dist2, NaN, stack alignment, canary, and callee-saved ABI regs)\n",
+               sizeof routine_avx2, sizeof routine_sse2);
     return failed;
 }
 EOF

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks UnityUiPatches.CanvasDedup:
-# 1. ui_canvas_dedup.s assembles with 0 relocations to exact 216 bytes (0xD8),
+# 1. ui_canvas_dedup.s assembles with 0 relocations to exact 248 bytes (0xF8),
 #    and all trailing PE-COFF padding bytes are 0x90.
 # 2. CanvasDedupOriginal (65B) matches UnityPlayer.dll at RVA 0xEC879C, float constant at
 #    RVA 0x1A9A414 is exact 0.5f (0x3F000000), and CanvasDedupRoutine + CanvasDedupSlots in
@@ -43,7 +43,7 @@ for line in open(c_nm, encoding='utf-8'):
 
 assert syms.get('ui_canvas_dedup') == 0, f'unexpected start offset: {syms.get("ui_canvas_dedup")}'
 end_off = syms['ui_canvas_dedup_end']
-assert end_off == 216, f'unexpected end offset: {end_off}, want 216'
+assert end_off == 248, f'unexpected end offset: {end_off}, want 248'
 
 raw = open(c_bin, 'rb').read()
 assert len(raw) >= end_off, f'assembled binary truncated: {len(raw)}'
@@ -253,24 +253,31 @@ static int32_t g_enter_counter = 0;
 static uint32_t g_vec2_zero[2] = { 0x00000000u, 0x00000000u };
 static struct CallEvent g_log[16];
 static int g_log_n = 0;
+static int g_mutate_during_pass1 = 0;
 
 static void reset_log(int32_t initial_enter)
 {
     g_enter_counter = initial_enter;
     g_log_n = 0;
+    g_mutate_during_pass1 = 0;
     memset(g_log, 0, sizeof g_log);
 }
 
-static void __attribute__((ms_abi)) mock_update_anchor(const void *rt, uint8_t send_notif)
+static void __attribute__((ms_abi)) mock_update_anchor(void *rt_raw, uint8_t send_notif)
 {
     /* Exercise aligned SSE stack access inside mock to verify 16-byte stack alignment */
     volatile __attribute__((aligned(16))) uint64_t stack_probe[2] = { 1, 2 };
     (void)stack_probe;
     if (g_log_n < 16) {
         g_log[g_log_n++] = (struct CallEvent){
-            .kind = 1, .rt = rt, .arg_bool = send_notif, .enter_cnt_during = g_enter_counter
+            .kind = 1, .rt = rt_raw, .arg_bool = send_notif, .enter_cnt_during = g_enter_counter
         };
     }
+    struct FakeRectTransform *rt = (struct FakeRectTransform *)rt_raw;
+    if (g_mutate_during_pass1 == 1) rt->anchorMinX = 0x3E800000u;      /* 0.25f */
+    else if (g_mutate_during_pass1 == 2) rt->anchorMaxY = 0x3F800000u; /* 1.0f */
+    else if (g_mutate_during_pass1 == 3) rt->pivotX = 0x00000000u;     /* 0.0f */
+    else if (g_mutate_during_pass1 == 4) rt->pivotY = 0x80000000u;     /* -0.0f */
 }
 
 static uint8_t __attribute__((ms_abi)) mock_set_anchor_min(const void *rt, const uint32_t *v)
@@ -449,9 +456,45 @@ int main(void)
         failed |= check_slow(slow_cases[i].name, cave, &rt, fake_frame, (int32_t)(i % 3));
     }
 
+    /* 3. Post-Pass-1 callback mutation cases: managed OnRectTransformDimensionsChange mutates
+     *    root anchorMin/anchorMax/pivot during Pass 1 -> cave MUST fall through to .Lslow! */
+    const char *mut_names[4] = {
+        "pass1 mutates anchorMin.x",
+        "pass1 mutates anchorMax.y",
+        "pass1 mutates pivot.x",
+        "pass1 mutates pivot.y=-0.0f",
+    };
+    for (int mk = 1; mk <= 4; mk++) {
+        uint64_t regs[29] = {0};
+        int32_t init_enter = mk;
+        memset(&rt, 0, sizeof rt);
+        rt.pivotX = 0x3F000000u;
+        rt.pivotY = 0x3F000000u;
+        memset(fake_frame + 0x40, 0xCC, 8);
+        reset_log(init_enter);
+        g_mutate_during_pass1 = mk;
+        run_canvas_dedup(cave, &rt, fake_frame, regs);
+        if (check_regs(mut_names[mk - 1], regs, fake_frame, &rt)) { failed = 1; continue; }
+        if (g_enter_counter != init_enter) {
+            fprintf(stderr, "FAIL [%s]: enter_counter leaked %d != %d\n", mut_names[mk - 1], g_enter_counter, init_enter);
+            failed = 1;
+            continue;
+        }
+        if (g_log_n != 4 ||
+            g_log[0].kind != 1 || g_log[0].rt != &rt || g_log[0].arg_bool != 1 || g_log[0].enter_cnt_during != init_enter + 1 ||
+            g_log[1].kind != 2 || g_log[1].rt != &rt || g_log[1].arg_ptr != g_vec2_zero || g_log[1].enter_cnt_during != init_enter ||
+            g_log[2].kind != 3 || g_log[2].rt != &rt || g_log[2].arg_ptr != g_vec2_zero || g_log[2].enter_cnt_during != init_enter ||
+            g_log[3].kind != 4 || g_log[3].rt != &rt || g_log[3].arg_ptr != (fake_frame + 0x40) ||
+            g_log[3].vx != 0x3F000000u || g_log[3].vy != 0x3F000000u || g_log[3].enter_cnt_during != init_enter) {
+            fprintf(stderr, "FAIL [%s]: expected UpdateAnchor + 3 slow setters, got n=%d kinds=[%d,%d,%d,%d]\n",
+                    mut_names[mk - 1], g_log_n, g_log[0].kind, g_log[1].kind, g_log[2].kind, g_log[3].kind);
+            failed = 1;
+        }
+    }
+
     VirtualFree(cave, 0, MEM_RELEASE);
     if (!failed)
-        printf("OK: ui_canvas_dedup passed 2 fast-path cases and %zu slow-path cases (s_EnterCounter, xmm11=0.5f, ABI regs verified)\n",
+        printf("OK: ui_canvas_dedup passed 2 fast-path, %zu slow-path, and 4 post-Pass-1 mutation cases (s_EnterCounter, xmm11=0.5f, ABI regs verified)\n",
                sizeof(slow_cases) / sizeof(slow_cases[0]));
     return failed;
 }

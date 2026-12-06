@@ -3,17 +3,19 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$DIR"
 DLL="${1:-${SPT_PATH:-/c/Games/SPT}/UnityPlayer.dll}"
 PY="$(command -v python3 || command -v python)"
+TMPDIR_WORK=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
 
-as --64 unity_mip_distsq.s -o unity_mip_distsq.o
+as --64 "$DIR/unity_mip_distsq.s" -o "$TMPDIR_WORK/unity_mip_distsq.o"
 
-"$PY" - "$DIR/../../Client/NativePatches/UnityMipStreamingPatch.cs" "$DLL" <<'PY'
-import re, struct, subprocess, sys
+"$PY" - "$DIR/../../Client/NativePatches/UnityMipStreamingPatch.cs" "$DLL" "$TMPDIR_WORK" <<'PY'
+import os, re, struct, subprocess, sys
 
-cs_path, dll_path = sys.argv[1:]
-obj = "unity_mip_distsq.o"
+cs_path, dll_path, work = sys.argv[1:]
+obj = os.path.join(work, "unity_mip_distsq.o")
+bin_path = os.path.join(work, "unity_mip_distsq.bin")
 nm = subprocess.check_output(["nm", "-n", obj], text=True)
 syms = {}
 for line in nm.splitlines():
@@ -21,8 +23,8 @@ for line in nm.splitlines():
     if len(parts) == 3:
         syms[parts[2]] = int(parts[0], 16)
 
-subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, "unity_mip_distsq.bin"])
-data = open("unity_mip_distsq.bin", "rb").read()
+subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, bin_path])
+data = open(bin_path, "rb").read()
 s = syms["ef_mip_distsq_inline"]
 e = syms["ef_mip_distsq_inline_end"]
 chunk = data[s:e]
@@ -54,7 +56,7 @@ assert extract_array("DistSqReplacement") == chunk, "DistSqReplacement differs f
 print(f"bytes OK: MipDistSq (13B @ 0x66953B) matches UnityPlayer.dll & UnityMipStreamingPatch.cs")
 PY
 
-cat > _test_mip_distsq.c <<'EOF'
+cat > "$TMPDIR_WORK/_test_mip_distsq.c" <<'EOF'
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -168,6 +170,5 @@ int main(void) {
 }
 EOF
 
-gcc -O2 _test_mip_distsq.c unity_mip_distsq.o -o _test_mip_distsq.exe
-./_test_mip_distsq.exe
-rm -f _test_mip_distsq.c _test_mip_distsq.exe unity_mip_distsq.o unity_mip_distsq.bin
+gcc -O2 "$TMPDIR_WORK/_test_mip_distsq.c" "$TMPDIR_WORK/unity_mip_distsq.o" -o "$TMPDIR_WORK/_test_mip_distsq.exe"
+"$TMPDIR_WORK/_test_mip_distsq.exe"

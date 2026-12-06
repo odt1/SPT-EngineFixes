@@ -1,12 +1,14 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using BepInEx.Logging;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using Unity.Jobs.LowLevel.Unsafe;
+using UnityEngine;
 
 namespace EngineFixes.NativePatches;
 
@@ -195,8 +197,14 @@ internal static unsafe class UnityJobWaitPatch
         _nativeFailed = false;
         _loggedOn = false;
         _lastWrittenTicks = -1;
+        _defaultSpinObserved = false;
+        _defaultSpinNs = 0;
 
         RestoreWorkerCount(log);
+        _hasOriginalWorkers = false;
+        _originalWorkers = 0;
+        _workersOverridden = false;
+        _appliedWorkers = 0;
     }
 
     private static int GetMaxWorkers(ManualLogSource log)
@@ -272,6 +280,8 @@ internal static unsafe class UnityJobWaitPatch
                 JobsUtility.ResetJobWorkerCount();
 
             _workersOverridden = false;
+            _hasOriginalWorkers = false;
+            _originalWorkers = 0;
             _appliedWorkers = 0;
             _workerErrorLogged = false;
             log.LogInfo($"[UnityJobWaitPatch] Restored JobWorkerCount = {JobsUtility.JobWorkerCount}");
@@ -323,10 +333,58 @@ internal static unsafe class UnityJobWaitPatch
         log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin budget = {ticks} QPC ticks ({us.ToString("0.0", CultureInfo.InvariantCulture)} us)");
     }
 
+    private static bool TryReadBootConfigSpinNs(out ulong ns)
+    {
+        ns = 0;
+        try
+        {
+            string dataPath = Application.dataPath;
+            if (string.IsNullOrEmpty(dataPath))
+                return false;
+
+            string bootConfigPath = Path.Combine(dataPath, "boot.config");
+            if (!File.Exists(bootConfigPath))
+                return false;
+
+            const string key = "job-system-wait-spin-time-ns=";
+            bool found = false;
+            foreach (string rawLine in File.ReadLines(bootConfigPath))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line[0] == '#')
+                    continue;
+                if (!line.StartsWith(key, StringComparison.Ordinal))
+                    continue;
+
+                string value = line.Substring(key.Length).Trim();
+                if (ulong.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong parsed)
+                    && parsed <= MaxSaneDefaultSpinNs)
+                {
+                    ns = parsed;
+                    found = true;
+                }
+            }
+            return found;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static ulong ReadDefaultSpinNs(ManualLogSource log)
     {
         if (_defaultSpinObserved)
             return _defaultSpinNs;
+
+        if (TryReadBootConfigSpinNs(out ulong bootNs))
+        {
+            _defaultSpinNs = bootNs;
+            _defaultSpinObserved = true;
+            double us = bootNs / 1_000.0;
+            log.LogInfo($"[UnityJobWaitPatch] Observed boot.config job-system-wait-spin-time-ns = {bootNs} ns ({us.ToString("0.0", CultureInfo.InvariantCulture)} us)");
+            return bootNs;
+        }
 
         IntPtr unityBase = BuildVerifier.UnityPlayerBase;
         if (BuildVerifier.UnityPlayerMatched && unityBase != IntPtr.Zero

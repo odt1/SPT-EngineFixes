@@ -26,6 +26,7 @@ internal static class NativeBridge
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void MonoGcToggleDelegate();
 
+    private static ManualLogSource? _log;
     private static MonoGcToggleDelegate? _monoGcDisable;
     private static MonoGcToggleDelegate? _monoGcEnable;
 
@@ -65,6 +66,7 @@ internal static class NativeBridge
 
     public static void Init(ManualLogSource log)
     {
+        _log = log;
         Available = false;
         CpuFeatures = 0;
         _monoGcDisable = null;
@@ -75,18 +77,24 @@ internal static class NativeBridge
             ResolveMonoGcGuards();
 
             string? pluginDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            if (!string.IsNullOrEmpty(pluginDir))
+            if (string.IsNullOrEmpty(pluginDir))
             {
-                string fullPath = Path.Combine(pluginDir, DllName);
-                if (File.Exists(fullPath))
-                {
-                    IntPtr h = LoadLibraryW(fullPath);
-                    if (h == IntPtr.Zero)
-                    {
-                        log.LogError($"[NativeBridge] LoadLibraryW failed for '{fullPath}' (Win32 error {Marshal.GetLastWin32Error()}).");
-                        return;
-                    }
-                }
+                log.LogError($"[NativeBridge] Could not determine plugin directory for {DllName}; native bridge disabled.");
+                return;
+            }
+
+            string fullPath = Path.Combine(pluginDir, DllName);
+            if (!File.Exists(fullPath))
+            {
+                log.LogError($"[NativeBridge] Expected native DLL not found at '{fullPath}'; native bridge disabled.");
+                return;
+            }
+
+            IntPtr h = LoadLibraryW(fullPath);
+            if (h == IntPtr.Zero)
+            {
+                log.LogError($"[NativeBridge] LoadLibraryW failed for '{fullPath}' (Win32 error {Marshal.GetLastWin32Error()}).");
+                return;
             }
 
             CpuFeatures = EngineFixesCpuFeatures();
@@ -125,6 +133,12 @@ internal static class NativeBridge
         if (!Available || target == IntPtr.Zero || bytes == null || bytes.Length == 0)
             return false;
 
+        if (!RuntimeGate.IsMainThread)
+        {
+            _log?.LogError($"[NativeBridge] PatchBytesSafe refused off main thread (target=0x{target.ToInt64():X}).");
+            return false;
+        }
+
         MonoGcToggleDelegate? gcDisable = _monoGcDisable;
         MonoGcToggleDelegate? gcEnable = _monoGcEnable;
         bool gcPaused = false;
@@ -160,7 +174,7 @@ internal static class NativeBridge
     {
         if (!Available || cellCount <= 0
             || centers == null || radii == null || planes == null || outNear == null || outFlags == null
-            || centers.Length < cellCount * 3 || radii.Length < cellCount || planes.Length < 16
+            || (long)centers.Length < (long)cellCount * 3L || radii.Length < cellCount || planes.Length < 16
             || outNear.Length < cellCount || outFlags.Length < cellCount)
             return false;
 
@@ -191,7 +205,7 @@ internal static class NativeBridge
     {
         if (!Available || cellCount <= 0
             || centers == null || radii == null || planes == null || outNear == null || outFlags == null
-            || centers.Length < cellCount * 3 || radii.Length < cellCount || planes.Length < 16
+            || (long)centers.Length < (long)cellCount * 3L || radii.Length < cellCount || planes.Length < 16
             || outNear.Length < cellCount || outFlags.Length < cellCount)
             return false;
 

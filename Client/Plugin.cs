@@ -35,6 +35,7 @@ public sealed class Plugin : BaseUnityPlugin
     private Harmony? _harmony;
     private bool _abortedForConflict;
     private bool _initialized;
+    private bool _gameStartedHooked;
 
     private void Awake()
     {
@@ -62,85 +63,158 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         RuntimeGate.Init(Logger);
-        bool fikaInstalled = Chainloader.PluginInfos.ContainsKey(FikaCoreGuid)
-            || Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid);
-        bool isHeadless = Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid)
-            || Application.isBatchMode
-            || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null;
-        RuntimeGate.SetEnvironment(fikaInstalled, isHeadless);
-
-        BuildVerifier.Probe(Logger);
-        NativeBridge.Init(Logger);
-        NativePatchEngine.Init(Logger);
-        if (!isHeadless)
-            LodGroupNative.Init(Logger);
-
-        MarkUnavailableNativeConfigs();
-        MarkHeadlessSkippedConfigs();
-
-        _harmony = new Harmony(ModInfo.Guid);
-
-        // Lifecycle hooks for raid/hideout transitions
-        PatchLifecycle(_harmony);
-
-        // Native runtime patches (all stop-the-world via EngineFixesPatchBytesSafe).
-        // Pure-GPU native patches (LOD loop, shaders, lights, mip streaming) stay dormant on Headless;
-        // Mono, core non-GPU loops (Nav/SMB/NotifyInvisible), UI RectTransform, and JobWait remain active.
-        MonoRuntimePatches.Init(Logger);
-        UnityLoopPatches.Init(Logger);
-        if (!isHeadless)
+        try
         {
-            UnityLodLoopV2Patch.Init(Logger);
-            UnityShaderPatches.Init(Logger);
-            UnityLightPatches.Init(Logger);
-        }
-        UnityUiPatches.Init(Logger);
-        UnityJobWaitPatch.Init(Logger);
-        if (!isHeadless)
-            UnityMipStreamingPatch.Init(Logger);
+            bool fikaInstalled = Chainloader.PluginInfos.ContainsKey(FikaCoreGuid)
+                || Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid);
+            bool isHeadless = Chainloader.PluginInfos.ContainsKey(FikaHeadlessGuid)
+                || Application.isBatchMode
+                || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null;
+            RuntimeGate.SetEnvironment(fikaInstalled, isHeadless);
 
-        // Managed systems (pure-GPU/rendering and GC controllers stay dormant on FIKA Headless)
-        if (!isHeadless)
-            StaticLodCuller.Init(_harmony, Logger);
-        CullingManagerOpt.Init(_harmony, Logger);
-        if (!isHeadless)
-        {
-            LightSystemsOpt.Init(_harmony, Logger);
-            ShadowCasterCuller.Init(_harmony, Logger);
-        }
-        RaidFixes.Init(_harmony, Logger);
-        if (!isHeadless)
-        {
-            VolumetricLightOpt.Init(_harmony, Logger);
-            MipStreamingFix.Init(_harmony, Logger);
-        }
-        PhysicsFixes.Init(_harmony, Logger);
-        VaultingPerfOpt.Init(_harmony, Logger);
-        CombatPhysicsOpt.Init(_harmony, Logger);
-        if (!isHeadless)
-            RaidGcController.Init(_harmony, Logger);
-        FrameAllocOpt.Init(_harmony, Logger);
-        MenuUiOpt.Init(_harmony, Logger);
+            BuildVerifier.Probe(Logger);
+            NativeBridge.Init(Logger);
+            NativePatchEngine.Init(Logger);
+            if (!isHeadless)
+                LodGroupNative.Init(Logger);
 
-        Config.SettingChanged += OnConfigSettingChanged;
+            MarkUnavailableNativeConfigs();
+            MarkHeadlessSkippedConfigs();
 
-        _initialized = true;
-        ApplyFixes();
+            _harmony = new Harmony(ModInfo.Guid);
 
-        IReadOnlyList<(string Name, ulong Start, ulong End)> caves = NativePatchEngine.GetActiveCaves();
-        Logger.LogInfo(
-            $"{ModInfo.Author}-{ModInfo.Name} {ModInfo.DisplayVersion} initialized " +
-            $"(Native={NativeBridge.Available}, AVX2={NativeBridge.HasAvx2}, Caves={caves.Count}, " +
-            $"UnityMatch={BuildVerifier.UnityPlayerMatched}, MonoMatch={BuildVerifier.MonoBdwgcMatched}, " +
-            $"Fika={RuntimeGate.IsFikaInstalled}, Headless={RuntimeGate.IsHeadless}).");
+            // Lifecycle hooks for raid/hideout transitions
+            PatchLifecycle(_harmony);
 
-        if (Settings.DetailedPatchLogging.Value)
-        {
-            for (int i = 0; i < caves.Count; i++)
+            // Native runtime patches (all stop-the-world via EngineFixesPatchBytesSafe).
+            // Pure-GPU native patches (LOD loop, shaders, lights, mip streaming) stay dormant on Headless;
+            // Mono, core non-GPU loops (Nav/SMB/NotifyInvisible), UI RectTransform, and JobWait remain active.
+            MonoRuntimePatches.Init(Logger);
+            UnityLoopPatches.Init(Logger);
+            if (!isHeadless)
             {
-                (string name, ulong start, ulong end) = caves[i];
-                Logger.LogInfo($"  [Cave] {name}: 0x{start:X16}..0x{end:X16} ({end - start} B)");
+                UnityLodLoopV2Patch.Init(Logger);
+                UnityShaderPatches.Init(Logger);
+                UnityLightPatches.Init(Logger);
             }
+            UnityUiPatches.Init(Logger);
+            UnityJobWaitPatch.Init(Logger);
+            if (!isHeadless)
+                UnityMipStreamingPatch.Init(Logger);
+
+            // Managed systems (pure-GPU/rendering and GC controllers stay dormant on FIKA Headless)
+            if (!isHeadless)
+                StaticLodCuller.Init(_harmony, Logger);
+            CullingManagerOpt.Init(_harmony, Logger);
+            if (!isHeadless)
+            {
+                LightSystemsOpt.Init(_harmony, Logger);
+                ShadowCasterCuller.Init(_harmony, Logger);
+            }
+            RaidFixes.Init(_harmony, Logger);
+            if (!isHeadless)
+            {
+                VolumetricLightOpt.Init(_harmony, Logger);
+                MipStreamingFix.Init(_harmony, Logger);
+            }
+            PhysicsFixes.Init(_harmony, Logger);
+            VaultingPerfOpt.Init(_harmony, Logger);
+            CombatPhysicsOpt.Init(_harmony, Logger);
+            if (!isHeadless)
+                RaidGcController.Init(_harmony, Logger);
+            FrameAllocOpt.Init(_harmony, Logger);
+            MenuUiOpt.Init(_harmony, Logger);
+
+            Config.SettingChanged += OnConfigSettingChanged;
+
+            _initialized = true;
+            ApplyFixes();
+
+            IReadOnlyList<(string Name, ulong Start, ulong End)> caves = NativePatchEngine.GetActiveCaves();
+            Logger.LogInfo(
+                $"{ModInfo.Author}-{ModInfo.Name} {ModInfo.DisplayVersion} initialized " +
+                $"(Native={NativeBridge.Available}, AVX2={NativeBridge.HasAvx2}, Caves={caves.Count}, " +
+                $"UnityMatch={BuildVerifier.UnityPlayerMatched}, MonoMatch={BuildVerifier.MonoBdwgcMatched}, " +
+                $"Fika={RuntimeGate.IsFikaInstalled}, Headless={RuntimeGate.IsHeadless}).");
+
+            if (Settings.DetailedPatchLogging.Value)
+            {
+                for (int i = 0; i < caves.Count; i++)
+                {
+                    (string name, ulong start, ulong end) = caves[i];
+                    Logger.LogInfo($"  [Cave] {name}: 0x{start:X16}..0x{end:X16} ({end - start} B)");
+                }
+            }
+        }
+        catch
+        {
+            CleanupPartialInit();
+            throw;
+        }
+    }
+
+    private void CleanupPartialInit()
+    {
+        Config.SettingChanged -= OnConfigSettingChanged;
+
+        SafeCleanup(MenuUiOpt.Shutdown);
+        SafeCleanup(FrameAllocOpt.Shutdown);
+        if (!RuntimeGate.IsHeadless)
+            SafeCleanup(RaidGcController.Shutdown);
+        SafeCleanup(CombatPhysicsOpt.Shutdown);
+        SafeCleanup(VaultingPerfOpt.Shutdown);
+        SafeCleanup(PhysicsFixes.Shutdown);
+        if (!RuntimeGate.IsHeadless)
+        {
+            SafeCleanup(MipStreamingFix.Shutdown);
+            SafeCleanup(VolumetricLightOpt.Shutdown);
+        }
+        SafeCleanup(RaidFixes.Shutdown);
+        if (!RuntimeGate.IsHeadless)
+        {
+            SafeCleanup(ShadowCasterCuller.Shutdown);
+            SafeCleanup(LightSystemsOpt.Shutdown);
+        }
+        SafeCleanup(CullingManagerOpt.Shutdown);
+        if (!RuntimeGate.IsHeadless)
+        {
+            SafeCleanup(StaticLodCuller.Shutdown);
+            SafeCleanup(CullerBuildCache.Clear);
+            SafeCleanup(CameraCullTracker.ResetGlobalSuspend);
+        }
+
+        SafeCleanup(() => _harmony?.UnpatchSelf());
+        _harmony = null;
+
+        if (!RuntimeGate.IsHeadless)
+            SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+        SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
+        SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
+        if (!RuntimeGate.IsHeadless)
+        {
+            SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
+            SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
+            SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
+        }
+        SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
+        SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger));
+
+        SafeCleanup(NativePatchEngine.ClearCaveRegistry);
+        SafeCleanup(LodGroupNative.Reset);
+        _initialized = false;
+        _gameStartedHooked = false;
+        SafeCleanup(RuntimeGate.ResetAll);
+    }
+
+    private void SafeCleanup(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning($"[Plugin] Cleanup error: {ex.Message}");
         }
     }
 
@@ -198,6 +272,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
         RuntimeGate.MarkUnavailable(Settings.FixMipStreaming, reason);
+        RuntimeGate.MarkUnavailable(Settings.ProtectFirstPersonWeaponMips, reason);
         RuntimeGate.MarkUnavailable(Settings.SortOpaqueByMaterial, reason);
         RuntimeGate.MarkUnavailable(Settings.DisableOtherMuzzleShadows, reason);
         RuntimeGate.MarkUnavailable(Settings.CacheCloudCommandBuffers, reason);
@@ -214,6 +289,8 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void PatchLifecycle(Harmony harmony)
     {
+        _gameStartedHooked = false;
+
         var onAwake = AccessTools.Method(typeof(GameWorld), nameof(GameWorld.Awake));
         if (onAwake != null)
         {
@@ -224,6 +301,7 @@ public sealed class Plugin : BaseUnityPlugin
         if (onStarted != null)
         {
             harmony.Patch(onStarted, postfix: new HarmonyMethod(typeof(Plugin), nameof(OnGameWorldStartedPostfix)));
+            _gameStartedHooked = true;
         }
         else
         {
@@ -265,6 +343,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         try
         {
+            bool wasInRaid = RuntimeGate.InRaid;
             bool isHideout = __instance is HideoutGameWorld || __instance is NarrateGameWorld;
             bool isRaid = !isHideout;
             RuntimeGate.SetSceneState(inRaid: isRaid, inHideout: isHideout);
@@ -273,7 +352,7 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 NotifyRaidStart();
             }
-            else
+            else if (wasInRaid)
             {
                 NotifyRaidEnd();
             }
@@ -286,10 +365,13 @@ public sealed class Plugin : BaseUnityPlugin
         }
     }
 
-    private static void OnGameWorldDisposePrefix()
+    private static void OnGameWorldDisposePrefix(GameWorld __instance)
     {
         try
         {
+            if (Singleton<GameWorld>.Instantiated && !ReferenceEquals(Singleton<GameWorld>.Instance, __instance))
+                return;
+
             bool wasInRaid = RuntimeGate.InRaid;
             bool wasInHideout = RuntimeGate.InHideout;
             RuntimeGate.SetSceneState(inRaid: false, inHideout: false);
@@ -313,6 +395,8 @@ public sealed class Plugin : BaseUnityPlugin
     {
         if (!RuntimeGate.IsHeadless)
         {
+            CameraCullTracker.ResetGlobalSuspend();
+            LodGroupNative.ClearAllForcedBits();
             StaticLodCuller.OnRaidStart();
             ShadowCasterCuller.OnRaidStart();
         }
@@ -329,7 +413,11 @@ public sealed class Plugin : BaseUnityPlugin
     private static void NotifyRaidEnd()
     {
         if (!RuntimeGate.IsHeadless)
+        {
             StaticLodCuller.OnRaidEnd();
+            LodGroupNative.ClearAllForcedBits();
+            CameraCullTracker.ResetGlobalSuspend();
+        }
         CullingManagerOpt.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
         {
@@ -359,6 +447,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void ApplyFixes()
     {
+        RuntimeGate.FlushPendingAnnotations();
         RuntimeGate.SyncVolatileGates();
 
         MonoRuntimePatches.Apply(Logger);
@@ -413,7 +502,16 @@ public sealed class Plugin : BaseUnityPlugin
                 RuntimeGate.RequestApplyFixes();
             }
         }
-        else if (world == null && (RuntimeGate.InRaid || RuntimeGate.InHideout))
+        else if (world != null)
+        {
+            if (!_gameStartedHooked && !RuntimeGate.InRaid)
+            {
+                RuntimeGate.SetSceneState(inRaid: true, inHideout: false);
+                NotifyRaidStart();
+                RuntimeGate.RequestApplyFixes();
+            }
+        }
+        else if (RuntimeGate.InRaid || RuntimeGate.InHideout)
         {
             bool wasInRaid = RuntimeGate.InRaid;
             bool wasInHideout = RuntimeGate.InHideout;
@@ -499,6 +597,7 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 StaticLodCuller.Shutdown();
                 CullerBuildCache.Clear();
+                CameraCullTracker.ResetGlobalSuspend();
             }
 
             // 2. Unpatch all Harmony hooks owned by EngineFixes
@@ -530,6 +629,7 @@ public sealed class Plugin : BaseUnityPlugin
             NativePatchEngine.ClearCaveRegistry();
             LodGroupNative.Reset();
             _initialized = false;
+            _gameStartedHooked = false;
         }
 
         RuntimeGate.ResetAll();

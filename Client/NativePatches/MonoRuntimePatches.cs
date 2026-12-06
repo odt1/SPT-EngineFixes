@@ -304,14 +304,14 @@ internal static class MonoRuntimePatches
     };
 
     private static bool _ready;
-    private static bool _writeBarriersLogged;
-    private static bool _coopGcLogged;
+    private static int _writeBarriersLoggedCount = -1;
+    private static int _coopGcLoggedCount = -1;
 
     internal static void Init(ManualLogSource log)
     {
         _ready = BuildVerifier.MonoBdwgcMatched && BuildVerifier.MonoBdwgcBase != IntPtr.Zero && NativeBridge.Available;
-        _writeBarriersLogged = false;
-        _coopGcLogged = false;
+        _writeBarriersLoggedCount = -1;
+        _coopGcLoggedCount = -1;
 
         if (!_ready)
         {
@@ -336,22 +336,22 @@ internal static class MonoRuntimePatches
         for (int i = 0; i < WriteBarrierSlots.Length; i++)
             WriteBarrierSlots[i].Sync(monoBase, wantWb, log);
 
-        bool wbApplied = CountApplied(WriteBarrierSlots) > 0;
-        if (wbApplied != _writeBarriersLogged)
+        int wbAppliedCount = CountApplied(WriteBarrierSlots);
+        if (wbAppliedCount != _writeBarriersLoggedCount && (_writeBarriersLoggedCount >= 0 || wbAppliedCount > 0))
         {
-            _writeBarriersLogged = wbApplied;
-            log.LogInfo($"[MonoRuntimePatches] Write barriers: {(wbApplied ? $"ON ({CountApplied(WriteBarrierSlots)}/{WriteBarrierSlots.Length})" : "OFF")}");
+            _writeBarriersLoggedCount = wbAppliedCount;
+            log.LogInfo($"[MonoRuntimePatches] Write barriers: {(wbAppliedCount > 0 ? $"ON ({wbAppliedCount}/{WriteBarrierSlots.Length})" : "OFF")}");
         }
 
         bool wantCoop = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.SkipMonoCoopGcStubs);
         for (int i = 0; i < CoopGcSlots.Length; i++)
             CoopGcSlots[i].Sync(monoBase, wantCoop, log);
 
-        bool coopApplied = CountApplied(CoopGcSlots) > 0;
-        if (coopApplied != _coopGcLogged)
+        int coopAppliedCount = CountApplied(CoopGcSlots);
+        if (coopAppliedCount != _coopGcLoggedCount && (_coopGcLoggedCount >= 0 || coopAppliedCount > 0))
         {
-            _coopGcLogged = coopApplied;
-            log.LogInfo($"[MonoRuntimePatches] Coop-GC stubs: {(coopApplied ? $"ON ({CountApplied(CoopGcSlots)}/{CoopGcSlots.Length})" : "OFF")}");
+            _coopGcLoggedCount = coopAppliedCount;
+            log.LogInfo($"[MonoRuntimePatches] Coop-GC stubs: {(coopAppliedCount > 0 ? $"ON ({coopAppliedCount}/{CoopGcSlots.Length})" : "OFF")}");
         }
     }
 
@@ -362,8 +362,8 @@ internal static class MonoRuntimePatches
         for (int i = 0; i < WriteBarrierSlots.Length; i++)
             WriteBarrierSlots[i].Shutdown(log);
         _ready = false;
-        _writeBarriersLogged = false;
-        _coopGcLogged = false;
+        _writeBarriersLoggedCount = -1;
+        _coopGcLoggedCount = -1;
     }
 
     private static int CountApplied(MonoPatchSlot[] slots)

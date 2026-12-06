@@ -1,7 +1,9 @@
 #!/bin/bash
-# Checks UnityLoopPatches.IsSmb: its IsSmbOriginal 43 bytes match UnityPlayer.dll
-# at RVA 0x77C680, is_smb.s assembles to 43 bytes matching IsSmbReplacement, and the replacement
-# run natively via ms_abi returns the exact MonoScript::m_IsStateMachineBehaviour byte without touching refcounts.
+# Checks UnityLoopPatches.IsSmb: its IsSmbOriginal 15-byte prologue matches UnityPlayer.dll
+# at RVA 0x77C680 (strictly within .pdata UNWIND_INFO prolog_sz == 15), is_smb.s assembles to
+# 38 bytes matching IsSmbRoutine, and the cave leaf routine run natively via ms_abi (and via a
+# 15-byte E9 rel32 trampoline) returns the exact MonoScriptCache::m_IsStateMachineBehaviour byte
+# without touching refcounts.
 # Works on Windows MSYS2 UCRT64 and Linux x86-64; needs as, objcopy, nm, gcc, and python3/python.
 # usage: is_smb_check.sh [path to UnityPlayer.dll, default $SPT_PATH/UnityPlayer.dll]
 set -e
@@ -27,8 +29,8 @@ def extract_array(name):
 m_rva = re.search(r'const\s+long\s+IsSmbRva\s*=\s*0x([0-9A-Fa-f]+)\s*;', src)
 assert m_rva and int(m_rva.group(1), 16) == 0x77C680
 expected_original = extract_array('IsSmbOriginal')
-assert len(expected_original) == 43
-cs_replacement = extract_array('IsSmbReplacement')
+assert len(expected_original) == 15, f'expected 15B prologue IsSmbOriginal, got {len(expected_original)}'
+cs_routine = extract_array('IsSmbRoutine')
 
 syms = {}
 for line in open(syms_path):
@@ -38,25 +40,28 @@ for line in open(syms_path):
 
 assert 'is_smb_end' in syms, 'missing is_smb_end symbol'
 end_off = syms['is_smb_end']
-assert end_off == 43, f'assembled size {end_off}, expected 43'
+assert end_off == 38, f'assembled size {end_off}, expected 38'
 
 raw = open(asm_path, 'rb').read()
 assert len(raw) >= end_off, f'asm binary truncated: {len(raw)} < {end_off}'
 assert all(b == 0x90 for b in raw[end_off:]), 'unexpected non-NOP trailing COFF padding'
-replacement = raw[:end_off]
-assert cs_replacement == replacement, 'IsSmbReplacement in UnityLoopPatches.cs differs from assembled is_smb.s'
+routine = raw[:end_off]
+assert cs_routine == routine, 'IsSmbRoutine in UnityLoopPatches.cs differs from assembled is_smb.s'
 
 d = open(dll, 'rb').read()
 e = struct.unpack_from('<I', d, 0x3c)[0]
 n = struct.unpack_from('<H', d, e + 6)[0]
 osz = struct.unpack_from('<H', d, e + 20)[0]
 opt = e + 24
-at = None
-for s in range(n):
-    vs, va, rs, rp = struct.unpack_from('<IIII', d, opt + osz + s * 40 + 8)
-    if va <= 0x77C680 < va + vs:
-        at = 0x77C680 - va + rp
-        break
+secs = [struct.unpack_from('<IIII', d, opt + osz + s * 40 + 8) for s in range(n)]
+
+def rva_to_off(rva):
+    for vs, va, rs, rp in secs:
+        if va <= rva < va + vs:
+            return rva - va + rp
+    return None
+
+at = rva_to_off(0x77C680)
 assert at is not None, 'RVA 0x77C680 not found in PE sections'
 actual_original = d[at:at + len(expected_original)]
 assert actual_original == expected_original, (
@@ -65,17 +70,31 @@ assert actual_original == expected_original, (
     f'  want: {expected_original.hex(" ")}'
 )
 
+# Verify .pdata RUNTIME_FUNCTION + UNWIND_INFO prolog_sz == 15 so all 15 patched bytes stay inside prologue
+exc_rva, exc_size = struct.unpack_from('<II', d, opt + 112 + 3 * 8)
+exc_off = rva_to_off(exc_rva)
+assert exc_off is not None, '.pdata not mapped'
+prolog_sz = None
+for i in range(0, exc_size, 12):
+    b_rva, e_rva, uw_rva = struct.unpack_from('<III', d, exc_off + i)
+    if b_rva == 0x77C680:
+        uw_off = rva_to_off(uw_rva)
+        assert uw_off is not None
+        prolog_sz = d[uw_off + 1]
+        break
+assert prolog_sz == 15, f'expected UNWIND_INFO SizeOfProlog == 15 at 0x77C680, got {prolog_sz}'
+
 def fmt_cs(b):
     return ',\n'.join('    ' + ', '.join(f'0x{x:02X}' for x in b[i:i + 16]) for i in range(0, len(b), 16))
 
-print(f'bytes: Original matches UnityPlayer.dll at 0x77C680 ({len(expected_original)}), Replacement ({len(replacement)})')
-print('Original (43 bytes):')
+print(f'bytes: Original matches UnityPlayer.dll at 0x77C680 ({len(expected_original)}B == prolog_sz {prolog_sz}), Routine ({len(routine)}B)')
+print('Original (15 bytes):')
 print(fmt_cs(expected_original))
-print('Replacement (43 bytes):')
-print(fmt_cs(replacement))
+print('Routine (38 bytes):')
+print(fmt_cs(routine))
 
 with open(out_h, 'w') as f:
-    f.write('static const unsigned char replacement[] = {%s};\n' % ','.join(map(str, replacement)))
+    f.write('static const unsigned char routine[] = {%s};\n' % ','.join(map(str, routine)))
 EOF
 
 cat > "$t/enter.S" <<'EOF'
@@ -254,7 +273,12 @@ int main(void)
 {
     uint8_t *code = (uint8_t *)alloc_page(4096, 1);
     if (!code) { printf("FAIL: alloc_page(code)\n"); return 1; }
-    memcpy(code, replacement, sizeof replacement);
+    /* Place a 15-byte E9 rel32 + 10 NOP trampoline at code+0x00 jumping to leaf cave at code+0x40 */
+    memset(code, 0x90, 15);
+    code[0] = 0xE9;
+    int32_t rel = 0x40 - 5;
+    memcpy(code + 1, &rel, 4);
+    memcpy(code + 0x40, routine, sizeof routine);
     protect_rx(code, 4096);
     is_smb_fn fn = (is_smb_fn)code;
 

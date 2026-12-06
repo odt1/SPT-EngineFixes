@@ -18,8 +18,11 @@
 #     1. ++s_EnterCounter (RVA 0x1CF9AAC)
 #     2. Call UpdateAnchorPositionIfTransformChanged(rcx=rsi, dl=1) ONCE (RVA 0x673E70)
 #     3. --s_EnterCounter
-#     4. Load xmm11 = 0.5f (0x3F000000, exact match to [0x181A9A414])
-#     5. Jump back to RVA 0xEC87DD
+#     4. Re-check anchorMin/anchorMax/pivot in case a managed OnRectTransformDimensionsChange
+#        callback mutated root anchors or pivot during Pass 1; if mutated, fall through to .Lslow
+#        so vanilla SetAnchorMin/SetAnchorMax/SetPivot snap them back immediately.
+#     5. Load xmm11 = 0.5f (0x3F000000, exact match to [0x181A9A414])
+#     6. Jump back to RVA 0xEC87DD
 #   UpdateAnchorPositionIfTransformChanged / UpdateRectTransform itself never mutates the canvas
 #   root's anchorMin/Max/pivot (SendMessageAny(kRectTransformDimensionsChange) catches managed
 #   exceptions internally so --s_EnterCounter never leaks), so on steady-state canvases the 2nd
@@ -62,6 +65,12 @@ ui_canvas_dedup:
     call qword ptr [rip + ui_canvas_dedup_slot_update_anchor]
     mov rax, qword ptr [rip + ui_canvas_dedup_slot_enter_cnt]
     dec dword ptr [rax]
+    mov rax, qword ptr [rsi + 0xC8]
+    or rax, qword ptr [rsi + 0xD0]
+    jnz .Lslow
+    mov rcx, 0x3F0000003F000000
+    cmp qword ptr [rsi + 0xE8], rcx
+    jne .Lslow
     mov eax, 0x3F000000
     movd xmm11, eax
     jmp qword ptr [rip + ui_canvas_dedup_slot_resume]

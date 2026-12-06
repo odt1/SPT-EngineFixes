@@ -3,17 +3,19 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$DIR"
 DLL="${1:-${SPT_PATH:-/c/Games/SPT}/UnityPlayer.dll}"
 PY="$(command -v python3 || command -v python)"
+TMPDIR_WORK=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
 
-as --64 unity_nav_skip.s -o unity_nav_skip.o
+as --64 "$DIR/unity_nav_skip.s" -o "$TMPDIR_WORK/unity_nav_skip.o"
 
-"$PY" - "$DIR/../../Client/NativePatches/UnityLoopPatches.cs" "$DLL" <<'PY'
-import re, struct, subprocess, sys
+"$PY" - "$DIR/../../Client/NativePatches/UnityLoopPatches.cs" "$DLL" "$TMPDIR_WORK" <<'PY'
+import os, re, struct, subprocess, sys
 
-cs_path, dll_path = sys.argv[1:]
-obj = "unity_nav_skip.o"
+cs_path, dll_path, work = sys.argv[1:]
+obj = os.path.join(work, "unity_nav_skip.o")
+bin_path = os.path.join(work, "unity_nav_skip.bin")
 nm = subprocess.check_output(["nm", "-n", obj], text=True)
 syms = {}
 for line in nm.splitlines():
@@ -21,8 +23,8 @@ for line in nm.splitlines():
     if len(parts) == 3:
         syms[parts[2]] = int(parts[0], 16)
 
-subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, "unity_nav_skip.bin"])
-data = open("unity_nav_skip.bin", "rb").read()
+subprocess.check_call(["objcopy", "-O", "binary", "-j", ".text", obj, bin_path])
+data = open(bin_path, "rb").read()
 
 src = open(cs_path, encoding="utf-8").read()
 def extract_array(name):
@@ -98,7 +100,7 @@ assert extract_slots("NavCrowdSlots") == [
 print(f"bytes OK: NavObsLoop (17B @ 0xA47740, cave {no_e-no_s}B) + NavVelocity (12B @ 0xA47831, cave {nv_e-nv_s}B) + NavCrowd (16B @ 0xA4791A, cave {nc_e-nc_s}B) match UnityPlayer.dll & UnityLoopPatches.cs")
 PY
 
-cat > _tramp_nav.s <<'EOF'
+cat > "$TMPDIR_WORK/_tramp_nav.s" <<'EOF'
     .intel_syntax noprefix
     .text
 
@@ -244,9 +246,9 @@ ef_nc_skip_lbl:
     pop     rbx
     ret
 EOF
-as --64 _tramp_nav.s -o _tramp_nav.o
+as --64 "$TMPDIR_WORK/_tramp_nav.s" -o "$TMPDIR_WORK/_tramp_nav.o"
 
-cat > _test_nav_skip.c <<'EOF'
+cat > "$TMPDIR_WORK/_test_nav_skip.c" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -481,6 +483,5 @@ int main(void) {
 }
 EOF
 
-gcc -O2 _test_nav_skip.c _tramp_nav.o unity_nav_skip.o -o _test_nav_skip.exe
-./_test_nav_skip.exe
-rm -f _test_nav_skip.c _tramp_nav.s _tramp_nav.o _test_nav_skip.exe unity_nav_skip.o unity_nav_skip.bin
+gcc -O2 "$TMPDIR_WORK/_test_nav_skip.c" "$TMPDIR_WORK/_tramp_nav.o" "$TMPDIR_WORK/unity_nav_skip.o" -o "$TMPDIR_WORK/_test_nav_skip.exe"
+"$TMPDIR_WORK/_test_nav_skip.exe"
