@@ -13,7 +13,8 @@ public static class RaidGcMath
 
     public const double InventoryResumeCooldownSec = 5.0;
     public const double InventoryContinuationIntervalSec = 0.05;
-    public const int MaxInventorySlicesPerVisit = 32;
+    public const int MaxInventorySlicesPerVisit = 250;
+    public const int MinInventoryContinuationFrameGap = 2;
     public const int MaxExternalEnabledChecksBeforeRepause = 2;
 
     public static int ClampHeadroomGb(int gb)
@@ -83,7 +84,9 @@ public static class RaidGcMath
 
     /// <summary>
     /// Decides whether Tick() should advance an in-progress incremental GC cycle by one small
-    /// continuation slice while the player remains on the Inventory screen.
+    /// continuation slice while the player remains on the Inventory screen, enforcing both a
+    /// wall-time interval (default 50 ms) and a minimum frame gap (default >= 2 frames) so
+    /// low-FPS PCs always render at least one completely GC-free UI/input frame between slices.
     /// </summary>
     public static bool ShouldStepInventoryContinuation(
         bool cycleInProgress,
@@ -91,13 +94,19 @@ public static class RaidGcMath
         int visitSlicesRun,
         double nowSec,
         double lastStepSec,
+        int currentFrame,
+        int lastStepFrame,
         int maxSlicesPerVisit = MaxInventorySlicesPerVisit,
-        double stepIntervalSec = InventoryContinuationIntervalSec)
+        double stepIntervalSec = InventoryContinuationIntervalSec,
+        int minFrameGap = MinInventoryContinuationFrameGap)
     {
         if (!cycleInProgress || !inInventoryScreen)
             return false;
 
         if (maxSlicesPerVisit <= 0 || visitSlicesRun < 0 || visitSlicesRun >= maxSlicesPerVisit)
+            return false;
+
+        if (minFrameGap > 0 && lastStepFrame >= 0 && currentFrame - lastStepFrame < minFrameGap)
             return false;
 
         if (double.IsNaN(nowSec) || double.IsInfinity(nowSec)

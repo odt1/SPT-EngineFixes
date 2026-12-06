@@ -50,6 +50,7 @@ internal static class RaidGcController
     private static bool _inInventoryScreen;
     private static int _visitSlicesRun;
     private static double _visitLastStepTime = -1000.0;
+    private static int _visitLastStepFrame = -1;
     private static long _cycleStartBytes;
 
     public static void Init(Harmony harmony, ManualLogSource log)
@@ -274,6 +275,7 @@ internal static class RaidGcController
         _inInventoryScreen = false;
         _visitSlicesRun = 0;
         _visitLastStepTime = -1000.0;
+        _visitLastStepFrame = -1;
         _cycleStartBytes = 0L;
     }
 
@@ -424,7 +426,9 @@ internal static class RaidGcController
                 _inInventoryScreen,
                 _visitSlicesRun,
                 now,
-                _visitLastStepTime))
+                _visitLastStepTime,
+                Time.frameCount,
+                _visitLastStepFrame))
             {
                 return;
             }
@@ -466,6 +470,7 @@ internal static class RaidGcController
         _visitSlicesRun++;
         _lastSliceTime = now;
         _visitLastStepTime = now;
+        _visitLastStepFrame = Time.frameCount;
 
         int gcAfter = GC.CollectionCount(0);
         bool collectionIncremented = gcAfter != gcBefore;

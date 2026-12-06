@@ -787,16 +787,22 @@ internal static class Program
         Assert(!RaidGcMath.ShouldResumeInventoryCycle(double.NaN, 100.0, 45), "resume rejects NaN now");
         Assert(!RaidGcMath.ShouldResumeInventoryCycle(110.0, double.PositiveInfinity, 45), "resume rejects Inf last");
 
-        // In-inventory paced continuation slices
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(false, true, 1, 101.0, 100.0), "continuation requires active cycle");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, false, 1, 101.0, 100.0), "continuation requires inventory screen");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.02, 100.0), "continuation respects 50 ms pacing");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 0.05, 0.0), "continuation allowed at exact 50 ms boundary");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.06, 100.0), "continuation allowed past 50 ms");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit - 1, 101.0, 100.0), "continuation allowed below visit cap");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit, 101.0, 100.0), "continuation stops at visit cap");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, -1, 101.0, 100.0), "continuation rejects negative slice count");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, double.NaN, 100.0), "continuation rejects NaN now");
+        // In-inventory paced continuation slices (time pacing + low-FPS >= 2-frame gap + 250-slice cap)
+        Assert(RaidGcMath.MaxInventorySlicesPerVisit == 250, "expected 250 max slices per inventory visit");
+        Assert(RaidGcMath.MinInventoryContinuationFrameGap == 2, "expected >= 2-frame gap between continuation slices");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(false, true, 1, 101.0, 100.0, 200, 100), "continuation requires active cycle");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, false, 1, 101.0, 100.0, 200, 100), "continuation requires inventory screen");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.02, 100.0, 105, 100), "continuation respects 50 ms pacing");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 0.05, 0.0, 102, 100), "continuation allowed at exact 50 ms and 2-frame boundary");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.06, 100.0, 105, 100), "continuation allowed past 50 ms");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 100, 100), "continuation blocks same frame even if elapsed >= 50 ms");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 101, 100), "continuation guarantees >= 1 GC-free UI frame on 20 FPS PCs");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 102, 100), "continuation allowed after 2-frame gap on 20 FPS PCs");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 10, -1), "unset lastStepFrame (-1) does not block continuation");
+        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit - 1, 101.0, 100.0, 200, 100), "continuation allowed below visit cap");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit, 101.0, 100.0, 200, 100), "continuation stops at visit cap");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, -1, 101.0, 100.0, 200, 100), "continuation rejects negative slice count");
+        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, double.NaN, 100.0, 200, 100), "continuation rejects NaN now");
 
         // External GCMode=Enabled recovery (immediate re-pause on cycle completion, bounded re-pause if stuck)
         Assert(RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: true, consecutiveUnchangedChecks: 0), "repause immediately when GC cycle completes");
