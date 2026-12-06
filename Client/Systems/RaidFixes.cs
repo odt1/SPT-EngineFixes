@@ -84,6 +84,7 @@ internal static class RaidFixes
         InstallAmbientAndLeakPatches(harmony, includeAmbientLight: !isHeadless);
         if (!isHeadless)
         {
+            InstallMenuVideoPatches(harmony);
             InstallIdleGpuPatches(harmony);
             InstallMuzzleShadowPatches(harmony);
         }
@@ -212,6 +213,39 @@ internal static class RaidFixes
     // =========================================================================
     // 1. Menu Video Pause (intentionally exempt from DisableAllFixes A/B pause)
     // =========================================================================
+
+    private static void InstallMenuVideoPatches(Harmony harmony)
+    {
+        try
+        {
+            PatchPostfix(
+                harmony,
+                AccessTools.Method(
+                    typeof(VideoEnvironmentUIRoot),
+                    nameof(VideoEnvironmentUIRoot.Init),
+                    new[] { typeof(Camera), typeof(IReadOnlyCollection<EEventType>), typeof(bool), typeof(ESessionMode) }),
+                nameof(VideoEnvironmentUIRootInitPostfix));
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.PauseHiddenMenuVideos, ex, nameof(InstallMenuVideoPatches));
+        }
+    }
+
+    private static void VideoEnvironmentUIRootInitPostfix(VideoEnvironmentUIRoot __instance)
+    {
+        if (__instance == null || !RuntimeGate.InRaid || RuntimeGate.InHideout || !IsMenuVideoPauseEnabled())
+            return;
+
+        try
+        {
+            PauseVideoRootPlayers(__instance);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.PauseHiddenMenuVideos, ex, nameof(VideoEnvironmentUIRootInitPostfix));
+        }
+    }
 
     private static bool IsMenuVideoPauseEnabled()
     {
@@ -351,6 +385,14 @@ internal static class RaidFixes
                 AccessTools.Method(typeof(BotCreatorClient), nameof(BotCreatorClient.SwitchBotVisual), new[] { typeof(BotOwner), typeof(bool) }),
                 nameof(SwitchBotVisualPostfix));
 
+            PatchFinalizer(
+                harmony,
+                AccessTools.Method(
+                    typeof(BotCreatorClient),
+                    nameof(BotCreatorClient.method_3),
+                    new[] { typeof(BotZone), typeof(BotOwner), typeof(Action<BotOwner>), typeof(Func<BotOwner, BotZone, BotsGroup>) }),
+                nameof(BotCreatorMethod3Finalizer));
+
             PatchPostfix(
                 harmony,
                 AccessTools.Method(typeof(SpawnDelaysService), nameof(SpawnDelaysService.Dispose), Type.EmptyTypes),
@@ -466,6 +508,25 @@ internal static class RaidFixes
         {
             RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(SwitchBotVisualPostfix));
         }
+    }
+
+    private static Exception? BotCreatorMethod3Finalizer(BotCreatorClient __instance, BotOwner bot, Exception? __exception)
+    {
+        if (__exception != null
+            && RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            try
+            {
+                if (__instance != null && bot != null && bot.GetPlayer != null)
+                    __instance._botRenders?.Remove(bot.GetPlayer);
+            }
+            catch (Exception ex)
+            {
+                RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(BotCreatorMethod3Finalizer));
+            }
+        }
+
+        return __exception;
     }
 
     private static void SpawnDelaysDisposePostfix(SpawnDelaysService __instance)
@@ -663,9 +724,10 @@ internal static class RaidFixes
         }
     }
 
-    private static void DistantShadowUpdatePostfix(DistantShadow __instance)
+    private static void DistantShadowUpdatePostfix(DistantShadow __instance, bool __runOriginal)
     {
-        if (!RuntimeGate.InRaid
+        if (!__runOriginal
+            || !RuntimeGate.InRaid
             || !RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.TrimIdleGpuPasses))
         {
             return;
@@ -1114,7 +1176,7 @@ internal static class RaidFixes
 
         try
         {
-            Player? owner = __instance.GetComponentInParent<Player>();
+            IPlayer? owner = __instance.GetComponentInParent<IPlayer>();
             if (owner == null || owner.IsYourPlayer)
             {
                 // Restore immediately if the local player picked up and fired a bot's weapon.
@@ -1224,5 +1286,14 @@ internal static class RaidFixes
         MethodInfo postfix = AccessTools.Method(typeof(RaidFixes), postfixName)
             ?? throw new MissingMethodException(typeof(RaidFixes).FullName, postfixName);
         harmony.Patch(target, postfix: new HarmonyMethod(postfix));
+    }
+
+    private static void PatchFinalizer(Harmony harmony, MethodBase? target, string finalizerName)
+    {
+        if (target == null)
+            throw new MissingMethodException($"Target method missing for {finalizerName}.");
+        MethodInfo finalizer = AccessTools.Method(typeof(RaidFixes), finalizerName)
+            ?? throw new MissingMethodException(typeof(RaidFixes).FullName, finalizerName);
+        harmony.Patch(target, finalizer: new HarmonyMethod(finalizer));
     }
 }

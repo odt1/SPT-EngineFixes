@@ -22,7 +22,8 @@ namespace EngineFixes.Systems;
 ///    pose, and throttles steady distant non-local laser raycasts to 1-in-3 frames while drawing
 ///    both meshes from cached hit state.
 /// 4. VehicleBase.SnapToSurface distant BTR throttle: throttles distant/behind-camera surface-snap
-///    raycasts after initial spawn snap to every 4th FixedUpdate (12.5 Hz).
+///    raycasts on flat, steady terrain to at most every 2nd FixedUpdate (25 Hz), snapping at full
+///    50 Hz on slopes, elevation changes, teleports, and post-Reset/MoveEnable spawns.
 /// </summary>
 internal static class CombatPhysicsOpt
 {
@@ -34,6 +35,9 @@ internal static class CombatPhysicsOpt
 
     private const float VehicleBehindThrottleDistSqr = 150f * 150f;
     private const float VehicleFarThrottleDistSqr = 200f * 200f;
+    private const float VehicleFlatDeltaYMax = 0.02f;
+    private const float VehicleFlatUpYMin = 0.995f;
+    private const float VehicleTeleportDistSqr = 25f;
 
     // Pure value-type cache payload (zero Unity object references) inside a Boehm-ephemeron CWT.
     private sealed class LaserState
@@ -45,6 +49,22 @@ internal static class CombatPhysicsOpt
         public Vector3 LastPos;
         public Vector3 LastForward;
         public int LastRaycastFrame;
+    }
+
+    // Pure value-type per-vehicle snap tracking (zero Unity object references) inside a Boehm-ephemeron CWT.
+    private sealed class VehicleSnapState
+    {
+        public bool HasBaseline;
+        public Vector3 LastPos;
+        public float LastUpY;
+        public float LastSnapDeltaY;
+        public int ThrottleTick;
+    }
+
+    private struct VehicleSnapCallState
+    {
+        public bool Track;
+        public float PreSnapY;
     }
 
     // Verified against EFT 0.16.9.40743 (SPT 4.1.6) Assembly-CSharp.dll.
@@ -92,8 +112,8 @@ internal static class CombatPhysicsOpt
     private static int _laserIntensityId;
     private static int _laserSizeId;
     private static int _laserMaxDistId;
-    private static int _vehicleSnapTick;
     private static ConditionalWeakTable<LaserBeam, LaserState> _laserCache = new();
+    private static ConditionalWeakTable<VehicleBase, VehicleSnapState> _vehicleSnapCache = new();
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -149,11 +169,25 @@ internal static class CombatPhysicsOpt
 
             if (!RuntimeGate.IsFikaInstalled && !RuntimeGate.IsHeadless)
             {
-                PatchPrefix(
+                MethodInfo snapToSurface = AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.SnapToSurface), Type.EmptyTypes)
+                    ?? throw new MissingMethodException(nameof(VehicleBase), nameof(VehicleBase.SnapToSurface));
+                MethodInfo snapPrefix = AccessTools.Method(typeof(CombatPhysicsOpt), nameof(VehicleSnapToSurfacePrefix))
+                    ?? throw new MissingMethodException(typeof(CombatPhysicsOpt).FullName, nameof(VehicleSnapToSurfacePrefix));
+                MethodInfo snapPostfix = AccessTools.Method(typeof(CombatPhysicsOpt), nameof(VehicleSnapToSurfacePostfix))
+                    ?? throw new MissingMethodException(typeof(CombatPhysicsOpt).FullName, nameof(VehicleSnapToSurfacePostfix));
+                harmony.Patch(snapToSurface, prefix: new HarmonyMethod(snapPrefix), postfix: new HarmonyMethod(snapPostfix));
+
+                PatchPostfix(
                     harmony,
-                    AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.SnapToSurface), Type.EmptyTypes),
-                    nameof(VehicleSnapToSurfacePrefix));
-                hookCount++;
+                    AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.Reset), Type.EmptyTypes),
+                    nameof(VehicleInvalidateSnapStatePostfix));
+
+                PatchPostfix(
+                    harmony,
+                    AccessTools.Method(typeof(VehicleBase), nameof(VehicleBase.MoveEnable), Type.EmptyTypes),
+                    nameof(VehicleInvalidateSnapStatePostfix));
+
+                hookCount += 3;
             }
             else if (Settings.DetailedPatchLogging.Value)
             {
@@ -188,7 +222,7 @@ internal static class CombatPhysicsOpt
     private static void ResetState()
     {
         _laserCache = new ConditionalWeakTable<LaserBeam, LaserState>();
-        _vehicleSnapTick = 0;
+        _vehicleSnapCache = new ConditionalWeakTable<VehicleBase, VehicleSnapState>();
     }
 
     private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName)
@@ -198,6 +232,15 @@ internal static class CombatPhysicsOpt
         MethodInfo prefix = AccessTools.Method(typeof(CombatPhysicsOpt), prefixName)
             ?? throw new MissingMethodException(typeof(CombatPhysicsOpt).FullName, prefixName);
         harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+    }
+
+    private static void PatchPostfix(Harmony harmony, MethodBase? target, string postfixName)
+    {
+        if (target == null)
+            throw new MissingMethodException($"Target method missing for {postfixName}.");
+        MethodInfo postfix = AccessTools.Method(typeof(CombatPhysicsOpt), postfixName)
+            ?? throw new MissingMethodException(typeof(CombatPhysicsOpt).FullName, postfixName);
+        harmony.Patch(target, postfix: new HarmonyMethod(postfix));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -460,8 +503,9 @@ internal static class CombatPhysicsOpt
         }
     }
 
-    private static bool VehicleSnapToSurfacePrefix(VehicleBase __instance)
+    private static bool VehicleSnapToSurfacePrefix(VehicleBase __instance, out VehicleSnapCallState __state)
     {
+        __state = default;
         if (RuntimeGate.IsFikaInstalled
             || RuntimeGate.IsHeadless
             || !RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.OptimizeCombatPhysics))
@@ -469,15 +513,34 @@ internal static class CombatPhysicsOpt
 
         try
         {
+            Transform vehicleTr = __instance.transform;
+            Vector3 pos = vehicleTr.position;
+            __state = new VehicleSnapCallState { Track = true, PreSnapY = pos.y };
+
             // Always let the initial surface snap after spawn or reset complete.
             if (Fields.VehiclePrevSnapPos(__instance) == Vector3.zero)
                 return true;
+
+            VehicleSnapState state = _vehicleSnapCache.GetOrCreateValue(__instance);
+            if (!state.HasBaseline)
+                return true;
+
+            // Force full 50 Hz snapping on elevation changes, slopes (> ~5.7 deg pitch/roll), or teleports/respawns.
+            // Check both current transform.up.y and post-snap LastUpY because MoveByPathSpline lerps pitch toward horizontal.
+            if (Math.Abs(pos.y - state.LastPos.y) > VehicleFlatDeltaYMax
+                || state.LastSnapDeltaY > VehicleFlatDeltaYMax
+                || vehicleTr.up.y < VehicleFlatUpYMin
+                || state.LastUpY < VehicleFlatUpYMin
+                || (pos - state.LastPos).sqrMagnitude > VehicleTeleportDistSqr)
+            {
+                return true;
+            }
 
             if (!TryGetActiveReferenceCamera(out Camera? cam, out bool isOpticRendering))
                 return true;
 
             Transform camTr = cam!.transform;
-            Vector3 toVehicle = __instance.transform.position - camTr.position;
+            Vector3 toVehicle = pos - camTr.position;
             float distSqr = toVehicle.sqrMagnitude;
             if (distSqr <= VehicleBehindThrottleDistSqr)
                 return true;
@@ -491,17 +554,50 @@ internal static class CombatPhysicsOpt
                     return true;
             }
 
-            if ((++_vehicleSnapTick & 3) != 0)
+            // Cap throttling to at most 1-in-2 FixedUpdates (25 Hz) on flat, steady terrain.
+            if ((++state.ThrottleTick & 1) != 0)
             {
                 VehicleSnapsThrottled++;
+                __state.Track = false;
                 return false;
             }
         }
         catch (Exception ex)
         {
+            __state.Track = false;
             RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(VehicleSnapToSurfacePrefix));
         }
 
         return true;
+    }
+
+    private static void VehicleSnapToSurfacePostfix(VehicleBase __instance, bool __runOriginal, VehicleSnapCallState __state)
+    {
+        if (!__runOriginal || !__state.Track || __instance == null)
+            return;
+
+        try
+        {
+            Transform vehicleTr = __instance.transform;
+            Vector3 postPos = vehicleTr.position;
+            VehicleSnapState state = _vehicleSnapCache.GetOrCreateValue(__instance);
+            state.LastSnapDeltaY = state.HasBaseline
+                ? Math.Abs(postPos.y - __state.PreSnapY)
+                : float.MaxValue;
+            state.LastPos = postPos;
+            state.LastUpY = vehicleTr.up.y;
+            state.HasBaseline = true;
+            state.ThrottleTick = 0;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeCombatPhysics, ex, nameof(VehicleSnapToSurfacePostfix));
+        }
+    }
+
+    private static void VehicleInvalidateSnapStatePostfix(VehicleBase __instance)
+    {
+        if (__instance != null)
+            _vehicleSnapCache.Remove(__instance);
     }
 }

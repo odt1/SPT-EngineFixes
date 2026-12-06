@@ -44,7 +44,10 @@ public static class PhysicsRateMath
             return false;
         }
 
-        if (total < 2f * TargetStep)
+        // Only hold to exact 1/60 s steps while rendering faster than 60 fps.
+        // When deltaTime >= TargetStep (<= 60 fps) with leftover debt, drain up to clampedMax
+        // immediately so steady 33.4-59.9 fps never locks into a 16.67 ms / maxStep sawtooth.
+        if (deltaTime < TargetStep && total < 2f * TargetStep)
         {
             simDt = TargetStep;
             owed = total - TargetStep;

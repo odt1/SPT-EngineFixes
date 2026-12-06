@@ -92,6 +92,7 @@ internal static class PhysicsFixes
 
     // 60 Hz SmoothSimulate accumulator state
     private static float _owedPhysicsTime;
+    private static bool _loggedFikaPhysicsYield;
 
     public static bool UncheckedTriggerListenerDetected => Volatile.Read(ref _uncheckedListenerDetected) != 0;
     public static string? DetectedTriggerListener => _detectedListenerDescription;
@@ -102,6 +103,7 @@ internal static class PhysicsFixes
             return;
         _log = log;
         _owedPhysicsTime = 0f;
+        _loggedFikaPhysicsYield = false;
         _flippedLayerMask = 0;
         _hitTriggersApplied = false;
 
@@ -188,7 +190,7 @@ internal static class PhysicsFixes
         ApplyBroadphaseRegions();
         ApplyHitColliderMatrix();
 
-        if (!RuntimeGate.InRaid || !RuntimeGate.IsRaidToggleOn(Settings.CapRaidPhysics60Hz))
+        if (!RuntimeGate.InRaid || RuntimeGate.IsFikaInstalled || !RuntimeGate.IsRaidToggleOn(Settings.CapRaidPhysics60Hz))
             _owedPhysicsTime = 0f;
     }
 
@@ -207,6 +209,7 @@ internal static class PhysicsFixes
         RetryOnRaidStartAssemblies.Clear();
 
         _owedPhysicsTime = 0f;
+        _loggedFikaPhysicsYield = false;
         RestoreBroadphaseRegionsIfApplied();
 
         _regionsOwner = null;
@@ -408,10 +411,17 @@ internal static class PhysicsFixes
             types = rtle.Types;
             hadPartialLoad = true;
         }
-        catch
+        catch (Exception ex)
         {
             if (!isRetry)
+            {
                 RetryOnRaidStartAssemblies.Add(asm);
+            }
+            else if (Settings.DetailedPatchLogging.Value)
+            {
+                string failedAsmName = asm.GetName().Name ?? "unknown";
+                _log?.LogWarning($"[PhysicsFixes] Trigger scan retry failed for '{failedAsmName}': {ex.GetType().Name}: {ex.Message}");
+            }
             return;
         }
 
@@ -424,8 +434,20 @@ internal static class PhysicsFixes
 
         if (listener == null)
         {
-            if (!isRetry && (hadPartialLoad || hadInspectionFailure))
-                RetryOnRaidStartAssemblies.Add(asm);
+            if (hadPartialLoad || hadInspectionFailure)
+            {
+                if (!isRetry)
+                {
+                    RetryOnRaidStartAssemblies.Add(asm);
+                }
+                else if (Settings.DetailedPatchLogging.Value)
+                {
+                    string partialAsmName = asm.GetName().Name ?? "unknown";
+                    _log?.LogWarning(
+                        $"[PhysicsFixes] Trigger scan retry still incomplete for '{partialAsmName}' " +
+                        $"(partialLoad={hadPartialLoad}, inspectionFailure={hadInspectionFailure}); some types could not be inspected.");
+                }
+            }
             return;
         }
 
@@ -653,6 +675,18 @@ internal static class PhysicsFixes
         if (!RuntimeGate.InRaid || !RuntimeGate.IsRaidToggleOn(Settings.CapRaidPhysics60Hz))
             return true;
 
+        if (RuntimeGate.IsFikaInstalled)
+        {
+            _owedPhysicsTime = 0f;
+            if (!_loggedFikaPhysicsYield)
+            {
+                _loggedFikaPhysicsYield = true;
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo("[PhysicsFixes] Yielding CapRaidPhysics60Hz under FIKA multiplayer to preserve peer physics timing.");
+            }
+            return true;
+        }
+
         try
         {
             if (deltaTime <= 0f || float.IsNaN(deltaTime) || float.IsInfinity(deltaTime))
@@ -669,21 +703,23 @@ internal static class PhysicsFixes
                 return false;
             }
 
-            float maxStep = EFTHardSettings.Instance != null
+            float rawMaxStep = EFTHardSettings.Instance != null
                 ? EFTHardSettings.Instance.MaxSmoothPhysicsDeltaTime
                 : FallbackMaxSmoothPhysicsDt;
+            float maxStep = (!float.IsNaN(rawMaxStep) && !float.IsInfinity(rawMaxStep) && rawMaxStep > 0f)
+                ? rawMaxStep
+                : FallbackMaxSmoothPhysicsDt;
 
-            if (deltaTime >= PhysicsRateMath.TargetStep && _owedPhysicsTime <= 0f)
-            {
-                float avg = (float)PhysicsExtensions.Simulation._simulationDeltaTimes.Average;
-                if (avg > maxStep)
-                    avg = maxStep;
-                Physics.Simulate(avg);
-                return false;
-            }
-
+            // Always step directly with TryConsumeStep's simDt (clamped to maxStep) instead of
+            // switching to vanilla's 600-sample MovingAverage, which stays poisoned with sub-16ms
+            // high-FPS samples for ~12 seconds after a sudden drop below 60 fps.
             if (PhysicsRateMath.TryConsumeStep(ref _owedPhysicsTime, deltaTime, maxStep, out float simDt))
-                Physics.Simulate(simDt);
+            {
+                if (simDt > maxStep)
+                    simDt = maxStep;
+                if (simDt > 0f)
+                    Physics.Simulate(simDt);
+            }
 
             return false;
         }
