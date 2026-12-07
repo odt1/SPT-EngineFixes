@@ -146,6 +146,7 @@ internal static class MipStreamingFix
     private static readonly Dictionary<int, GpuDrivenTextureEntry> GpuDrivenManagedTextures = new(64);
     private static readonly Dictionary<int, (Texture2D Tex, float MinDist)> ScratchGpuDrivenCandidates = new(64);
     private static readonly HashSet<int> ScratchQuadTreeTexIds = new();
+    private static readonly HashSet<int> CachedQuadTreeTexIds = new();
 
     // Weak tracking for WeaponPreviewCamera StreamingControllers so toggle-OFF restores bias to 0f cleanly.
     private static readonly List<WeakReference<StreamingController>> TrackedWeaponPreviewControllers = new(8);
@@ -159,7 +160,9 @@ internal static class MipStreamingFix
     // Shared static lock for TextureQuadTree._updateParams and worker lifecycle (fixes vanilla's per-instance lock bug).
     private static readonly object QuadTreeUpdateParamsLock = new();
 
-    // Quadtrees whose texture is non-streaming (guarded by TextureQuadTree._treesLock; populated on main thread).
+    // Quadtrees whose texture is non-streaming (guarded by NonStreamingQuadTreesLock, a strict leaf lock
+    // decoupled from TextureQuadTree._treesLock so main-thread callers never block on a vanilla worker).
+    private static readonly object NonStreamingQuadTreesLock = new();
     private static readonly HashSet<TextureQuadTree> NonStreamingQuadTrees = new();
 
     // 0 = no worker running, 1 = our synchronized worker running, 2 = vanilla worker running.
@@ -251,6 +254,7 @@ internal static class MipStreamingFix
         _lastGpuDrivenScanTime = 0f;
         _gpuDrivenPassCounter = 0;
         _gpuDrivenDirty = false;
+        CachedQuadTreeTexIds.Clear();
         _firstPersonDirty = false;
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
@@ -803,6 +807,7 @@ internal static class MipStreamingFix
         _loggedLowHeadroomThisRaid = false;
         _isLowHeadroom = false;
         _gpuDrivenDirty = false;
+        CachedQuadTreeTexIds.Clear();
         ReleaseAllFirstPersonPins();
         ReleaseAllGpuDrivenRequests();
         PruneDestroyedPinnedTextures();
@@ -830,14 +835,10 @@ internal static class MipStreamingFix
         try { _activeHarmony?.UnpatchSelf(); } catch { }
         _activeHarmony = null;
         TrackedWeaponPreviewControllers.Clear();
-        Monitor.Enter(TextureQuadTree._treesLock);
-        try
+        CachedQuadTreeTexIds.Clear();
+        lock (NonStreamingQuadTreesLock)
         {
             NonStreamingQuadTrees.Clear();
-        }
-        finally
-        {
-            Monitor.Exit(TextureQuadTree._treesLock);
         }
         _hasActiveMapBudgets = false;
         _hasBuiltMultiLevelQuadTree = false;
@@ -1661,6 +1662,76 @@ internal static class MipStreamingFix
         ScratchPropIds.Clear();
     }
 
+    private static void CollectQuadTreeTextureIds(HashSet<int> dest)
+    {
+        // Never call blocking Monitor.Enter(TextureQuadTree._treesLock) on the Unity Main Thread:
+        // when EngineFixes was disabled during raid load, vanilla TextureQuadTree.WorkThread holds
+        // _treesLock continuously while sleeping 10+ ms per visible tree (~5-15 s/pass on Streets)
+        // and can starve a blocking waiter for 80+ seconds across consecutive passes.
+        bool lockTaken = false;
+        object? treesLock = TextureQuadTree._treesLock;
+        if (treesLock != null && TextureQuadTree._trees != null)
+        {
+            try
+            {
+                Monitor.TryEnter(treesLock, 0, ref lockTaken);
+                if (lockTaken)
+                {
+                    CachedQuadTreeTexIds.Clear();
+                    foreach (TextureQuadTree tree in TextureQuadTree._trees)
+                    {
+                        if (tree != null && tree._texture != null)
+                        {
+                            int tid = tree._texture.GetInstanceID();
+                            if (tid != 0)
+                            {
+                                dest.Add(tid);
+                                CachedQuadTreeTexIds.Add(tid);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            finally
+            {
+                if (lockTaken)
+                    Monitor.Exit(treesLock);
+            }
+        }
+
+        // Contended (vanilla worker holding _treesLock during sleep, or brief overlap with our worker):
+        // read StaticDeferredDecalRenderer's main-thread-owned dictionary lock-free and union the last
+        // uncontended snapshot so decal textures stay excluded with zero main-thread blocking.
+        try
+        {
+            StaticDeferredDecalRenderer? decalRenderer = StaticDeferredDecalRenderer.Instance;
+            if (decalRenderer != null)
+            {
+                Dictionary<Texture2D, TextureQuadTree>? decalTrees = decalRenderer._texturesQuadTrees;
+                if (decalTrees != null)
+                {
+                    foreach (KeyValuePair<Texture2D, TextureQuadTree> kv in decalTrees)
+                    {
+                        if (kv.Key != null)
+                        {
+                            int tid = kv.Key.GetInstanceID();
+                            if (tid != 0)
+                                dest.Add(tid);
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        if (CachedQuadTreeTexIds.Count > 0)
+        {
+            foreach (int tid in CachedQuadTreeTexIds)
+                dest.Add(tid);
+        }
+    }
+
     private static void RefreshGpuDrivenMipRequests()
     {
         try
@@ -1670,26 +1741,7 @@ internal static class MipStreamingFix
             ScratchRemoveIds.Clear();
 
             // Never compete with TextureQuadTree-owned decal textures.
-            if (TextureQuadTree._treesLock != null && TextureQuadTree._trees != null)
-            {
-                Monitor.Enter(TextureQuadTree._treesLock);
-                try
-                {
-                    foreach (TextureQuadTree tree in TextureQuadTree._trees)
-                    {
-                        if (tree != null && tree._texture != null)
-                        {
-                            int tid = tree._texture.GetInstanceID();
-                            if (tid != 0)
-                                ScratchQuadTreeTexIds.Add(tid);
-                        }
-                    }
-                }
-                finally
-                {
-                    Monitor.Exit(TextureQuadTree._treesLock);
-                }
-            }
+            CollectQuadTreeTextureIds(ScratchQuadTreeTexIds);
 
             Camera? mainCam = CameraManager.Exist && CameraManager.Instance != null
                 ? CameraManager.Instance.Camera
@@ -2797,14 +2849,20 @@ internal static class MipStreamingFix
                     __instance._textureWidth = texture.width;
                     __instance._textureHeight = texture.height;
                     __instance._name = texture.name;
-                    if (!texture.streamingMipmaps || texture.mipmapCount <= 1)
-                        NonStreamingQuadTrees.Add(__instance);
-                    else
-                        NonStreamingQuadTrees.Remove(__instance);
+                    lock (NonStreamingQuadTreesLock)
+                    {
+                        if (!texture.streamingMipmaps || texture.mipmapCount <= 1)
+                            NonStreamingQuadTrees.Add(__instance);
+                        else
+                            NonStreamingQuadTrees.Remove(__instance);
+                    }
                 }
                 else
                 {
-                    NonStreamingQuadTrees.Add(__instance);
+                    lock (NonStreamingQuadTreesLock)
+                    {
+                        NonStreamingQuadTrees.Add(__instance);
+                    }
                 }
                 if (__instance.root is TextureTreeQuadrant rootQuad)
                 {
@@ -2934,10 +2992,9 @@ internal static class MipStreamingFix
                 return false;
             if (!tex.streamingMipmaps || tex.mipmapCount <= 1)
             {
-                if (Monitor.TryEnter(TextureQuadTree._treesLock))
+                lock (NonStreamingQuadTreesLock)
                 {
-                    try { NonStreamingQuadTrees.Add(__instance); }
-                    finally { Monitor.Exit(TextureQuadTree._treesLock); }
+                    NonStreamingQuadTrees.Add(__instance);
                 }
                 return false;
             }
@@ -3161,7 +3218,14 @@ internal static class MipStreamingFix
                         {
                             if (workerToken.IsCancellationRequested)
                                 break;
-                            if (tree2 == null || tree2._results == null || NonStreamingQuadTrees.Contains(tree2))
+                            if (tree2 == null || tree2._results == null)
+                                continue;
+                            bool isNonStreaming;
+                            lock (NonStreamingQuadTreesLock)
+                            {
+                                isNonStreaming = NonStreamingQuadTrees.Count > 0 && NonStreamingQuadTrees.Contains(tree2);
+                            }
+                            if (isNonStreaming)
                                 continue;
 
                             (float hFactor, float vFactor, float closestDist) = EvaluateQuadTreeMaxMipFactor(
@@ -3289,14 +3353,18 @@ internal static class MipStreamingFix
             try
             {
                 TextureQuadTree._trees.Remove(__instance);
-                NonStreamingQuadTrees.Remove(__instance);
                 shouldStopThread = TextureQuadTree._trees.Count == 0;
-                if (shouldStopThread)
-                    NonStreamingQuadTrees.Clear();
             }
             finally
             {
                 Monitor.Exit(TextureQuadTree._treesLock);
+            }
+
+            lock (NonStreamingQuadTreesLock)
+            {
+                NonStreamingQuadTrees.Remove(__instance);
+                if (shouldStopThread)
+                    NonStreamingQuadTrees.Clear();
             }
 
             if (shouldStopThread)

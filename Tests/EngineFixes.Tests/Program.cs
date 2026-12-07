@@ -1743,6 +1743,8 @@ internal static class Program
         CheckF(asmCSharp, "TextureQuadTree", "_workThreads");
         CheckF(asmCSharp, "TextureQuadTree", "_terminateTokenSource");
         CheckF(asmCSharp, "TextureQuadTree", "_terminateToken");
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "get_Instance", 0);
+        CheckF(asmCSharp, "StaticDeferredDecalRenderer", "_texturesQuadTrees");
         CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "LoadPresetAsync", 1);
         CheckM(asmCSharp, "EFT.ModernLoadScenesFromPreset", "Load", 1);
         CheckM(unityCore, "UnityEngine.Texture2D", "get_loadAllMips", 0);
@@ -2183,6 +2185,32 @@ internal static class Program
         Assert(!initMatch.Value.Contains("typeof(TextureQuadTree)"), "MipStreamingFix.Init must not eagerly patch TextureQuadTree");
         Assert(!initMatch.Value.Contains("typeof(IconCreatorGraphicsSettings)"), "MipStreamingFix.Init must not eagerly patch IconCreatorGraphicsSettings");
         Assert(mipSrc.Contains("EnsureActivePatchesInstalled"), "MipStreamingFix must use lazy EnsureActivePatchesInstalled");
+
+        // 2b. Source guard: main-thread MipStreamingFix.RefreshGpuDrivenMipRequests,
+        //     CollectQuadTreeTextureIds, and Shutdown must never call blocking
+        //     Monitor.Enter(TextureQuadTree._treesLock) (vanilla WorkThread sleeps 10+ ms
+        //     per visible tree while holding _treesLock, causing 10-80+ s freezes if enabled mid-raid).
+        static string StripLineComments(string s) => Regex.Replace(s, @"//[^\r\n]*", string.Empty);
+
+        Match refreshMatch = Regex.Match(mipSrc, @"private static void RefreshGpuDrivenMipRequests\([\s\S]*?\n    \}");
+        Assert(refreshMatch.Success, "Could not locate MipStreamingFix.RefreshGpuDrivenMipRequests");
+        Assert(!StripLineComments(refreshMatch.Value).Contains("Monitor.Enter("),
+            "RefreshGpuDrivenMipRequests must not call blocking Monitor.Enter");
+
+        Match collectMatch = Regex.Match(mipSrc, @"private static void CollectQuadTreeTextureIds\([\s\S]*?\n    \}");
+        Assert(collectMatch.Success, "Could not locate MipStreamingFix.CollectQuadTreeTextureIds");
+        string collectCode = StripLineComments(collectMatch.Value);
+        Assert(!collectCode.Contains("Monitor.Enter("),
+            "CollectQuadTreeTextureIds must use non-blocking Monitor.TryEnter, not Monitor.Enter");
+        Assert(collectCode.Contains("Monitor.TryEnter("),
+            "CollectQuadTreeTextureIds must use Monitor.TryEnter");
+        Assert(collectCode.Contains("StaticDeferredDecalRenderer.Instance"),
+            "CollectQuadTreeTextureIds must fall back to lock-free StaticDeferredDecalRenderer.Instance._texturesQuadTrees");
+
+        Match shutdownMatch = Regex.Match(mipSrc, @"public static void Shutdown\([\s\S]*?\n    \}");
+        Assert(shutdownMatch.Success, "Could not locate MipStreamingFix.Shutdown");
+        Assert(!StripLineComments(shutdownMatch.Value).Contains("Monitor.Enter("),
+            "MipStreamingFix.Shutdown must not block on TextureQuadTree._treesLock");
 
 #if HAS_MONOMOD
         // 3. Verify MipStreamingIlPatcher on a real compiled async Task<int> state machine MoveNext
