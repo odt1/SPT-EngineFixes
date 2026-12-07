@@ -58,6 +58,14 @@ internal static class NativeBridge
         float* outNear,
         byte* outFlags);
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesQueryVramInfo(
+        out ulong localUsageBytes,
+        out ulong localBudgetBytes,
+        out ulong nonlocalUsageBytes,
+        out ulong nonlocalBudgetBytes,
+        out ulong dedicatedVramBytes);
+
     public static bool Available { get; private set; }
     public static uint CpuFeatures { get; private set; }
     public static bool HasAvx2 => (CpuFeatures & CpuFeatureAvx2) != 0;
@@ -222,5 +230,44 @@ internal static class NativeBridge
                 pNear, pFlags);
         }
         return true;
+    }
+
+    public static bool TryQueryVramInfo(
+        out float localUsageMb,
+        out float localBudgetMb,
+        out float nonlocalUsageMb,
+        out float dedicatedVramMb)
+    {
+        localUsageMb = 0f;
+        localBudgetMb = 0f;
+        nonlocalUsageMb = 0f;
+        dedicatedVramMb = 0f;
+
+        if (!Available)
+            return false;
+
+        try
+        {
+            if (EngineFixesQueryVramInfo(
+                out ulong localUsage,
+                out ulong localBudget,
+                out ulong nonlocalUsage,
+                out _,
+                out ulong dedicatedVram) == 0)
+            {
+                return false;
+            }
+
+            const float invMb = 1f / 1048576f;
+            localUsageMb = localUsage * invMb;
+            localBudgetMb = localBudget * invMb;
+            nonlocalUsageMb = nonlocalUsage * invMb;
+            dedicatedVramMb = dedicatedVram * invMb;
+            return localBudget > 0UL;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }
