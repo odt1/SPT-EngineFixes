@@ -12,7 +12,13 @@ internal static class MipStreamingMath
     public const float MaxBudgetMb = 32768f;
     public const float FallbackAutoBudgetMb = 4096f;
     public const float NonStreamingHeadroomMb = 1024f;
+    public const float LowHeadroomThresholdMb = 512f;
     public const float MaxVramCeilingFraction = 0.80f;
+    public const float MaxDxgiVramCeilingFraction = 0.88f;
+    public const float DxgiReserveFraction = 0.12f;
+    public const float DxgiMinReserveMb = 768f;
+    public const float GpuDrivenFullDetailDistM = 60f;
+    public const float GpuDrivenHalfDetailDistM = 180f;
 
     public const int MinUploadBufferMb = 16;
     public const int MaxUploadBufferMb = 512;
@@ -34,28 +40,78 @@ internal static class MipStreamingMath
         float nonStreamingMb,
         float vanillaMapBudgetMb)
     {
+        return ComputeMemoryBudgetMb(
+            gpuVramMb,
+            vramBudgetPercent,
+            explicitBudgetMb,
+            nonStreamingMb,
+            vanillaMapBudgetMb,
+            dxgiLocalBudgetMb: 0f,
+            out _);
+    }
+
+    /// <summary>
+    /// Computes a VRAM- and DXGI-1.4-budget-aware Unity Texture2D streaming budget in MB.
+    /// When dxgiLocalBudgetMb &gt; 0 (live WDDM OS budget minus DWM/background apps), caps the ceiling
+    /// against both dxgiLocalBudgetMb - max(768 MB, 12%) and 88% of physical VRAM so 6-8 GB GPUs
+    /// tighten automatically under external VRAM pressure while avoiding false starvation on clean desktops.
+    /// Sets isLowHeadroom when nonStreamingMb leaves less than 512 MB inside the final budget.
+    /// </summary>
+    public static float ComputeMemoryBudgetMb(
+        int gpuVramMb,
+        int vramBudgetPercent,
+        int explicitBudgetMb,
+        float nonStreamingMb,
+        float vanillaMapBudgetMb,
+        float dxgiLocalBudgetMb,
+        out bool isLowHeadroom)
+    {
+        float safeNonStream = float.IsNaN(nonStreamingMb) || float.IsInfinity(nonStreamingMb) || nonStreamingMb < 0f
+            ? 0f
+            : nonStreamingMb;
+
         if (explicitBudgetMb > 0)
-            return Clamp(explicitBudgetMb, MinBudgetMb, MaxBudgetMb);
+        {
+            float manual = Clamp(explicitBudgetMb, MinBudgetMb, MaxBudgetMb);
+            isLowHeadroom = safeNonStream > 0f && (manual - safeNonStream) < LowHeadroomThresholdMb;
+            return manual;
+        }
 
         float safeVanilla = float.IsNaN(vanillaMapBudgetMb) || float.IsInfinity(vanillaMapBudgetMb)
             ? 1024f
             : Math.Max(MinBudgetMb, vanillaMapBudgetMb);
 
-        float safeNonStream = float.IsNaN(nonStreamingMb) || float.IsInfinity(nonStreamingMb) || nonStreamingMb < 0f
+        float safeDxgiBudget = float.IsNaN(dxgiLocalBudgetMb) || float.IsInfinity(dxgiLocalBudgetMb) || dxgiLocalBudgetMb <= 0f
             ? 0f
-            : nonStreamingMb;
+            : dxgiLocalBudgetMb;
 
-        if (gpuVramMb <= 0)
+        if (gpuVramMb <= 0 && safeDxgiBudget <= 0f)
         {
             float fallback = Math.Max(FallbackAutoBudgetMb, safeVanilla);
             if (safeNonStream > 0f)
                 fallback = Math.Max(fallback, safeNonStream + NonStreamingHeadroomMb);
-            return Clamp(fallback, MinBudgetMb, MaxBudgetMb);
+            fallback = Clamp(fallback, MinBudgetMb, MaxBudgetMb);
+            isLowHeadroom = safeNonStream > 0f && (fallback - safeNonStream) < LowHeadroomThresholdMb;
+            return fallback;
         }
 
         float pct = Clamp(vramBudgetPercent, 25, 80) / 100f;
-        float ceiling = Math.Max(MinBudgetMb, gpuVramMb * MaxVramCeilingFraction);
-        float target = gpuVramMb * pct;
+        float ceiling;
+        if (safeDxgiBudget > 0f)
+        {
+            float reserve = Math.Max(DxgiMinReserveMb, safeDxgiBudget * DxgiReserveFraction);
+            float dxgiSafeCeiling = Math.Max(MinBudgetMb, safeDxgiBudget - reserve);
+            ceiling = gpuVramMb > 0
+                ? Math.Min(Math.Max(MinBudgetMb, gpuVramMb * MaxDxgiVramCeilingFraction), dxgiSafeCeiling)
+                : dxgiSafeCeiling;
+        }
+        else
+        {
+            ceiling = Math.Max(MinBudgetMb, gpuVramMb * MaxVramCeilingFraction);
+        }
+
+        float baseVram = gpuVramMb > 0 ? gpuVramMb : safeDxgiBudget;
+        float target = baseVram * pct;
 
         // Never drop below the map's own authored budget (up to the safe VRAM ceiling).
         if (safeVanilla > target)
@@ -73,7 +129,46 @@ internal static class MipStreamingMath
         if (target > ceiling)
             target = ceiling;
 
-        return Clamp(target, MinBudgetMb, MaxBudgetMb);
+        float finalBudget = Clamp(target, MinBudgetMb, MaxBudgetMb);
+        isLowHeadroom = safeNonStream > 0f && (finalBudget - safeNonStream) < LowHeadroomThresholdMb;
+        return finalBudget;
+    }
+
+    /// <summary>
+    /// Computes the target requestedMipmapLevel for streaming Texture2Ds driven exclusively by custom
+    /// GPU-driven draw paths (GPUInstancer, WindowsManager, Impostors) that bypass Unity's Renderer
+    /// registration and otherwise drop permanently to streamingMipmapsMaxLevelReduction.
+    /// </summary>
+    public static int ComputeGpuDrivenTargetMip(
+        int textureQuality,
+        bool applySdMode,
+        float minDistToBoundsM,
+        float fullDetailDistM,
+        float halfDetailDistM,
+        int mipmapCount,
+        bool isLowHeadroom,
+        out bool shouldClearRequest)
+    {
+        if (mipmapCount <= 1 || float.IsNaN(minDistToBoundsM) || float.IsInfinity(minDistToBoundsM) || minDistToBoundsM > halfDetailDistM)
+        {
+            shouldClearRequest = true;
+            return 0;
+        }
+
+        int rawQualityBias = 2 - textureQuality + (applySdMode ? 1 : 0);
+        int qualityBias = rawQualityBias < 0 ? 0 : (rawQualityBias > 2 ? 2 : rawQualityBias);
+        int distStep = minDistToBoundsM <= fullDetailDistM ? 0 : 1;
+        int headroomStep = isLowHeadroom ? 1 : 0;
+
+        int maxMip = mipmapCount - 1;
+        int mip = qualityBias + distStep + headroomStep;
+        if (mip < 0)
+            mip = 0;
+        else if (mip > maxMip)
+            mip = maxMip;
+
+        shouldClearRequest = false;
+        return mip;
     }
 
     /// <summary>

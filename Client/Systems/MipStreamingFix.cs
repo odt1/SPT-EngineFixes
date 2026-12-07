@@ -8,6 +8,7 @@ using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
+using EFT.Impostors;
 using EFT.InventoryLogic;
 using EFT.PlayerIcons;
 using EFT.Settings;
@@ -16,6 +17,7 @@ using EFT.UI.WeaponModding;
 using EFT.Visual;
 using EngineFixes.Config;
 using EngineFixes.Core;
+using GPUInstancer;
 using HarmonyLib;
 using MonoMod.Cil;
 using UnityEngine;
@@ -54,8 +56,25 @@ internal static class MipStreamingFix
     private const int VanillaAsyncUploadTimeSliceMs = 2;
     private const float FirstPersonScanIntervalSec = 0.5f;
     private const float BudgetReconcileIntervalSec = 1.0f;
+    private const float GpuDrivenScanIntervalSec = 2.0f;
     private const int IconWaitMaxFrames = 120;
     private const int PlayerIconWaitMaxFrames = 60;
+
+    private sealed class GpuDrivenTextureEntry
+    {
+        public Texture2D Texture;
+        public readonly int PriorRequestedMip;
+        public int LastAppliedMip;
+        public int SeenPass;
+
+        public GpuDrivenTextureEntry(Texture2D texture, int priorRequestedMip, int lastAppliedMip, int seenPass)
+        {
+            Texture = texture;
+            PriorRequestedMip = priorRequestedMip;
+            LastAppliedMip = lastAppliedMip;
+            SeenPass = seenPass;
+        }
+    }
 
     private sealed class PinnedTextureEntry
     {
@@ -123,6 +142,11 @@ internal static class MipStreamingFix
     private static readonly List<int> ScratchPropIds = new(16);
     private static readonly HashSet<int> ScratchSeenTexIds = new();
 
+    // GPU-driven renderer (GPUInstancer / WindowsManager / Impostors) mip-request tracker (main-thread only).
+    private static readonly Dictionary<int, GpuDrivenTextureEntry> GpuDrivenManagedTextures = new(64);
+    private static readonly Dictionary<int, (Texture2D Tex, float MinDist)> ScratchGpuDrivenCandidates = new(64);
+    private static readonly HashSet<int> ScratchQuadTreeTexIds = new();
+
     // Weak tracking for WeaponPreviewCamera StreamingControllers so toggle-OFF restores bias to 0f cleanly.
     private static readonly List<WeakReference<StreamingController>> TrackedWeaponPreviewControllers = new(8);
 
@@ -165,9 +189,20 @@ internal static class MipStreamingFix
 
     private static float _lastFirstPersonScanTime;
     private static float _lastBudgetReconcileTime;
+    private static float _lastGpuDrivenScanTime;
+    private static int _gpuDrivenPassCounter;
+    private static bool _gpuDrivenDirty;
     private static bool _firstPersonDirty;
     private static int _lastHandsControllerId;
     private static int _lastHandsRootId;
+
+    // DXGI 1.4 VRAM telemetry & low-headroom warning state.
+    private static float _lastDxgiLocalUsageMb;
+    private static float _lastDxgiLocalBudgetMb;
+    private static float _lastDxgiNonLocalUsageMb;
+    private static float _lastStreamingHeadroomMb;
+    private static bool _isLowHeadroom;
+    private static bool _loggedLowHeadroomThisRaid;
 
     // Last applied camera streaming bias inputs (used by Tick to latch lazy upscaler init / mid-raid switches).
     private static bool _hasAppliedCameraBias;
@@ -177,7 +212,10 @@ internal static class MipStreamingFix
     private static bool _lastBiasSdMode;
     private static bool _lastBiasUpscalerActive;
     private static float _lastBiasScaleRatio;
+    private static float _lastBiasMainOffset;
     private static float _lastBiasOpticOffset;
+
+    public static int ManagedGpuDrivenCount => GpuDrivenManagedTextures.Count;
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -202,10 +240,20 @@ internal static class MipStreamingFix
         _hasBuiltMultiLevelQuadTree = false;
         _lastFirstPersonScanTime = 0f;
         _lastBudgetReconcileTime = 0f;
+        _lastGpuDrivenScanTime = 0f;
+        _gpuDrivenPassCounter = 0;
+        _gpuDrivenDirty = false;
         _firstPersonDirty = false;
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
+        _lastDxgiLocalUsageMb = 0f;
+        _lastDxgiLocalBudgetMb = 0f;
+        _lastDxgiNonLocalUsageMb = 0f;
+        _lastStreamingHeadroomMb = 0f;
+        _isLowHeadroom = false;
+        _loggedLowHeadroomThisRaid = false;
         _hasAppliedCameraBias = false;
+        _lastBiasMainOffset = 0f;
 
         try
         {
@@ -544,6 +592,7 @@ internal static class MipStreamingFix
             if (!featureOn || !streamingActive)
             {
                 ReleaseAllFirstPersonPins();
+                ReleaseAllGpuDrivenRequests();
                 _lastHandsControllerId = 0;
                 _lastHandsRootId = 0;
                 if (_appliedStreamingOverrides)
@@ -563,6 +612,15 @@ internal static class MipStreamingFix
             if (firstActivation)
                 SyncExistingWeaponPreviewCameras();
             SyncTrackedWeaponPreviewControllers(active: true);
+
+            if (!Settings.FixGpuDrivenMipStreaming.Value || !RuntimeGate.InRaid || RuntimeGate.InHideout)
+            {
+                ReleaseAllGpuDrivenRequests();
+            }
+            else
+            {
+                _gpuDrivenDirty = true;
+            }
 
             if (!Settings.ProtectFirstPersonWeaponMips.Value)
             {
@@ -599,6 +657,8 @@ internal static class MipStreamingFix
             {
                 if (CurrentFirstPersonTexIds.Count > 0)
                     ReleaseAllFirstPersonPins();
+                if (GpuDrivenManagedTextures.Count > 0)
+                    ReleaseAllGpuDrivenRequests();
                 _lastHandsControllerId = 0;
                 _lastHandsRootId = 0;
                 if (_appliedStreamingOverrides)
@@ -624,6 +684,20 @@ internal static class MipStreamingFix
             {
                 _lastBudgetReconcileTime = now;
                 ReconcileMemoryBudgetOnly();
+            }
+
+            // Drive streaming mip levels for custom GPU-driven draw paths (GPUInstancer / WindowsManager / Impostors)
+            // that bypass Unity's standard Renderer tracker.
+            if (!Settings.FixGpuDrivenMipStreaming.Value || !RuntimeGate.InRaid || RuntimeGate.InHideout)
+            {
+                if (GpuDrivenManagedTextures.Count > 0)
+                    ReleaseAllGpuDrivenRequests();
+            }
+            else if (_gpuDrivenDirty || now - _lastGpuDrivenScanTime >= GpuDrivenScanIntervalSec)
+            {
+                _lastGpuDrivenScanTime = now;
+                _gpuDrivenDirty = false;
+                RefreshGpuDrivenMipRequests();
             }
 
             if (!Settings.ProtectFirstPersonWeaponMips.Value)
@@ -684,8 +758,11 @@ internal static class MipStreamingFix
             return;
 
         _firstPersonDirty = true;
+        _gpuDrivenDirty = true;
         _lastFirstPersonScanTime = 0f;
         _lastBudgetReconcileTime = 0f;
+        _lastGpuDrivenScanTime = 0f;
+        _loggedLowHeadroomThisRaid = false;
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
         if (IsActiveAndStreaming() && EnsureActivePatchesInstalled())
@@ -713,7 +790,11 @@ internal static class MipStreamingFix
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
         _hasAppliedCameraBias = false;
+        _loggedLowHeadroomThisRaid = false;
+        _isLowHeadroom = false;
+        _gpuDrivenDirty = false;
         ReleaseAllFirstPersonPins();
+        ReleaseAllGpuDrivenRequests();
         PruneDestroyedPinnedTextures();
         PruneTrackedWeaponPreviewControllers();
 
@@ -726,6 +807,7 @@ internal static class MipStreamingFix
     public static void Shutdown()
     {
         StopOwnQuadTreeWorkerForShutdown();
+        ReleaseAllGpuDrivenRequests();
         ReleaseAllPinsUnconditionally();
         if (_appliedStreamingOverrides)
         {
@@ -796,12 +878,47 @@ internal static class MipStreamingFix
         _vanillaMaxLevelReduction = MipStreamingMath.ComputeMaxLevelReduction(quality);
 
         float nonStreamMb = Texture.nonStreamingTextureMemory / 1048576f;
+        float dxgiBudgetMb = 0f;
+        if (NativeBridge.TryQueryVramInfo(out float dxgiUsageMb, out float dxgiLocalBudgetMb, out float dxgiNonLocalMb, out _))
+        {
+            _lastDxgiLocalUsageMb = dxgiUsageMb;
+            _lastDxgiLocalBudgetMb = dxgiLocalBudgetMb;
+            _lastDxgiNonLocalUsageMb = dxgiNonLocalMb;
+            dxgiBudgetMb = dxgiLocalBudgetMb;
+        }
+        else
+        {
+            _lastDxgiLocalUsageMb = 0f;
+            _lastDxgiLocalBudgetMb = 0f;
+            _lastDxgiNonLocalUsageMb = 0f;
+        }
+
         float budgetMb = MipStreamingMath.ComputeMemoryBudgetMb(
             SystemInfo.graphicsMemorySize,
             Settings.MipStreamingVramBudgetPercent.Value,
             Settings.MipStreamingMemoryBudgetMb.Value,
             nonStreamMb,
-            vanillaBudget);
+            vanillaBudget,
+            dxgiBudgetMb,
+            out bool isLowHeadroom);
+
+        _lastStreamingHeadroomMb = budgetMb - nonStreamMb;
+        bool headroomStateChanged = _isLowHeadroom != isLowHeadroom;
+        _isLowHeadroom = isLowHeadroom;
+        if (headroomStateChanged && RuntimeGate.InRaid && !RuntimeGate.InHideout)
+            _gpuDrivenDirty = true;
+
+        if (isLowHeadroom && RuntimeGate.InRaid && !RuntimeGate.InHideout && !_loggedLowHeadroomThisRaid)
+        {
+            _loggedLowHeadroomThisRaid = true;
+            string dxgiNote = dxgiBudgetMb > 0f
+                ? $", DXGI={_lastDxgiLocalUsageMb:F0}/{dxgiBudgetMb:F0} MB"
+                : string.Empty;
+            _log?.LogWarning(
+                $"[MipStreamingFix] Low texture streaming headroom ({_lastStreamingHeadroomMb:F0} MB; non-streaming={nonStreamMb:F0} MB, " +
+                $"budget={budgetMb:F0} MB, VRAM={SystemInfo.graphicsMemorySize} MB{dxgiNote}). " +
+                "On 6-8 GB GPUs, try Medium Texture Quality or Streets Lower Texture Resolution Mode to prevent blurry world textures.");
+        }
 
         // Write only Unity's live QualitySettings so EFT's static base fields
         // (GraphicsSettingsController.MipStreamingMemoryBudget / StreamingMipmapsMaxLevelReduction)
@@ -1021,6 +1138,7 @@ internal static class MipStreamingFix
         int quality = GetCurrentTextureQuality();
         bool sdMode = GraphicsSettingsController.ApplySDModeOnRuntime;
         EvaluateCameraUpscalerState(cm, out bool upscalerActive, out float scaleRatio);
+        float mainOffset = Settings.MainCameraMipBiasOffset.Value;
         float opticOffset = Settings.OpticCameraMipBiasOffset.Value;
 
         if (!forceWrite
@@ -1031,6 +1149,7 @@ internal static class MipStreamingFix
             && sdMode == _lastBiasSdMode
             && upscalerActive == _lastBiasUpscalerActive
             && Math.Abs(scaleRatio - _lastBiasScaleRatio) <= 1e-4f
+            && Math.Abs(mainOffset - _lastBiasMainOffset) <= 1e-4f
             && Math.Abs(opticOffset - _lastBiasOpticOffset) <= 1e-4f)
         {
             return;
@@ -1039,7 +1158,7 @@ internal static class MipStreamingFix
         if (mainCtrl != null)
         {
             mainCtrl.streamingMipmapBias = MipStreamingMath.ComputeCameraStreamingBias(
-                quality, sdMode, upscalerActive, scaleRatio, 0f);
+                quality, sdMode, upscalerActive, scaleRatio, mainOffset);
         }
 
         // BaseOpticCamera renders 1:1 into SSAAOpticCurrent with no DLSS/FSR upscaler;
@@ -1057,6 +1176,7 @@ internal static class MipStreamingFix
         _lastBiasSdMode = sdMode;
         _lastBiasUpscalerActive = upscalerActive;
         _lastBiasScaleRatio = scaleRatio;
+        _lastBiasMainOffset = mainOffset;
         _lastBiasOpticOffset = opticOffset;
     }
 
@@ -1147,6 +1267,7 @@ internal static class MipStreamingFix
 
         if (!PinnedTextures.TryGetValue(id, out PinnedTextureEntry? entry))
         {
+            ReleaseGpuDrivenRequestForId(id);
             entry = CreatePinnedEntry(tex);
             PinnedTextures[id] = entry;
         }
@@ -1323,6 +1444,7 @@ internal static class MipStreamingFix
 
                 if (!PinnedTextures.TryGetValue(id, out PinnedTextureEntry? entry))
                 {
+                    ReleaseGpuDrivenRequestForId(id);
                     entry = CreatePinnedEntry(tex);
                     PinnedTextures[id] = entry;
                 }
@@ -1405,6 +1527,316 @@ internal static class MipStreamingFix
         finally
         {
             ScratchRemoveIds.Clear();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // GPU-Driven Renderer Mip Driver (GPUInstancer / WindowsManager / Impostors)
+    // -------------------------------------------------------------------------
+
+    private static void RestoreGpuDrivenEntry(GpuDrivenTextureEntry entry)
+    {
+        Texture2D tex = entry.Texture;
+        if (tex == null)
+            return;
+
+        if (entry.PriorRequestedMip >= 0)
+            tex.requestedMipmapLevel = entry.PriorRequestedMip;
+        else
+            tex.ClearRequestedMipmapLevel();
+    }
+
+    private static void ReleaseGpuDrivenRequestForId(int texId)
+    {
+        if (GpuDrivenManagedTextures.TryGetValue(texId, out GpuDrivenTextureEntry? entry))
+        {
+            GpuDrivenManagedTextures.Remove(texId);
+            RestoreGpuDrivenEntry(entry);
+        }
+    }
+
+    private static void ReleaseAllGpuDrivenRequests()
+    {
+        if (GpuDrivenManagedTextures.Count == 0)
+            return;
+
+        try
+        {
+            foreach (KeyValuePair<int, GpuDrivenTextureEntry> kv in GpuDrivenManagedTextures)
+            {
+                RestoreGpuDrivenEntry(kv.Value);
+            }
+        }
+        finally
+        {
+            GpuDrivenManagedTextures.Clear();
+        }
+    }
+
+    private static void RecordGpuDrivenCandidate(Texture? raw, float distM)
+    {
+        if (raw == null || raw.dimension != TextureDimension.Tex2D || raw is not Texture2D tex)
+            return;
+        if (!tex.streamingMipmaps || tex.mipmapCount <= 1)
+            return;
+
+        int id = tex.GetInstanceID();
+        if (id == 0)
+            return;
+
+        if (ScratchGpuDrivenCandidates.TryGetValue(id, out var existing))
+        {
+            if (distM < existing.MinDist)
+                ScratchGpuDrivenCandidates[id] = (tex, distM);
+        }
+        else
+        {
+            ScratchGpuDrivenCandidates[id] = (tex, distM);
+        }
+    }
+
+    private static void CollectGpuDrivenMaterialTextures(Material? mat, float distM)
+    {
+        if (mat == null)
+            return;
+
+        ScratchPropIds.Clear();
+        mat.GetTexturePropertyNameIDs(ScratchPropIds);
+        for (int i = 0; i < ScratchPropIds.Count; i++)
+        {
+            RecordGpuDrivenCandidate(mat.GetTexture(ScratchPropIds[i]), distM);
+        }
+        ScratchPropIds.Clear();
+    }
+
+    private static void RefreshGpuDrivenMipRequests()
+    {
+        try
+        {
+            ScratchGpuDrivenCandidates.Clear();
+            ScratchQuadTreeTexIds.Clear();
+            ScratchRemoveIds.Clear();
+
+            // Never compete with TextureQuadTree-owned decal textures.
+            if (TextureQuadTree._treesLock != null && TextureQuadTree._trees != null)
+            {
+                Monitor.Enter(TextureQuadTree._treesLock);
+                try
+                {
+                    foreach (TextureQuadTree tree in TextureQuadTree._trees)
+                    {
+                        if (tree != null && tree._texture != null)
+                        {
+                            int tid = tree._texture.GetInstanceID();
+                            if (tid != 0)
+                                ScratchQuadTreeTexIds.Add(tid);
+                        }
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(TextureQuadTree._treesLock);
+                }
+            }
+
+            Camera? mainCam = CameraManager.Exist && CameraManager.Instance != null
+                ? CameraManager.Instance.Camera
+                : Camera.main;
+            bool hasCam = mainCam != null;
+            Vector3 camPos = hasCam ? mainCam!.transform.position : Vector3.zero;
+
+            // 1. GPUInstancer (grass, foliage, rocks, scattered props drawn via DrawMeshInstancedIndirect)
+            try
+            {
+                List<GPUInstancerManager>? managers = GPUInstancerManager.activeManagerList;
+                if (managers != null)
+                {
+                    for (int i = 0; i < managers.Count; i++)
+                    {
+                        GPUInstancerManager mgr = managers[i];
+                        if (mgr == null || !mgr.isActiveAndEnabled)
+                            continue;
+
+                        float mgrDist = 0f;
+                        if (hasCam && mgr is GPUInstancerTerrainManager tm)
+                        {
+                            Terrain? terrain = tm.terrain;
+                            if (terrain != null && terrain.terrainData != null)
+                            {
+                                Bounds tb = terrain.terrainData.bounds;
+                                tb.center += terrain.GetPosition();
+                                mgrDist = Mathf.Sqrt(tb.SqrDistance(camPos));
+                            }
+                        }
+
+                        List<GPUInstancerRuntimeData>? rds = mgr.runtimeDataList;
+                        if (rds == null)
+                            continue;
+
+                        for (int r = 0; r < rds.Count; r++)
+                        {
+                            GPUInstancerRuntimeData rd = rds[r];
+                            if (rd == null || rd.instanceCount <= 0)
+                                continue;
+
+                            if (rd.instanceLODs != null)
+                            {
+                                for (int l = 0; l < rd.instanceLODs.Count; l++)
+                                {
+                                    GPUInstancerPrototypeLOD lod = rd.instanceLODs[l];
+                                    if (lod?.renderers == null)
+                                        continue;
+
+                                    for (int k = 0; k < lod.renderers.Count; k++)
+                                    {
+                                        List<Material>? mats = lod.renderers[k]?.materials;
+                                        if (mats == null)
+                                            continue;
+
+                                        for (int m = 0; m < mats.Count; m++)
+                                            CollectGpuDrivenMaterialTextures(mats[m], mgrDist);
+                                    }
+                                }
+                            }
+
+                            CollectGpuDrivenMaterialTextures(rd.shadowCasterMaterial, mgrDist);
+
+                            if (rd.prototype is GPUInstancerDetailPrototype dp)
+                            {
+                                RecordGpuDrivenCandidate(dp.prototypeTexture, mgrDist);
+                                RecordGpuDrivenCandidate(dp.bumpMap, mgrDist);
+                            }
+
+                            GPUInstancerBillboard? bb = rd.prototype?.billboard;
+                            if (bb != null)
+                            {
+                                RecordGpuDrivenCandidate(bb.albedoAtlasTexture, mgrDist);
+                                RecordGpuDrivenCandidate(bb.normalAtlasTexture, mgrDist);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2. WindowsManager (building glass drawn via DrawProceduralIndirect)
+            try
+            {
+                if (WindowsManager.InstanceIsActive() && WindowsManager.Instance != null)
+                {
+                    WindowsManager wm = WindowsManager.Instance;
+                    CollectGpuDrivenMaterialTextures(wm.WindowsMaterial, 0f);
+
+                    if (wm._commandBuffers != null)
+                    {
+                        foreach (KeyValuePair<int, WindowsManagerUtilities.CameraRenderData> kv in wm._commandBuffers)
+                        {
+                            if (kv.Value != null)
+                                CollectGpuDrivenMaterialTextures(kv.Value.WindowsMaterial, 0f);
+                        }
+                    }
+
+                    if (wm._requiredTexturesList != null)
+                    {
+                        for (int i = 0; i < wm._requiredTexturesList.Count; i++)
+                            RecordGpuDrivenCandidate(wm._requiredTexturesList[i], 0f);
+                    }
+                }
+            }
+            catch { }
+
+            // 3. ImpostorsRenderer (distant trees/buildings drawn via CommandBuffer.DrawMeshInstancedIndirect)
+            try
+            {
+                if (MonoBehaviourSingleton<ImpostorsRenderer>.Instantiated)
+                {
+                    ImpostorsRenderer imp = MonoBehaviourSingleton<ImpostorsRenderer>.Instance;
+                    if (imp != null)
+                    {
+                        CollectGpuDrivenMaterialTextures(imp._drawInstance?._materialLoader?.Material, 0f);
+                        CollectGpuDrivenMaterialTextures(imp._impostorsArray?.ArrayMaterial, 0f);
+                    }
+                }
+            }
+            catch { }
+
+            int pass = unchecked(++_gpuDrivenPassCounter);
+            int quality = GetCurrentTextureQuality();
+            bool sdMode = GraphicsSettingsController.ApplySDModeOnRuntime;
+            bool lowHeadroom = _isLowHeadroom;
+
+            foreach (KeyValuePair<int, (Texture2D Tex, float MinDist)> kv in ScratchGpuDrivenCandidates)
+            {
+                int id = kv.Key;
+                Texture2D tex = kv.Value.Tex;
+                float minDist = kv.Value.MinDist;
+
+                if (tex == null || PinnedTextures.ContainsKey(id) || ScratchQuadTreeTexIds.Contains(id))
+                    continue;
+
+                int targetMip = MipStreamingMath.ComputeGpuDrivenTargetMip(
+                    quality,
+                    sdMode,
+                    minDist,
+                    MipStreamingMath.GpuDrivenFullDetailDistM,
+                    MipStreamingMath.GpuDrivenHalfDetailDistM,
+                    tex.mipmapCount,
+                    lowHeadroom,
+                    out bool shouldClear);
+
+                if (shouldClear)
+                    continue;
+
+                if (GpuDrivenManagedTextures.TryGetValue(id, out GpuDrivenTextureEntry? entry))
+                {
+                    entry.Texture = tex;
+                    entry.SeenPass = pass;
+                    if (entry.LastAppliedMip != targetMip || tex.requestedMipmapLevel != targetMip)
+                    {
+                        tex.requestedMipmapLevel = targetMip;
+                        entry.LastAppliedMip = targetMip;
+                    }
+                }
+                else if (tex.desiredMipmapLevel > targetMip)
+                {
+                    // Adopt only blind textures whose Unity desiredMipmapLevel is blurrier than targetMip,
+                    // leaving textures already driven cleanly by standard MeshRenderers untouched.
+                    int priorReq = tex.requestedMipmapLevel;
+                    GpuDrivenManagedTextures[id] = new GpuDrivenTextureEntry(tex, priorReq, targetMip, pass);
+                    tex.requestedMipmapLevel = targetMip;
+                }
+            }
+
+            foreach (KeyValuePair<int, GpuDrivenTextureEntry> kv in GpuDrivenManagedTextures)
+            {
+                int id = kv.Key;
+                GpuDrivenTextureEntry entry = kv.Value;
+                if (entry.SeenPass != pass
+                    || entry.Texture == null
+                    || PinnedTextures.ContainsKey(id)
+                    || ScratchQuadTreeTexIds.Contains(id))
+                {
+                    ScratchRemoveIds.Add(id);
+                }
+            }
+
+            for (int i = 0; i < ScratchRemoveIds.Count; i++)
+            {
+                int id = ScratchRemoveIds[i];
+                if (GpuDrivenManagedTextures.TryGetValue(id, out GpuDrivenTextureEntry? entry))
+                {
+                    GpuDrivenManagedTextures.Remove(id);
+                    if (!PinnedTextures.ContainsKey(id) && !ScratchQuadTreeTexIds.Contains(id))
+                        RestoreGpuDrivenEntry(entry);
+                }
+            }
+        }
+        finally
+        {
+            ScratchGpuDrivenCandidates.Clear();
+            ScratchQuadTreeTexIds.Clear();
+            ScratchRemoveIds.Clear();
+            ScratchPropIds.Clear();
         }
     }
 

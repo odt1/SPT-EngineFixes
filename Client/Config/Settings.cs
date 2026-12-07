@@ -37,6 +37,8 @@ internal static class Settings
     public static ConfigEntry<bool> PauseIdleDistantShadows = null!;
     public static ConfigEntry<float> DistantShadowMoveMeters = null!;
     public static ConfigEntry<float> DistantShadowSunDeg = null!;
+    public static ConfigEntry<bool> FixPerfectCullingHoles = null!;
+    public static ConfigEntry<float> MinScreenSwitcherLodBias = null!;
 
     // Section 3: Graphics, Textures, and Raid Fixes
     public static ConfigEntry<bool> EnableRenderingAndRaidFixes = null!;
@@ -52,6 +54,8 @@ internal static class Settings
     public static ConfigEntry<int> MipStreamingUploadBufferMb = null!;
     public static ConfigEntry<int> MipStreamingMaxIoRequests = null!;
     public static ConfigEntry<bool> ProtectFirstPersonWeaponMips = null!;
+    public static ConfigEntry<bool> FixGpuDrivenMipStreaming = null!;
+    public static ConfigEntry<float> MainCameraMipBiasOffset = null!;
     public static ConfigEntry<float> OpticCameraMipBiasOffset = null!;
     public static ConfigEntry<bool> SortOpaqueByMaterial = null!;
     public static ConfigEntry<bool> DisableOtherMuzzleShadows = null!;
@@ -270,6 +274,21 @@ internal static class Settings
             + "Safety: High. Default: 2.0 deg. Recommended: Leave at 2.0 deg.",
             40, new AcceptableValueRange<float>(0.1f, 5.0f));
 
+        FixPerfectCullingHoles = BindAdvanced(config, SectionCulling,
+            "Fix culling holes and early distant building swaps", true,
+            "Fixes two vanilla visibility-culling glitches on maps like Shoreline and Reserve: keeps the camera's active culling cell from dropping to null when leaning against rock/bunker edges (widening the cell search slightly and keeping the nearest valid cell), and applies Minimum building proxy switch LOD distance below.\n"
+            + "Impact: Visuals (prevents sudden disappearing map sections near rocks and buildings at Object LOD 2.0 with negligible CPU cost).\n"
+            + "Safety: High (live-switchable, preserves vanilla culling performance). Default: ON. Recommended: Keep ON.",
+            35);
+
+        MinScreenSwitcherLodBias = BindAdvanced(config, SectionCulling,
+            "Minimum building proxy switch LOD distance (0 for vanilla)", 2.5f,
+            "Keeps PerfectCulling's distant-building detail-to-proxy switch at least at this Object LOD value without raising global Object LOD quality for trees, grass, and small props. Set to 0 to match your graphics menu Object LOD slider.\n"
+            + "Why it was patched: On maps like Reserve, setting Object LOD to 2.0 can swap buildings early to missing or broken low-detail proxies, which players worked around by raising Object LOD to 2.5 at a global FPS cost.\n"
+            + "Impact: Visuals (eliminates premature building disappearances at Object LOD 2.0 without global LOD overhead).\n"
+            + "Safety: High (live-switchable; only active when Fix culling holes is ON). Default: 2.5. Recommended: Leave at 2.5.",
+            34, new AcceptableValueRange<float>(0f, 4.0f));
+
         // =====================================================================
         // Section 3: Graphics, Textures, and Raid Fixes
         // =====================================================================
@@ -377,13 +396,27 @@ internal static class Settings
             + "Safety: High (zero leaks; tracks active weapon automatically). Default: ON. Recommended: Keep ON.",
             57);
 
+        FixGpuDrivenMipStreaming = BindAdvanced(config, SectionRendering,
+            "Sharpen GPU-instanced grass, rocks, and windows", true,
+            "Drives texture streaming resolution for GPU-instanced foliage, small rocks, and windows (which bypass Unity's standard renderer tracker and otherwise stay stuck 2 mip levels blurry even right next to you).\n"
+            + "Impact: Tiny VRAM (~7-25 MB on typical maps) and zero measurable CPU cost (~0.5 Hz check); automatically steps down on low-VRAM GPUs so nearby world props stay prioritized.\n"
+            + "Safety: High (respects Unity's VRAM budget and restores original state cleanly on raid exit or toggle OFF). Default: ON. Recommended: Keep ON.",
+            56);
+
+        MainCameraMipBiasOffset = BindAdvanced(config, SectionRendering,
+            "World texture sharpness offset", 0.0f,
+            "Optional fine-tuning offset for main-camera world texture streaming sharpness while MipStreaming is ON. 0.0 keeps accurate native and DLSS/FSR sharpness; negative values (-0.5) sharpen triplanar and detail surfaces at slightly higher VRAM cost; positive values (+0.5) save VRAM on 6-8 GB GPUs.\n"
+            + "Impact: VRAM vs world texture sharpness.\n"
+            + "Safety: High (live-switchable). Default: 0.0. Recommended: Leave at 0.0.",
+            55, new AcceptableValueRange<float>(-1.0f, 1.0f));
+
         OpticCameraMipBiasOffset = BindAdvanced(config, SectionRendering,
             "Scope view texture sharpness offset", 0.0f,
             "Fine-tunes texture resolution inside magnified picture-in-picture scopes while MipStreaming is ON. 0 keeps native sharpness; positive values (+0.5 to +1.0) use slightly lower-res textures through scopes to save VRAM; negative values force sharper distant textures at higher VRAM cost.\n"
             + "Impact: VRAM during ADS (especially helpful on 8 GB GPUs on Streets).\n"
             + "What to know: Vanilla had no separate scope control and upscalers like DLSS/FSR could accidentally force overly heavy textures inside scopes. Compatible with DERP.\n"
             + "Safety: High (visual sharpness trade-off only if raised above 0). Default: 0.0. Recommended: 0.0 (or +0.5 on 8 GB GPUs).",
-            56, new AcceptableValueRange<float>(-1.0f, 2.0f));
+            54, new AcceptableValueRange<float>(-1.0f, 2.0f));
 
         SortOpaqueByMaterial = BindAdvanced(config, SectionRendering,
             "Group solid world geometry by material", true,

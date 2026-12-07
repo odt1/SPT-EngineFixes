@@ -104,7 +104,10 @@ public sealed class Plugin : BaseUnityPlugin
 
             // Managed systems (pure-GPU/rendering and GC controllers stay dormant on FIKA Headless)
             if (!isHeadless)
+            {
                 StaticLodCuller.Init(_harmony, Logger);
+                PerfectCullingFixes.Init(_harmony, Logger);
+            }
             CullingManagerOpt.Init(_harmony, Logger);
             if (!isHeadless)
             {
@@ -178,6 +181,7 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(CullingManagerOpt.Shutdown);
         if (!RuntimeGate.IsHeadless)
         {
+            SafeCleanup(PerfectCullingFixes.Shutdown);
             SafeCleanup(StaticLodCuller.Shutdown);
             SafeCleanup(CullerBuildCache.Clear);
             SafeCleanup(CameraCullTracker.ResetGlobalSuspend);
@@ -268,11 +272,13 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
         RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseIdleDistantShadows, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixPerfectCullingHoles, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseHiddenMenuVideos, reason);
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
         RuntimeGate.MarkUnavailable(Settings.FixMipStreaming, reason);
         RuntimeGate.MarkUnavailable(Settings.ProtectFirstPersonWeaponMips, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixGpuDrivenMipStreaming, reason);
         RuntimeGate.MarkUnavailable(Settings.SortOpaqueByMaterial, reason);
         RuntimeGate.MarkUnavailable(Settings.DisableOtherMuzzleShadows, reason);
         RuntimeGate.MarkUnavailable(Settings.CacheCloudCommandBuffers, reason);
@@ -398,6 +404,7 @@ public sealed class Plugin : BaseUnityPlugin
             CameraCullTracker.ResetGlobalSuspend();
             LodGroupNative.ClearAllForcedBits();
             StaticLodCuller.OnRaidStart();
+            PerfectCullingFixes.OnRaidStart();
             ShadowCasterCuller.OnRaidStart();
         }
         RaidFixes.OnRaidStart();
@@ -415,6 +422,7 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
         {
             StaticLodCuller.OnRaidEnd();
+            PerfectCullingFixes.OnRaidEnd();
             LodGroupNative.ClearAllForcedBits();
             CameraCullTracker.ResetGlobalSuspend();
         }
@@ -464,7 +472,10 @@ public sealed class Plugin : BaseUnityPlugin
             UnityMipStreamingPatch.Apply(Logger);
 
         if (!RuntimeGate.IsHeadless)
+        {
             StaticLodCuller.Apply(RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull));
+            PerfectCullingFixes.Apply();
+        }
         CullingManagerOpt.Apply();
         if (!RuntimeGate.IsHeadless)
         {
@@ -595,6 +606,7 @@ public sealed class Plugin : BaseUnityPlugin
             CullingManagerOpt.Shutdown();
             if (!RuntimeGate.IsHeadless)
             {
+                PerfectCullingFixes.Shutdown();
                 StaticLodCuller.Shutdown();
                 CullerBuildCache.Clear();
                 CameraCullTracker.ResetGlobalSuspend();
