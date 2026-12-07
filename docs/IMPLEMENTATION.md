@@ -22,7 +22,7 @@ Patching a live multi-threaded Unity + Mono game engine without causing mystery 
 
 ### 2.1 Native Runtime Patches (`Client/NativePatches/`)
 
-**42 byte-patch sites** backed by **23 executable code caves**, all toggleable live via F12:
+**42 byte-patch sites** backed by **23 executable code caves** (allocated via `NativePatchEngine`'s `VirtualQuery` `MEM_FREE` `±1.9375 GB` near-slab allocator packing W^X 4 KB pages into 64 KB slabs for `rel32` branches, plus unrestricted 64-bit `AllocateCave` for indirect-jump Mono slow caves so low-32-bit ASLR loads such as FIKA Headless still install 100% of hooks), all toggleable live via F12:
 
 | Module | Binary & Scope | What the Engine Was Doing -> What EngineFixes Does |
 |---|---|---|
