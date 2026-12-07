@@ -499,6 +499,8 @@ internal static class StaticLodCuller
         {
             if (_forcedCount > 0)
                 UnforceAll();
+            else
+                _lastMainPoseValid = false;
             return;
         }
 
@@ -847,6 +849,21 @@ internal static class StaticLodCuller
             _cellAppliedState[cell] = AppliedUnforced;
         else
             _cellAppliedState[cell] = AppliedMixed;
+    }
+
+    internal static void ResyncForcedBits()
+    {
+        LodGroupNative.ClearAllForcedBits();
+        if (_forcedCount <= 0 || _groupCount <= 0)
+            return;
+
+        for (int g = 0; g < _groupCount; g++)
+        {
+            if (_groupForced[g] == 0)
+                continue;
+
+            LodGroupNative.TryMarkForcedBitIfCulled(_groups[g], _groupNative[g]);
+        }
     }
 
     private static void UnforceAll()

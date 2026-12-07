@@ -15,12 +15,13 @@ internal static class RuntimeGate
 {
     private static readonly object GateSync = new();
     private static readonly ConcurrentDictionary<ConfigEntryBase, string> FailedFeatures = new();
+    private static readonly ConcurrentDictionary<ConfigEntryBase, string> UnavailableFeatures = new();
     private static readonly ConcurrentDictionary<string, byte> FailedNullContexts = new(StringComparer.Ordinal);
     private static readonly ConcurrentQueue<string> PendingWarnings = new();
     private static readonly ConcurrentQueue<(ConfigEntryBase Entry, string Reason)> PendingAnnotations = new();
 
     private static ManualLogSource? _log;
-    private static int _mainThreadId;
+    private static volatile int _mainThreadId;
     private static int _applyFixesPending;
     private static volatile bool _disabledAll;
     private static volatile bool _inHideout;
@@ -35,7 +36,6 @@ internal static class RuntimeGate
     public static volatile bool GateCacheCloudCommandBuffers;
     public static volatile bool GateOptimizeVolumetricLights;
     public static volatile bool GateFixMipStreaming;
-    public static volatile bool GateFixPerfectCullingHoles;
     public static volatile bool GateFastMongoIdParse;
     public static volatile bool GateFastItemDeserializer;
     public static volatile bool GateFastWishlistEvents;
@@ -57,6 +57,7 @@ internal static class RuntimeGate
         _log = log;
         _mainThreadId = Thread.CurrentThread.ManagedThreadId;
         FailedFeatures.Clear();
+        UnavailableFeatures.Clear();
         FailedNullContexts.Clear();
         while (PendingWarnings.TryDequeue(out _)) { }
         while (PendingAnnotations.TryDequeue(out _)) { }
@@ -83,6 +84,10 @@ internal static class RuntimeGate
     }
 
     public static bool IsFailed(ConfigEntryBase? entry) => entry != null && FailedFeatures.ContainsKey(entry);
+    public static bool IsUnavailable(ConfigEntryBase? entry) => entry != null && UnavailableFeatures.ContainsKey(entry);
+
+    private static bool IsBlocked(ConfigEntryBase entry)
+        => FailedFeatures.ContainsKey(entry) || UnavailableFeatures.ContainsKey(entry);
 
     /// <summary>
     /// True when a raid/rendering/culling/physics feature should run (suppressed in Hideout or under A/B pause).
@@ -93,7 +98,7 @@ internal static class RuntimeGate
             return false;
         if (!master.Value || !sub.Value)
             return false;
-        return !FailedFeatures.ContainsKey(master) && !FailedFeatures.ContainsKey(sub);
+        return !IsBlocked(master) && !IsBlocked(sub);
     }
 
     /// <summary>
@@ -105,7 +110,7 @@ internal static class RuntimeGate
             return false;
         if (!master.Value || !sub.Value)
             return false;
-        return !FailedFeatures.ContainsKey(master) && !FailedFeatures.ContainsKey(sub);
+        return !IsBlocked(master) && !IsBlocked(sub);
     }
 
     /// <summary>
@@ -117,7 +122,7 @@ internal static class RuntimeGate
             return false;
         if (!toggle.Value)
             return false;
-        return !FailedFeatures.ContainsKey(toggle);
+        return !IsBlocked(toggle);
     }
 
     public static void SyncVolatileGates()
@@ -135,7 +140,6 @@ internal static class RuntimeGate
             GateCacheCloudCommandBuffers = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.CacheCloudCommandBuffers);
             GateOptimizeVolumetricLights = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.OptimizeVolumetricLights);
             GateFixMipStreaming = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixMipStreaming);
-            GateFixPerfectCullingHoles = IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.FixPerfectCullingHoles);
 
             GateFastMongoIdParse = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastMongoIdParse);
             GateFastItemDeserializer = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastItemDeserializer);
@@ -149,14 +153,15 @@ internal static class RuntimeGate
     }
 
     /// <summary>
-    /// Marks a feature unavailable with an explicit reason (e.g., yielding to BetterClimbing or missing native DLL).
-    /// Must be called on the main thread during startup/reconcile.
+    /// Marks a feature unavailable with an explicit reason (e.g., yielding to BetterClimbing, FIKA, Headless,
+    /// or missing native DLL). Kept distinct from FailedFeatures so telemetry never mistakes expected yields
+    /// for runtime crashes. Must be called on the main thread during startup/reconcile.
     /// </summary>
     public static void MarkUnavailable(ConfigEntryBase entry, string reason)
     {
         if (entry == null)
             return;
-        if (FailedFeatures.TryAdd(entry, reason))
+        if (UnavailableFeatures.TryAdd(entry, reason))
         {
             SyncVolatileGates();
             AnnotateConfigEntry(entry, reason);
@@ -234,30 +239,33 @@ internal static class RuntimeGate
 
     public static void ResetAll()
     {
-        FailedFeatures.Clear();
-        FailedNullContexts.Clear();
-        while (PendingWarnings.TryDequeue(out _)) { }
-        while (PendingAnnotations.TryDequeue(out _)) { }
-        Interlocked.Exchange(ref _applyFixesPending, 0);
-        _disabledAll = false;
-        _inHideout = false;
-        _inRaid = false;
-        _isFikaInstalled = false;
-        _isHeadless = false;
-        GateReuseTlsBuffers = false;
-        GateReuseEmptyGuiLayout = false;
-        GateTrimVanillaFrameAllocs = false;
-        GateCacheCloudCommandBuffers = false;
-        GateOptimizeVolumetricLights = false;
-        GateFixMipStreaming = false;
-        GateFixPerfectCullingHoles = false;
-        GateFastMongoIdParse = false;
-        GateFastItemDeserializer = false;
-        GateFastWishlistEvents = false;
-        GateFastHandbookLookup = false;
-        GateFastFilterPanel = false;
-        GateTrimTradingItemViewRebuilds = false;
-        GateFastCompoundExtraSize = false;
-        GateFastUiBindableEvents = false;
+        lock (GateSync)
+        {
+            FailedFeatures.Clear();
+            UnavailableFeatures.Clear();
+            FailedNullContexts.Clear();
+            while (PendingWarnings.TryDequeue(out _)) { }
+            while (PendingAnnotations.TryDequeue(out _)) { }
+            Interlocked.Exchange(ref _applyFixesPending, 0);
+            _disabledAll = false;
+            _inHideout = false;
+            _inRaid = false;
+            _isFikaInstalled = false;
+            _isHeadless = false;
+            GateReuseTlsBuffers = false;
+            GateReuseEmptyGuiLayout = false;
+            GateTrimVanillaFrameAllocs = false;
+            GateCacheCloudCommandBuffers = false;
+            GateOptimizeVolumetricLights = false;
+            GateFixMipStreaming = false;
+            GateFastMongoIdParse = false;
+            GateFastItemDeserializer = false;
+            GateFastWishlistEvents = false;
+            GateFastHandbookLookup = false;
+            GateFastFilterPanel = false;
+            GateTrimTradingItemViewRebuilds = false;
+            GateFastCompoundExtraSize = false;
+            GateFastUiBindableEvents = false;
+        }
     }
 }

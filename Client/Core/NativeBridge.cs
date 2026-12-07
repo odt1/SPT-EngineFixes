@@ -3,6 +3,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using BepInEx.Logging;
+using UnityEngine;
 
 namespace EngineFixes.Core;
 
@@ -59,12 +60,19 @@ internal static class NativeBridge
         byte* outFlags);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int EngineFixesQueryVramInfo(
+    private static extern int EngineFixesQueryVramInfoForAdapter(
+        uint targetVendorId,
+        uint targetDeviceId,
         out ulong localUsageBytes,
         out ulong localBudgetBytes,
         out ulong nonlocalUsageBytes,
         out ulong nonlocalBudgetBytes,
         out ulong dedicatedVramBytes);
+
+    private static volatile bool _vramQueryUnsupported;
+    private static uint _cachedGpuVendorId;
+    private static uint _cachedGpuDeviceId;
+    private static bool _gpuIdsResolved;
 
     public static bool Available { get; private set; }
     public static uint CpuFeatures { get; private set; }
@@ -79,6 +87,10 @@ internal static class NativeBridge
         CpuFeatures = 0;
         _monoGcDisable = null;
         _monoGcEnable = null;
+        _vramQueryUnsupported = false;
+        _gpuIdsResolved = false;
+        _cachedGpuVendorId = 0u;
+        _cachedGpuDeviceId = 0u;
 
         try
         {
@@ -243,12 +255,31 @@ internal static class NativeBridge
         nonlocalUsageMb = 0f;
         dedicatedVramMb = 0f;
 
-        if (!Available)
+        if (!Available || _vramQueryUnsupported)
             return false;
+
+        if (!_gpuIdsResolved)
+        {
+            _gpuIdsResolved = true;
+            try
+            {
+                int vid = SystemInfo.graphicsDeviceVendorID;
+                int did = SystemInfo.graphicsDeviceID;
+                _cachedGpuVendorId = vid > 0 ? (uint)vid : 0u;
+                _cachedGpuDeviceId = did > 0 ? (uint)did : 0u;
+            }
+            catch
+            {
+                _cachedGpuVendorId = 0u;
+                _cachedGpuDeviceId = 0u;
+            }
+        }
 
         try
         {
-            if (EngineFixesQueryVramInfo(
+            if (EngineFixesQueryVramInfoForAdapter(
+                _cachedGpuVendorId,
+                _cachedGpuDeviceId,
                 out ulong localUsage,
                 out ulong localBudget,
                 out ulong nonlocalUsage,
@@ -264,6 +295,17 @@ internal static class NativeBridge
             nonlocalUsageMb = nonlocalUsage * invMb;
             dedicatedVramMb = dedicatedVram * invMb;
             return localBudget > 0UL;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _vramQueryUnsupported = true;
+            _log?.LogWarning("[NativeBridge] EngineFixesQueryVramInfoForAdapter export missing in EngineFixesNative.dll; disabling DXGI VRAM queries.");
+            return false;
+        }
+        catch (DllNotFoundException)
+        {
+            _vramQueryUnsupported = true;
+            return false;
         }
         catch
         {

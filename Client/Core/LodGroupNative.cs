@@ -34,6 +34,8 @@ namespace EngineFixes.Core;
 ///   - Tracks force-culled slots in a dedicated out-of-band bitset (shared via a permanent 16-byte BitsetControl
 ///     block with UnityLodLoopV2Patch) so UnityLodLoopV2Patch skips ONLY slots where masks[i] == 0x80 AND our
 ///     forced bit is set, eliminating collisions with vanilla lodCount == 8 (LOD7) and lodCount == 7 animated crossfades.
+///   - UnityLodLoopV2Patch also hooks LODGroupManager::RemoveLODGroup (RVA 0x4FD7A0) to mirror swap-removes in
+///     the shared bitset so despawning/disabling any LODGroup never leaks or shifts forced bits across slots.
 ///   - Unforce() clears our bitset bit AND clears 0x80 in every per-camera masks[liveSlot] cache entry so
 ///     UnityLodLoopV2Patch's 255-frame fast skip immediately recalculates the unforced group on the very next frame.
 ///   - Never writes or claims 0x80 when lodCount &gt;= 7 or when externally forced (*maskPtr != 0).
@@ -272,6 +274,31 @@ internal static class LodGroupNative
             return false;
 
         return *(desc + DescForcedMaskOffset) == ForcedCullMask;
+    }
+
+    /// <summary>
+    /// If <paramref name="group"/> still maps to <paramref name="expectedNative"/> and is force-culled (0x80)
+    /// with lodCount &lt; 7, sets its current live slot bit in the out-of-band bitset. Used by
+    /// StaticLodCuller.ResyncForcedBits() when UnityLodLoopV2Patch activates mid-raid.
+    /// </summary>
+    internal static unsafe void TryMarkForcedBitIfCulled(LODGroup? group, IntPtr expectedNative)
+    {
+        if (!_ready || group is null || expectedNative == IntPtr.Zero)
+            return;
+
+        if (GetNativePtr(group) != expectedNative)
+            return;
+
+        byte* desc = ResolveDescPtr(expectedNative, out _, out int liveSlot);
+        if (desc == null)
+            return;
+
+        uint lodCount = *(uint*)(desc + DescLodCountOffset);
+        if (lodCount == 0 || lodCount >= 7)
+            return;
+
+        if (*(desc + DescForcedMaskOffset) == ForcedCullMask)
+            SetForcedBit(liveSlot);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

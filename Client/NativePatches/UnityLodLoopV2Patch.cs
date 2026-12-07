@@ -2,6 +2,7 @@ using System;
 using BepInEx.Logging;
 using EngineFixes.Config;
 using EngineFixes.Core;
+using EngineFixes.Systems;
 
 namespace EngineFixes.NativePatches;
 
@@ -157,14 +158,46 @@ internal static class UnityLodLoopV2Patch
 
     internal const int Sse2CellSlot = 0x318;
 
+    // Companion out-of-band bitset swap-remove sync cave on UnityPlayer!LODGroupManager::RemoveLODGroup
+    // (RVA 0x4FD7A0 -> resume 0x4FD7A5; tools/asm/lod_remove_sync.s). Installed BEFORE the loop v2
+    // cave (followed by StaticLodCuller.ResyncForcedBits) and removed AFTER it so despawning/disabling
+    // any LODGroup can never leak or shift forced-cull bits onto unrelated slots.
+    internal const long RemoveTargetRva = 0x4FD7A0;
+    internal const long RemoveBackRva = 0x4FD7A5;
+
+    internal static readonly byte[] RemoveOriginal =
+    {
+        0x48, 0x8B, 0x5C, 0x24, 0x70,
+    };
+
+    // tools/asm/lod_remove_sync.s -> lod_remove_sync..lod_remove_sync_end (152 bytes)
+    internal static readonly byte[] RemoveRoutine =
+    {
+        0x4C, 0x8B, 0x15, 0x89, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xD2, 0x74, 0x6E, 0x45, 0x8B, 0x5A, 0x04,
+        0x4D, 0x85, 0xDB, 0x74, 0x65, 0x4D, 0x8B, 0x52, 0x08, 0x4D, 0x85, 0xD2, 0x74, 0x5C, 0x48, 0x8B,
+        0x47, 0x18, 0x45, 0x31, 0xC0, 0x4C, 0x39, 0xD8, 0x73, 0x21, 0x49, 0x89, 0xC1, 0x49, 0xC1, 0xE9,
+        0x03, 0x89, 0xC1, 0x83, 0xE1, 0x07, 0xBA, 0x01, 0x00, 0x00, 0x00, 0xD3, 0xE2, 0x47, 0x0F, 0xB6,
+        0x04, 0x0A, 0x41, 0x21, 0xD0, 0xF6, 0xD2, 0x43, 0x20, 0x14, 0x0A, 0x49, 0x39, 0xC7, 0x73, 0x2A,
+        0x4D, 0x39, 0xDF, 0x73, 0x25, 0x4D, 0x89, 0xF9, 0x49, 0xC1, 0xE9, 0x03, 0x44, 0x89, 0xF9, 0x83,
+        0xE1, 0x07, 0xBA, 0x01, 0x00, 0x00, 0x00, 0xD3, 0xE2, 0x45, 0x85, 0xC0, 0x74, 0x06, 0x43, 0x08,
+        0x14, 0x0A, 0xEB, 0x06, 0xF6, 0xD2, 0x43, 0x20, 0x14, 0x0A, 0x48, 0x8B, 0x5C, 0x24, 0x70, 0xFF,
+        0x25, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    internal const int RemoveBackSlot = 0x88;
+    internal const int RemoveCellSlot = 0x90;
+
     private static NativePatchEngine.BytePatch? _patch;
+    private static NativePatchEngine.BytePatch? _removePatch;
     private static IntPtr _caveAddress;
+    private static IntPtr _removeCaveAddress;
     private static IntPtr _counterCell;
     private static bool _ready;
     private static bool _failed;
     private static bool _loggedOn;
 
-    internal static bool Applied => _patch != null && _patch.Applied;
+    internal static bool Applied => _patch != null && _patch.Applied && _removePatch != null && _removePatch.Applied;
 
     internal static void Init(ManualLogSource log)
     {
@@ -191,13 +224,16 @@ internal static class UnityLodLoopV2Patch
 
         if (!want)
         {
-            if (_patch != null && _patch.Applied)
+            bool loopWasOn = _patch != null && _patch.Applied;
+            if (loopWasOn)
+                _patch!.SetEnabled(false, log);
+            if (_removePatch != null && _removePatch.Applied)
+                _removePatch.SetEnabled(false, log);
+
+            if ((loopWasOn || _loggedOn) && !Applied)
             {
-                if (_patch.SetEnabled(false, log) && _loggedOn)
-                {
-                    _loggedOn = false;
-                    log.LogInfo($"[UnityLodLoopV2Patch] LOD loop v2 ({isa}): OFF");
-                }
+                _loggedOn = false;
+                log.LogInfo($"[UnityLodLoopV2Patch] LOD loop v2 ({isa}): OFF");
             }
             return;
         }
@@ -205,14 +241,22 @@ internal static class UnityLodLoopV2Patch
         if (_failed)
             return;
 
-        if (_patch == null)
+        if (_patch == null || _removePatch == null)
         {
             IntPtr unityBase = BuildVerifier.UnityPlayerBase;
             IntPtr target = new IntPtr(unityBase.ToInt64() + TargetRva);
+            IntPtr removeTarget = new IntPtr(unityBase.ToInt64() + RemoveTargetRva);
 
             if (!NativePatchEngine.VerifyBytes(target, Original))
             {
                 log.LogWarning($"[UnityLodLoopV2Patch] Original byte mismatch at RVA 0x{TargetRva:X}; skipping.");
+                _failed = true;
+                return;
+            }
+
+            if (!NativePatchEngine.VerifyBytes(removeTarget, RemoveOriginal))
+            {
+                log.LogWarning($"[UnityLodLoopV2Patch] RemoveLODGroup byte mismatch at RVA 0x{RemoveTargetRva:X}; skipping.");
                 _failed = true;
                 return;
             }
@@ -228,40 +272,77 @@ internal static class UnityLodLoopV2Patch
                 }
             }
 
-            bool avx2 = NativeBridge.HasAvx2;
-            byte[] routine = (byte[])(avx2 ? RoutineAvx2 : RoutineSse2).Clone();
-            var slots = avx2 ? Avx2Slots : Sse2Slots;
-            int cellSlot = avx2 ? Avx2CellSlot : Sse2CellSlot;
-
-            for (int i = 0; i < slots.Length; i++)
+            if (_removePatch == null)
             {
-                var (offset, rva) = slots[i];
-                NativePatchEngine.WriteUInt64(routine, offset, unchecked((ulong)(unityBase.ToInt64() + rva)));
+                byte[] removeRoutine = (byte[])RemoveRoutine.Clone();
+                NativePatchEngine.WriteUInt64(removeRoutine, RemoveBackSlot, unchecked((ulong)(unityBase.ToInt64() + RemoveBackRva)));
+                NativePatchEngine.WriteUInt64(removeRoutine, RemoveCellSlot, unchecked((ulong)_counterCell.ToInt64()));
+
+                IntPtr removeCave = NativePatchEngine.AllocateNearCave("Unity.LodRemoveSync", removeTarget, removeRoutine);
+                if (removeCave == IntPtr.Zero)
+                {
+                    log.LogError("[UnityLodLoopV2Patch] Failed to allocate RemoveLODGroup bitset-sync cave; skipping.");
+                    _failed = true;
+                    return;
+                }
+
+                _removeCaveAddress = removeCave;
+                byte[] removeJump = NativePatchEngine.MakeRel32Jump(removeTarget, removeCave, RemoveOriginal.Length);
+                _removePatch = new NativePatchEngine.BytePatch("Unity.LodRemoveSync", removeTarget, RemoveOriginal, removeJump);
             }
-            NativePatchEngine.WriteUInt64(routine, cellSlot, unchecked((ulong)_counterCell.ToInt64()));
 
-            string caveName = avx2 ? "Unity.LodLoopV2.AVX2" : "Unity.LodLoopV2.SSE2";
-            IntPtr caveAddr = NativePatchEngine.AllocateNearCave(caveName, target, routine);
-            if (caveAddr == IntPtr.Zero)
+            if (_patch == null)
             {
-                log.LogError($"[UnityLodLoopV2Patch] Failed to allocate cave '{caveName}'; skipping.");
-                _failed = true;
+                bool avx2 = NativeBridge.HasAvx2;
+                byte[] routine = (byte[])(avx2 ? RoutineAvx2 : RoutineSse2).Clone();
+                var slots = avx2 ? Avx2Slots : Sse2Slots;
+                int cellSlot = avx2 ? Avx2CellSlot : Sse2CellSlot;
+
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    var (offset, rva) = slots[i];
+                    NativePatchEngine.WriteUInt64(routine, offset, unchecked((ulong)(unityBase.ToInt64() + rva)));
+                }
+                NativePatchEngine.WriteUInt64(routine, cellSlot, unchecked((ulong)_counterCell.ToInt64()));
+
+                string caveName = avx2 ? "Unity.LodLoopV2.AVX2" : "Unity.LodLoopV2.SSE2";
+                IntPtr caveAddr = NativePatchEngine.AllocateNearCave(caveName, target, routine);
+                if (caveAddr == IntPtr.Zero)
+                {
+                    log.LogError($"[UnityLodLoopV2Patch] Failed to allocate cave '{caveName}'; skipping.");
+                    _failed = true;
+                    return;
+                }
+
+                _caveAddress = caveAddr;
+                byte[] jump = NativePatchEngine.MakeRel32Jump(target, caveAddr, Original.Length);
+                _patch = new NativePatchEngine.BytePatch("Unity.LodLoopV2", target, Original, jump);
+            }
+        }
+
+        if (!_removePatch.Applied)
+        {
+            if (!_removePatch.SetEnabled(true, log))
                 return;
-            }
-
-            _caveAddress = caveAddr;
-            byte[] jump = NativePatchEngine.MakeRel32Jump(target, caveAddr, Original.Length);
-            _patch = new NativePatchEngine.BytePatch("Unity.LodLoopV2", target, Original, jump);
+            // Rebuild bitset from StaticLodCuller's live forced groups after RemoveLODGroup sync is active
+            // so any swap-removes that happened while FastUnityLodLoopV2 was OFF cannot leave stale bits.
+            StaticLodCuller.ResyncForcedBits();
         }
 
         if (!_patch.Applied)
         {
-            if (_patch.SetEnabled(true, log) && !_loggedOn)
+            if (!_patch.SetEnabled(true, log))
+            {
+                _removePatch.SetEnabled(false, log);
+                return;
+            }
+
+            if (!_loggedOn)
             {
                 _loggedOn = true;
                 bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
                 if (detailed)
-                    log.LogInfo($"[UnityLodLoopV2Patch] LOD loop v2 ({isa}): ON (RVA 0x{TargetRva:X}, cave=0x{_caveAddress.ToInt64():X}, counter=0x{_counterCell.ToInt64():X})");
+                    log.LogInfo($"[UnityLodLoopV2Patch] LOD loop v2 ({isa}): ON (RVA 0x{TargetRva:X}, cave=0x{_caveAddress.ToInt64():X}, removeSync=0x{_removeCaveAddress.ToInt64():X}, counter=0x{_counterCell.ToInt64():X})");
                 else
                     log.LogInfo($"[UnityLodLoopV2Patch] LOD loop v2 ({isa}): ON");
             }
@@ -272,8 +353,12 @@ internal static class UnityLodLoopV2Patch
     {
         if (_patch != null && _patch.Applied)
             _patch.SetEnabled(false, log);
+        if (_removePatch != null && _removePatch.Applied)
+            _removePatch.SetEnabled(false, log);
         _patch = null;
+        _removePatch = null;
         _caveAddress = IntPtr.Zero;
+        _removeCaveAddress = IntPtr.Zero;
         _counterCell = IntPtr.Zero;
         _ready = false;
         _failed = false;

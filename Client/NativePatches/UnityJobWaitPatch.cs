@@ -333,7 +333,7 @@ internal static unsafe class UnityJobWaitPatch
         log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin budget = {ticks} QPC ticks ({us.ToString("0.0", CultureInfo.InvariantCulture)} us)");
     }
 
-    private static bool TryReadBootConfigSpinNs(out ulong ns)
+    private static bool TryReadBootConfigSpinNs(ManualLogSource log, out ulong ns)
     {
         ns = 0;
         try
@@ -357,11 +357,40 @@ internal static unsafe class UnityJobWaitPatch
                     continue;
 
                 string value = line.Substring(key.Length).Trim();
-                if (ulong.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong parsed)
-                    && parsed <= MaxSaneDefaultSpinNs)
+                int hashIdx = value.IndexOf('#');
+                if (hashIdx >= 0)
+                    value = value.Substring(0, hashIdx).Trim();
+
+                // Match Unity's sscanf("%llu") behavior: parse the leading unsigned integer token
+                // (ignoring trailing whitespace/garbage) and apply last-key-wins strictly (an invalid
+                // or out-of-range duplicate overrides an earlier valid entry rather than keeping it).
+                int endIdx = 0;
+                if (endIdx < value.Length && value[endIdx] == '+')
+                    endIdx++;
+                int digitsStart = endIdx;
+                while (endIdx < value.Length && value[endIdx] >= '0' && value[endIdx] <= '9')
+                    endIdx++;
+
+                string token = endIdx > digitsStart ? value.Substring(digitsStart, endIdx - digitsStart) : string.Empty;
+                if (token.Length > 0 && ulong.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out ulong parsed))
                 {
-                    ns = parsed;
-                    found = true;
+                    if (parsed <= MaxSaneDefaultSpinNs)
+                    {
+                        ns = parsed;
+                        found = true;
+                    }
+                    else
+                    {
+                        log.LogWarning($"[UnityJobWaitPatch] Ignoring out-of-range boot.config {key}{value} (> {MaxSaneDefaultSpinNs} ns); falling back to Unity default.");
+                        ns = 0;
+                        found = false;
+                    }
+                }
+                else
+                {
+                    log.LogWarning($"[UnityJobWaitPatch] Ignoring invalid boot.config {key}{value}; falling back to Unity default.");
+                    ns = 0;
+                    found = false;
                 }
             }
             return found;
@@ -377,7 +406,7 @@ internal static unsafe class UnityJobWaitPatch
         if (_defaultSpinObserved)
             return _defaultSpinNs;
 
-        if (TryReadBootConfigSpinNs(out ulong bootNs))
+        if (TryReadBootConfigSpinNs(log, out ulong bootNs))
         {
             _defaultSpinNs = bootNs;
             _defaultSpinObserved = true;
