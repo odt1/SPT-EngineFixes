@@ -41,9 +41,9 @@ namespace EngineFixes.Systems;
 /// </summary>
 internal static class StaticLodCuller
 {
-    private const float BuildDelaySeconds = 10f;
+    private const float BuildDelaySeconds = 5f;
     private const float CellSize = 24f;
-    private const double BuildSliceMs = 2.0;
+    private const double BuildSliceMs = 3.0;
 
     // Frustum classification hysteresis margins (meters / distance fraction).
     private const float ShowMargin = 4f;
@@ -925,7 +925,7 @@ internal static class StaticLodCuller
         if (ShadowCasterCuller.NeedsSharedLodGroups())
             CullerBuildCache.StoreLodGroups(allGroups, Time.unscaledTime);
 
-        // Give the native LODGroup scan its own frame before starting the 2 ms candidate slices.
+        // Give the native LODGroup scan its own frame before starting the 3 ms candidate slices.
         yield return true;
         startTick = Stopwatch.GetTimestamp();
 

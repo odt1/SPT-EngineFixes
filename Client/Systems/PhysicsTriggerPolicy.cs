@@ -83,6 +83,9 @@ internal static class PhysicsTriggerPolicy
         if (type == null || type.IsInterface || type == monoBehaviourBaseType)
             return false;
 
+        if (IsKnownSafeLibraryTriggerType(type.FullName))
+            return false;
+
         try
         {
             if (!monoBehaviourBaseType.IsAssignableFrom(type))
@@ -165,6 +168,21 @@ internal static class PhysicsTriggerPolicy
         }
 
         return HasUnityTriggerSignature(mi, colliderType);
+    }
+
+    /// <summary>
+    /// Returns true for audited third-party library helper MonoBehaviours (such as UniTask's
+    /// optional <c>AsyncTrigger*Trigger</c> adapters bundled inside <c>BepInEx\plugins\UnityToolkit</c>)
+    /// whose mere presence as a loaded utility dependency must not disable <c>SkipUnusedHitTriggers</c>.
+    /// Any third-party mod that explicitly subclasses one of these helpers still has its own
+    /// type name outside this prefix and continues to be caught by the ancestor walk.
+    /// </summary>
+    public static bool IsKnownSafeLibraryTriggerType(string? typeFullName)
+    {
+        if (string.IsNullOrEmpty(typeFullName))
+            return false;
+
+        return typeFullName!.StartsWith("Cysharp.Threading.Tasks.Triggers.AsyncTrigger", StringComparison.Ordinal);
     }
 
     /// <summary>

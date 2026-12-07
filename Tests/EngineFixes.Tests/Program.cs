@@ -917,6 +917,30 @@ internal static class Program
             "non-MineDirectional trigger patch must not be allowlisted");
         Assert(!PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch("MineDirectional", "OnTriggerStay", "com.fika.core", "Fika.Core.Main.Patches.Mines.MineDirectional_OnTriggerEnter_Patch"),
             "OnTriggerStay on MineDirectional must not be allowlisted");
+
+        // Known-safe library trigger adapters (UniTask AsyncTrigger*Trigger bundled by UnityToolkit)
+        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger"),
+            "UniTask AsyncTriggerEnterTrigger is allowlisted");
+        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.AsyncTriggerStayTrigger"),
+            "UniTask AsyncTriggerStayTrigger is allowlisted");
+        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExitTrigger"),
+            "UniTask AsyncTriggerExitTrigger is allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("MyMod.AsyncTriggerEnterTrigger"),
+            "non-Cysharp AsyncTriggerEnterTrigger must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.CustomModTrigger"),
+            "arbitrary type in Cysharp namespace must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType(null), "null library type name is not allowlisted");
+
+        Type utMono = typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerFixtureMonoBehaviour);
+        Type utCol = typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerFixtureCollider);
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger), utMono, utCol, null, out bool utFail1) && !utFail1,
+            "UniTask AsyncTriggerEnterTrigger must not disable SkipUnusedHitTriggers");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerStayTrigger), utMono, utCol, null, out bool utFail2) && !utFail2,
+            "UniTask AsyncTriggerStayTrigger must not disable SkipUnusedHitTriggers");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerExitTrigger), utMono, utCol, null, out bool utFail3) && !utFail3,
+            "UniTask AsyncTriggerExitTrigger must not disable SkipUnusedHitTriggers");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::EngineFixes.Tests.UniTaskDerivedFixture.ModCustomHitTrigger), utMono, utCol, null, out _),
+            "third-party mod subclassing UniTask AsyncTriggerEnterTrigger must still be detected");
     }
 
     private static void TestRaidGcMath()
@@ -1020,6 +1044,14 @@ internal static class Program
             Assert(!Regex.IsMatch(src, @"FindObjectsOfType\s*<[^>]+>\s*\([^)]*true"),
                 $"{fileName} must not call FindObjectsOfType(..., includeInactive: true)");
         }
+
+        // Regression guard: ShadowCasterCuller DFS must use a single MonoBehaviour GetComponentsInChildren
+        // sweep per subtree rather than 5 redundant per-type walks.
+        string shadowSrc = File.ReadAllText(Path.Combine(systemsDir, "ShadowCasterCuller.cs"));
+        Assert(shadowSrc.Contains("ClassifyMonoBehaviours(", StringComparison.Ordinal),
+            "ShadowCasterCuller must route DFS subtree classification through single-pass ClassifyMonoBehaviours");
+        Assert(!shadowSrc.Contains("tr.GetComponentsInChildren(true, disablerBuf)", StringComparison.Ordinal),
+            "ShadowCasterCuller DFS must not run redundant per-type GetComponentsInChildren walks");
     }
 
     private static void TestSortedCellSplit()
