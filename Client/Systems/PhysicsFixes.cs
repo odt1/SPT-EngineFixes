@@ -118,6 +118,11 @@ internal static class PhysicsFixes
         ScanHarmonyTriggerPatches();
         ReconcileTriggerListenerGuard();
 
+        if (RuntimeGate.IsFikaInstalled && Settings.CapRaidPhysics60Hz != null)
+        {
+            RuntimeGate.MarkUnavailable(Settings.CapRaidPhysics60Hz, "disabled: FIKA multiplayer");
+        }
+
         try
         {
             MethodInfo? applySettings = AccessTools.Method(

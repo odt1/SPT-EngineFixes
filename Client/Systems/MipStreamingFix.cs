@@ -63,14 +63,14 @@ internal static class MipStreamingFix
     private sealed class GpuDrivenTextureEntry
     {
         public Texture2D Texture;
-        public readonly int PriorRequestedMip;
+        public readonly int PriorMinimumMip;
         public int LastAppliedMip;
         public int SeenPass;
 
-        public GpuDrivenTextureEntry(Texture2D texture, int priorRequestedMip, int lastAppliedMip, int seenPass)
+        public GpuDrivenTextureEntry(Texture2D texture, int priorMinimumMip, int lastAppliedMip, int seenPass)
         {
             Texture = texture;
-            PriorRequestedMip = priorRequestedMip;
+            PriorMinimumMip = priorMinimumMip;
             LastAppliedMip = lastAppliedMip;
             SeenPass = seenPass;
         }
@@ -165,6 +165,9 @@ internal static class MipStreamingFix
     // 0 = no worker running, 1 = our synchronized worker running, 2 = vanilla worker running.
     private static volatile int _quadTreeWorkerMode;
     private static volatile bool _hasBuiltMultiLevelQuadTree;
+    private static Thread? _ourQuadTreeWorker;
+    private static CancellationToken _ourQuadTreeWorkerToken;
+    private static int _suppressedIconBiasDeltaCount;
 
     private static Harmony? _harmony;
     private static Harmony? _activeHarmony;
@@ -201,6 +204,8 @@ internal static class MipStreamingFix
     private static float _lastDxgiLocalBudgetMb;
     private static float _lastDxgiNonLocalUsageMb;
     private static float _lastStreamingHeadroomMb;
+    private static float _lastAppliedBudgetMb;
+    private static bool _hasAppliedBudget;
     private static bool _isLowHeadroom;
     private static bool _loggedLowHeadroomThisRaid;
 
@@ -238,6 +243,9 @@ internal static class MipStreamingFix
         _activeSceneLoads = 0;
         _quadTreeWorkerMode = 0;
         _hasBuiltMultiLevelQuadTree = false;
+        _ourQuadTreeWorker = null;
+        _ourQuadTreeWorkerToken = default;
+        _suppressedIconBiasDeltaCount = 0;
         _lastFirstPersonScanTime = 0f;
         _lastBudgetReconcileTime = 0f;
         _lastGpuDrivenScanTime = 0f;
@@ -250,6 +258,8 @@ internal static class MipStreamingFix
         _lastDxgiLocalBudgetMb = 0f;
         _lastDxgiNonLocalUsageMb = 0f;
         _lastStreamingHeadroomMb = 0f;
+        _lastAppliedBudgetMb = 0f;
+        _hasAppliedBudget = false;
         _isLowHeadroom = false;
         _loggedLowHeadroomThisRaid = false;
         _hasAppliedCameraBias = false;
@@ -800,12 +810,15 @@ internal static class MipStreamingFix
 
         if (IsActiveAndStreaming())
         {
-            ReconcileMemoryBudgetOnly();
+            ReconcileMemoryBudgetOnly(forceBudgetWrite: true);
         }
     }
 
     public static void Shutdown()
     {
+        if (!_initialized)
+            return;
+
         StopOwnQuadTreeWorkerForShutdown();
         ReleaseAllGpuDrivenRequests();
         ReleaseAllPinsUnconditionally();
@@ -828,6 +841,11 @@ internal static class MipStreamingFix
         }
         _hasActiveMapBudgets = false;
         _hasBuiltMultiLevelQuadTree = false;
+        _ourQuadTreeWorker = null;
+        _ourQuadTreeWorkerToken = default;
+        _suppressedIconBiasDeltaCount = 0;
+        _lastAppliedBudgetMb = 0f;
+        _hasAppliedBudget = false;
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
         _hasAppliedCameraBias = false;
@@ -870,7 +888,7 @@ internal static class MipStreamingFix
         return _hasActiveMapBudgets ? _activeMapBudgets[idx] : 1024f;
     }
 
-    private static void ReconcileMemoryBudgetOnly()
+    private static void ReconcileMemoryBudgetOnly(bool forceBudgetWrite = false)
     {
         int quality = GetCurrentTextureQuality();
         float vanillaBudget = GetVanillaMapBudgetForQuality(quality);
@@ -879,12 +897,14 @@ internal static class MipStreamingFix
 
         float nonStreamMb = Texture.nonStreamingTextureMemory / 1048576f;
         float dxgiBudgetMb = 0f;
-        if (NativeBridge.TryQueryVramInfo(out float dxgiUsageMb, out float dxgiLocalBudgetMb, out float dxgiNonLocalMb, out _))
+        float dxgiDedicatedMb = 0f;
+        if (NativeBridge.TryQueryVramInfo(out float dxgiUsageMb, out float dxgiLocalBudgetMb, out float dxgiNonLocalMb, out float dedicatedMb))
         {
             _lastDxgiLocalUsageMb = dxgiUsageMb;
             _lastDxgiLocalBudgetMb = dxgiLocalBudgetMb;
             _lastDxgiNonLocalUsageMb = dxgiNonLocalMb;
             dxgiBudgetMb = dxgiLocalBudgetMb;
+            dxgiDedicatedMb = dedicatedMb;
         }
         else
         {
@@ -900,9 +920,13 @@ internal static class MipStreamingFix
             nonStreamMb,
             vanillaBudget,
             dxgiBudgetMb,
-            out bool isLowHeadroom);
+            dxgiDedicatedMb,
+            SystemInfo.systemMemorySize,
+            out _);
 
-        _lastStreamingHeadroomMb = budgetMb - nonStreamMb;
+        float headroomMb = budgetMb - nonStreamMb;
+        _lastStreamingHeadroomMb = headroomMb;
+        bool isLowHeadroom = MipStreamingMath.ComputeLowHeadroomState(headroomMb, nonStreamMb, _isLowHeadroom);
         bool headroomStateChanged = _isLowHeadroom != isLowHeadroom;
         _isLowHeadroom = isLowHeadroom;
         if (headroomStateChanged && RuntimeGate.InRaid && !RuntimeGate.InHideout)
@@ -920,15 +944,22 @@ internal static class MipStreamingFix
                 "On 6-8 GB GPUs, try Medium Texture Quality or Streets Lower Texture Resolution Mode to prevent blurry world textures.");
         }
 
-        // Write only Unity's live QualitySettings so EFT's static base fields
-        // (GraphicsSettingsController.MipStreamingMemoryBudget / StreamingMipmapsMaxLevelReduction)
-        // stay untouched for co-installed mods that read the vanilla map base budget.
-        QualitySettings.streamingMipmapsMemoryBudget = budgetMb;
+        // Write only Unity's live QualitySettings (with >= 64 MB deadband on periodic 1 Hz ticks)
+        // so EFT's static base fields stay untouched and WDDM budget jitter never causes eviction/upload loops.
+        if (MipStreamingMath.ShouldApplyBudgetChange(_lastAppliedBudgetMb, budgetMb, _hasAppliedBudget, forceBudgetWrite))
+        {
+            if (Math.Abs(QualitySettings.streamingMipmapsMemoryBudget - budgetMb) >= 1f)
+                QualitySettings.streamingMipmapsMemoryBudget = budgetMb;
+            _lastAppliedBudgetMb = budgetMb;
+            _hasAppliedBudget = true;
+        }
 
         int maxReduction = MipStreamingMath.ComputeMaxLevelReduction(quality);
-        QualitySettings.streamingMipmapsMaxLevelReduction = maxReduction;
+        if (QualitySettings.streamingMipmapsMaxLevelReduction != maxReduction)
+            QualitySettings.streamingMipmapsMaxLevelReduction = maxReduction;
 
-        Texture.streamingTextureDiscardUnusedMips = false;
+        if (Texture.streamingTextureDiscardUnusedMips)
+            Texture.streamingTextureDiscardUnusedMips = false;
         _appliedStreamingOverrides = true;
 
         // Reconcile auto/override upload buffer, IO queue depth, and gameplay upload slice whenever no scene preset
@@ -972,7 +1003,7 @@ internal static class MipStreamingFix
     {
         CaptureInitialUploadConfigIfNeeded();
 
-        ReconcileMemoryBudgetOnly();
+        ReconcileMemoryBudgetOnly(forceBudgetWrite: true);
 
         int rpf = Settings.MipStreamingRenderersPerFrame.Value;
         if (QualitySettings.streamingMipmapsRenderersPerFrame != rpf)
@@ -996,6 +1027,8 @@ internal static class MipStreamingFix
     {
         _loggedActiveOnce = false;
         _hasAppliedCameraBias = false;
+        _hasAppliedBudget = false;
+        _lastAppliedBudgetMb = 0f;
         try
         {
             if (QualitySettings.streamingMipmapsActive)
@@ -1236,9 +1269,19 @@ internal static class MipStreamingFix
         if (tex == null)
             return;
 
-        _setLoadAllMips?.Invoke(tex, true);
-        tex.requestedMipmapLevel = 0;
-        tex.minimumMipmapLevel = 0;
+        if (_setLoadAllMips != null)
+        {
+            // loadAllMips alone forces activeMipmapLimit and exempts the texture from budget reduction
+            // in TextureStreamingCombineDesiredMipLevels (0x669600) / ReduceToBudget (0x6699F0),
+            // avoiding touching minimumMipmapLevel and saving a redundant COW update.
+            _setLoadAllMips(tex, true);
+            tex.requestedMipmapLevel = 0;
+        }
+        else
+        {
+            tex.requestedMipmapLevel = 0;
+            tex.minimumMipmapLevel = 0;
+        }
     }
 
     private static void RestorePinState(Texture2D tex, PinnedTextureEntry entry)
@@ -1246,14 +1289,23 @@ internal static class MipStreamingFix
         if (tex == null)
             return;
 
-        _setLoadAllMips?.Invoke(tex, entry.PriorLoadAllMips);
+        if (_setLoadAllMips != null)
+        {
+            _setLoadAllMips(tex, entry.PriorLoadAllMips);
+            if (entry.PriorRequestedMip >= 0)
+                tex.requestedMipmapLevel = entry.PriorRequestedMip;
+            else
+                tex.ClearRequestedMipmapLevel();
+            return;
+        }
 
         if (entry.PriorRequestedMip >= 0)
             tex.requestedMipmapLevel = entry.PriorRequestedMip;
         else
             tex.ClearRequestedMipmapLevel();
 
-        if (entry.PriorMinimumMip >= 0)
+        // Unity 2022.3 stores 8 (not -1) as the cleared minimumMipmapLevel sentinel.
+        if (!MipStreamingMath.IsMinimumMipmapLevelCleared(entry.PriorMinimumMip))
             tex.minimumMipmapLevel = entry.PriorMinimumMip;
         else
             tex.ClearMinimumMipmapLevel();
@@ -1540,10 +1592,10 @@ internal static class MipStreamingFix
         if (tex == null)
             return;
 
-        if (entry.PriorRequestedMip >= 0)
-            tex.requestedMipmapLevel = entry.PriorRequestedMip;
+        if (!MipStreamingMath.IsMinimumMipmapLevelCleared(entry.PriorMinimumMip))
+            tex.minimumMipmapLevel = entry.PriorMinimumMip;
         else
-            tex.ClearRequestedMipmapLevel();
+            tex.ClearMinimumMipmapLevel();
     }
 
     private static void ReleaseGpuDrivenRequestForId(int texId)
@@ -1654,7 +1706,7 @@ internal static class MipStreamingFix
                     for (int i = 0; i < managers.Count; i++)
                     {
                         GPUInstancerManager mgr = managers[i];
-                        if (mgr == null || !mgr.isActiveAndEnabled)
+                        if (mgr == null || !mgr.isActiveAndEnabled || mgr.isCulled)
                             continue;
 
                         float mgrDist = 0f;
@@ -1667,6 +1719,10 @@ internal static class MipStreamingFix
                                 tb.center += terrain.GetPosition();
                                 mgrDist = Mathf.Sqrt(tb.SqrDistance(camPos));
                             }
+                        }
+                        else if (hasCam && mgr.instancingBounds.size.sqrMagnitude > 0f)
+                        {
+                            mgrDist = Mathf.Sqrt(mgr.instancingBounds.SqrDistance(camPos));
                         }
 
                         List<GPUInstancerRuntimeData>? rds = mgr.runtimeDataList;
@@ -1753,8 +1809,8 @@ internal static class MipStreamingFix
                     ImpostorsRenderer imp = MonoBehaviourSingleton<ImpostorsRenderer>.Instance;
                     if (imp != null)
                     {
-                        CollectGpuDrivenMaterialTextures(imp._drawInstance?._materialLoader?.Material, 0f);
-                        CollectGpuDrivenMaterialTextures(imp._impostorsArray?.ArrayMaterial, 0f);
+                        CollectGpuDrivenMaterialTextures(imp._drawInstance?._materialLoader?.Material, MipStreamingMath.GpuDrivenImpostorDistM);
+                        CollectGpuDrivenMaterialTextures(imp._impostorsArray?.ArrayMaterial, MipStreamingMath.GpuDrivenImpostorDistM);
                     }
                 }
             }
@@ -1791,19 +1847,29 @@ internal static class MipStreamingFix
                 {
                     entry.Texture = tex;
                     entry.SeenPass = pass;
-                    if (entry.LastAppliedMip != targetMip || tex.requestedMipmapLevel != targetMip)
+                    if (entry.LastAppliedMip != targetMip || tex.minimumMipmapLevel != targetMip)
                     {
-                        tex.requestedMipmapLevel = targetMip;
+                        tex.minimumMipmapLevel = targetMip;
                         entry.LastAppliedMip = targetMip;
                     }
                 }
-                else if (tex.desiredMipmapLevel > targetMip)
+                else
                 {
-                    // Adopt only blind textures whose Unity desiredMipmapLevel is blurrier than targetMip,
-                    // leaving textures already driven cleanly by standard MeshRenderers untouched.
-                    int priorReq = tex.requestedMipmapLevel;
-                    GpuDrivenManagedTextures[id] = new GpuDrivenTextureEntry(tex, priorReq, targetMip, pass);
-                    tex.requestedMipmapLevel = targetMip;
+                    // Never hijack a texture already explicitly requested/pinned by another system,
+                    // or already clamped sharper via minimumMipmapLevel.
+                    int priorMin = tex.minimumMipmapLevel;
+                    bool alreadyExplicit = tex.requestedMipmapLevel >= 0
+                        || (_getLoadAllMips != null && _getLoadAllMips(tex))
+                        || (!MipStreamingMath.IsMinimumMipmapLevelCleared(priorMin) && priorMin <= targetMip);
+
+                    // Adopt only blind textures whose Unity desiredMipmapLevel is blurrier than targetMip.
+                    // Drive via minimumMipmapLevel (leaving requestedMipmapLevel == -1) so shared close
+                    // standard MeshRenderers still compute min(calculatedMip, minimumMipmapLevel) == 0.
+                    if (!alreadyExplicit && tex.desiredMipmapLevel > targetMip)
+                    {
+                        GpuDrivenManagedTextures[id] = new GpuDrivenTextureEntry(tex, priorMin, targetMip, pass);
+                        tex.minimumMipmapLevel = targetMip;
+                    }
                 }
             }
 
@@ -1857,7 +1923,8 @@ internal static class MipStreamingFix
                 Texture2D tex = ctx.Textures[i].Texture;
                 if (tex == null || !tex.streamingMipmaps || tex.mipmapCount <= 1)
                     continue;
-                if (tex.loadedMipmapLevel != 0 && !tex.IsRequestedMipmapLevelLoaded())
+                int targetLoaded = Math.Max(0, tex.activeMipmapLimit);
+                if (tex.loadedMipmapLevel > targetLoaded && !tex.IsRequestedMipmapLevelLoaded())
                 {
                     allLoaded = false;
                     break;
@@ -1912,11 +1979,13 @@ internal static class MipStreamingFix
                     SyncExistingWeaponPreviewCameras();
                 SyncTrackedWeaponPreviewControllers(active: true);
                 _firstPersonDirty = true;
+                _gpuDrivenDirty = true;
             }
         }
         else
         {
             ReleaseAllFirstPersonPins();
+            ReleaseAllGpuDrivenRequests();
             _lastHandsControllerId = 0;
             _lastHandsRootId = 0;
             if (_appliedStreamingOverrides)
@@ -1961,7 +2030,7 @@ internal static class MipStreamingFix
             _vanillaMaxLevelReduction = MipStreamingMath.ComputeMaxLevelReduction(q);
 
             if (IsActiveAndStreaming() && EnsureActivePatchesInstalled())
-                ReconcileMemoryBudgetOnly();
+                ReconcileMemoryBudgetOnly(forceBudgetWrite: true);
         }
         catch (Exception ex)
         {
@@ -2217,17 +2286,35 @@ internal static class MipStreamingFix
         return !IsActiveAndStreaming();
     }
 
-    private static bool IncreaseStreamingMipMapBiasPrefix(bool __runOriginal, CameraManager __instance, ref float __result)
+    private static bool IncreaseStreamingMipMapBiasPrefix(bool __runOriginal, CameraManager __instance, float bias, ref float __result)
     {
         if (!__runOriginal)
             return false;
-        if (!IsActiveAndStreaming())
-            return true;
 
-        __result = __instance != null && __instance._streamingController != null
-            ? __instance._streamingController.streamingMipmapBias
-            : 0f;
-        return false;
+        if (IsActiveAndStreaming())
+        {
+            if (bias > 0f)
+                _suppressedIconBiasDeltaCount++;
+            else if (bias < 0f && _suppressedIconBiasDeltaCount > 0)
+                _suppressedIconBiasDeltaCount--;
+
+            __result = __instance != null && __instance._streamingController != null
+                ? __instance._streamingController.streamingMipmapBias
+                : 0f;
+            return false;
+        }
+
+        // Balance a paired -2f call if FixMipStreaming was toggled OFF mid-icon-render after suppressing +2f.
+        if (bias < 0f && _suppressedIconBiasDeltaCount > 0)
+        {
+            _suppressedIconBiasDeltaCount--;
+            __result = __instance != null && __instance._streamingController != null
+                ? __instance._streamingController.streamingMipmapBias
+                : 0f;
+            return false;
+        }
+
+        return true;
     }
 
     private static void ItemRenderModelPrefix(out RenderModelState? __state)
@@ -2794,8 +2881,11 @@ internal static class MipStreamingFix
                             TextureQuadTree._terminateToken = TextureQuadTree._terminateTokenSource.Token;
                         }
                         TextureQuadTree.WorkThreadParams p = new() { tree = __instance };
+                        CancellationToken workerToken = TextureQuadTree._terminateToken;
                         Thread worker = new(TextureQuadTree.WorkThread) { IsBackground = true };
                         TextureQuadTree._workThreads = worker;
+                        _ourQuadTreeWorker = worker;
+                        _ourQuadTreeWorkerToken = workerToken;
                         _quadTreeWorkerMode = 1;
                         try
                         {
@@ -2803,6 +2893,8 @@ internal static class MipStreamingFix
                         }
                         catch
                         {
+                            _ourQuadTreeWorker = null;
+                            _ourQuadTreeWorkerToken = default;
                             _quadTreeWorkerMode = 0;
                             TextureQuadTree._workThreads = null;
                             throw;
@@ -2992,13 +3084,30 @@ internal static class MipStreamingFix
 
     private static bool TextureQuadTreeWorkThreadPrefix(object p)
     {
-        if (_quadTreeWorkerMode != 1 && !IsActiveAndStreaming())
+        Thread currentThread = Thread.CurrentThread;
+        CancellationToken workerToken;
+        bool isOurWorker;
+        lock (QuadTreeUpdateParamsLock)
         {
-            _quadTreeWorkerMode = 2;
-            return true;
+            isOurWorker = ReferenceEquals(_ourQuadTreeWorker, currentThread);
+            workerToken = isOurWorker ? _ourQuadTreeWorkerToken : TextureQuadTree._terminateToken;
+            if (!isOurWorker && _quadTreeWorkerMode != 1 && !IsActiveAndStreaming())
+            {
+                _quadTreeWorkerMode = 2;
+                return true;
+            }
+            if (!isOurWorker && _ourQuadTreeWorker == null)
+            {
+                _ourQuadTreeWorker = currentThread;
+                _ourQuadTreeWorkerToken = workerToken;
+                isOurWorker = true;
+                _quadTreeWorkerMode = 1;
+            }
         }
 
-        _quadTreeWorkerMode = 1;
+        if (!isOurWorker)
+            return false;
+
         try
         {
             BoundingFrustum frustum = new();
@@ -3007,7 +3116,7 @@ internal static class MipStreamingFix
             int updatedFrame = 0;
             int camKey = 0;
 
-            while (!TextureQuadTree._terminateToken.IsCancellationRequested)
+            while (!workerToken.IsCancellationRequested)
             {
                 if (TextureQuadTree.ThreadSkipJob)
                 {
@@ -3050,7 +3159,7 @@ internal static class MipStreamingFix
                         sleepAfterPassMs = Math.Max(TextureQuadTree.ThreadSleepTime, TextureQuadTree.ThreadMinSleepTime);
                         foreach (TextureQuadTree tree2 in TextureQuadTree._trees)
                         {
-                            if (TextureQuadTree._terminateToken.IsCancellationRequested)
+                            if (workerToken.IsCancellationRequested)
                                 break;
                             if (tree2 == null || tree2._results == null || NonStreamingQuadTrees.Contains(tree2))
                                 continue;
@@ -3105,7 +3214,7 @@ internal static class MipStreamingFix
                 }
 
                 // Sleep outside _treesLock so TextureQuadTree.Dispose() on raid exit never blocks waiting on sleep.
-                if (!TextureQuadTree._terminateToken.IsCancellationRequested)
+                if (!workerToken.IsCancellationRequested)
                     Thread.Sleep(sleepAfterPassMs);
             }
 
@@ -3118,13 +3227,35 @@ internal static class MipStreamingFix
         }
         finally
         {
-            _quadTreeWorkerMode = 0;
+            lock (QuadTreeUpdateParamsLock)
+            {
+                if (ReferenceEquals(_ourQuadTreeWorker, currentThread))
+                {
+                    _ourQuadTreeWorker = null;
+                    _ourQuadTreeWorkerToken = default;
+                    _quadTreeWorkerMode = 0;
+                }
+            }
         }
     }
 
     private static Exception? TextureQuadTreeWorkThreadFinalizer(Exception? __exception)
     {
-        _quadTreeWorkerMode = 0;
+        Thread currentThread = Thread.CurrentThread;
+        lock (QuadTreeUpdateParamsLock)
+        {
+            if (ReferenceEquals(_ourQuadTreeWorker, currentThread))
+            {
+                _ourQuadTreeWorker = null;
+                _ourQuadTreeWorkerToken = default;
+                _quadTreeWorkerMode = 0;
+            }
+            else if (_quadTreeWorkerMode == 2
+                && (TextureQuadTree._workThreads == null || ReferenceEquals(TextureQuadTree._workThreads, currentThread)))
+            {
+                _quadTreeWorkerMode = 0;
+            }
+        }
         return __exception;
     }
 
@@ -3179,6 +3310,11 @@ internal static class MipStreamingFix
                     worker = TextureQuadTree._workThreads;
                     TextureQuadTree._workThreads = null;
                     TextureQuadTree._terminateTokenSource = null;
+                    if (ReferenceEquals(_ourQuadTreeWorker, worker))
+                    {
+                        _ourQuadTreeWorker = null;
+                        _ourQuadTreeWorkerToken = default;
+                    }
                 }
 
                 if (cts != null)
@@ -3238,6 +3374,11 @@ internal static class MipStreamingFix
                 worker = TextureQuadTree._workThreads;
                 TextureQuadTree._workThreads = null;
                 TextureQuadTree._terminateTokenSource = null;
+                if (ReferenceEquals(_ourQuadTreeWorker, worker))
+                {
+                    _ourQuadTreeWorker = null;
+                    _ourQuadTreeWorkerToken = default;
+                }
             }
 
             if (cts != null)
@@ -3370,7 +3511,28 @@ internal static class MipStreamingFix
         {
             Volatile.Write(ref _activeSceneLoads, 0);
             if (IsActiveAndStreaming())
+            {
                 ApplyModernStreamingSettings(forceLog: false);
+            }
+            else if (_capturedInitialUploadConfig)
+            {
+                // Restore vanilla gameplay upload settings if FixMipStreaming was toggled OFF mid-scene-load
+                // (while RestoreVanillaStreamingSettings skipped upload writes because _activeSceneLoads > 0).
+                QualitySettings.asyncUploadTimeSlice = VanillaAsyncUploadTimeSliceMs;
+                GraphicsSettingsGroup? group = Singleton<SettingsManager>.Instantiated
+                    ? Singleton<SettingsManager>.Instance?.Graphics?.Settings
+                    : null;
+                if (group != null)
+                {
+                    QualitySettings.asyncUploadBufferSize = group.MipStreamingBufferSize.Value;
+                    QualitySettings.streamingMipmapsMaxFileIORequests = group.MipStreamingIOCount.Value;
+                }
+                else
+                {
+                    QualitySettings.asyncUploadBufferSize = _initialAsyncUploadBufferSize;
+                    QualitySettings.streamingMipmapsMaxFileIORequests = _initialMaxFileIORequests;
+                }
+            }
         }
     }
 

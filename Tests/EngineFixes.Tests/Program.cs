@@ -58,6 +58,16 @@ internal static class Program
         out ulong nonlocalBudgetBytes,
         out ulong dedicatedVramBytes);
 
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesQueryVramInfoForAdapter(
+        uint targetVendorId,
+        uint targetDeviceId,
+        out ulong localUsageBytes,
+        out ulong localBudgetBytes,
+        out ulong nonlocalUsageBytes,
+        out ulong nonlocalBudgetBytes,
+        out ulong dedicatedVramBytes);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
 
@@ -99,8 +109,7 @@ internal static class Program
         Run("PhysicsTriggerPolicy declared MonoBehaviour trigger classification", TestPhysicsTriggerPolicy);
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
-        Run("MipStreamingMath budget, upscaler bias, decal mip & bounds", TestMipStreamingMath);
-        Run("PerfectCullingMath switcher LOD floor, grid radius & snap fallback", TestPerfectCullingMath);
+        Run("MipStreamingMath budget, UMA, hysteresis, deadband, bias & decal bounds", TestMipStreamingMath);
         Run("MipStreamingFix IL manipulators preserve async MoveNext catch-leave & lazy hooks", TestMipStreamingIlManipulators);
         Run("Native CPUID & OSXSAVE feature detection", TestNativeCpuFeatures);
         Run("Native DXGI 1.4 QueryVramInfo adapter query", TestNativeDxgiVramQuery);
@@ -237,6 +246,9 @@ internal static class Program
         Assert(hub.TryAdd(b), "TryAdd succeeds after Unseal");
         Assert(hub.TryRemove(a, out bool remA) && remA, "TryRemove succeeds after Unseal");
         Assert(hub.TrySealAndSnapshot(out var sealedSnap2) && sealedSnap2 != null && sealedSnap2.Length == 1, "re-seal captures updated list");
+        // EF-H4 regression: detached sealed hub keeps its frozen snapshot intact for in-flight readers until GC
+        var frozenInFlight = hub.SnapshotImmutable();
+        Assert(frozenInFlight != null && frozenInFlight.Length == 1 && !hub.TryAdd(c), "sealed hub preserves frozen snapshot for in-flight readers");
         hub.SealAndClear();
         Assert(hub.Count == 0 && !hub.TryAdd(c), "SealAndClear empties and stays permanently sealed");
 
@@ -1020,6 +1032,23 @@ internal static class Program
         Assert(ok == 1, $"EngineFixesQueryVramInfo returned {ok}");
         Assert(localBudget > 0UL, "DXGI localBudget must be > 0");
         Assert(dedicatedVram > 0UL, "DXGI dedicatedVram must be > 0");
+
+        // Fail-closed adapter match: bogus non-zero VendorId/DeviceId must return 0 (never guess another GPU)
+        int miss = EngineFixesQueryVramInfoForAdapter(
+            0xDEADu,
+            0xBEEFu,
+            out ulong missLocalUsage,
+            out ulong missLocalBudget,
+            out _,
+            out _,
+            out ulong missDedicated);
+        Assert(miss == 0 && missLocalUsage == 0UL && missLocalBudget == 0UL && missDedicated == 0UL,
+            "EngineFixesQueryVramInfoForAdapter must fail closed on non-matching VendorId/DeviceId");
+
+        // Wildcard query still succeeds cleanly after a targeted miss
+        int okAgain = EngineFixesQueryVramInfoForAdapter(0u, 0u, out _, out ulong budgetAgain, out _, out _, out _);
+        Assert(okAgain == 1 && budgetAgain > 0UL, "EngineFixesQueryVramInfoForAdapter(0,0) succeeds after targeted miss");
+
         Console.WriteLine(
             $"       DXGI VRAM: local={localUsage / 1048576.0:F0}/{localBudget / 1048576.0:F0} MB, " +
             $"nonlocal={nonlocalUsage / 1048576.0:F0}/{nonlocalBudget / 1048576.0:F0} MB, " +
@@ -1363,15 +1392,18 @@ internal static class Program
 
         int keyCount = 0;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (Match m in Regex.Matches(src, @"Bind(?:Standard|Advanced)\(config,\s*(Section\w+),\s*""([^""]+)"""))
+        var seenOrders = new HashSet<string>(StringComparer.Ordinal);
+        foreach (Match m in Regex.Matches(src, @"Bind(?:Standard|Advanced)\(config,\s*(Section\w+),\s*""([^""]+)""[\s\S]*?"",\s*\r?\n\s*(\d+)\s*(?:,\s*new\s+AcceptableValueRange|\))"))
         {
             string sec = m.Groups[1].Value;
             string key = m.Groups[2].Value;
+            string order = m.Groups[3].Value;
             Assert(key.IndexOfAny(forbidden) < 0, $"Forbidden char in key '{key}'");
             Assert(seen.Add(sec + "|" + key), $"Duplicate config key '{sec} / {key}'");
+            Assert(seenOrders.Add(sec + "|" + order), $"Duplicate Order {order} in {sec} (key '{key}')");
             keyCount++;
         }
-        Console.WriteLine($"       Validated {sectionCount} sections and {keyCount} unique BepInEx config keys (0 forbidden chars)");
+        Console.WriteLine($"       Validated {sectionCount} sections and {keyCount} unique BepInEx config keys (0 forbidden chars, 0 duplicate Orders)");
         Assert(keyCount >= 40, $"Expected >= 40 config keys, found {keyCount}");
     }
 
@@ -1817,18 +1849,11 @@ internal static class Program
         CheckM(asmCSharp, "EFT.InventoryLogic.ItemContext", "remove_OnDisposed", 1);
         CheckF(asmCSharp, "EFT.InventoryLogic.ItemContext", "_onDisposed");
 
-        // PerfectCullingFixes targets
-        CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "method_3", 0);
-        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "_lodBias");
-        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "_activeCell");
-        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "kSetCullingCellLock");
-        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "GRID_QUERY_RADIUS");
-        CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler+RecomputeVisibilityJob", "GetNearestOriented", 4);
-        CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.CullingCellData", "ClosestPointOriented", 2);
-
         // GPU-driven MipStreaming targets (GPUInstancer, WindowsManager, ImpostorsRenderer)
         CheckF(asmCSharp, "GPUInstancer.GPUInstancerManager", "activeManagerList");
         CheckF(asmCSharp, "GPUInstancer.GPUInstancerManager", "runtimeDataList");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerManager", "instancingBounds");
+        CheckM(asmCSharp, "GPUInstancer.GPUInstancerManager", "get_isCulled", 0);
         CheckF(asmCSharp, "GPUInstancer.GPUInstancerTerrainManager", "_terrain");
         CheckF(asmCSharp, "GPUInstancer.GPUInstancerRuntimeData", "instanceCount");
         CheckF(asmCSharp, "GPUInstancer.GPUInstancerRuntimeData", "instanceLODs");
@@ -2059,43 +2084,52 @@ internal static class Program
         Assert(!gcMedSd && gmMedSd == 2, $"Med+SDMode near -> mip 2 (got {gmMedSd})");
         MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, float.NaN, 60f, 180f, 11, false, out bool gcNan);
         Assert(gcNan, "NaN distance clears request");
-    }
 
-    private static void TestPerfectCullingMath()
-    {
-        // Grid query radius expansion & restore
-        Assert(Math.Abs(PerfectCullingMath.ComputeGridQueryRadius(false) - 5.0f) < 1e-4f, "vanilla grid radius 5m");
-        Assert(Math.Abs(PerfectCullingMath.ComputeGridQueryRadius(true) - 7.0f) < 1e-4f, "expanded grid radius 7m");
+        // 11. UMA / APU shared-memory budget sizing (EF-H1 regression: 512 MB BIOS carveout must NOT clamp to 512 MB)
+        float bUma = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 512,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 2000f,
+            vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 7200f,
+            dxgiDedicatedVramMb: 512f,
+            systemRamMb: 16384,
+            out bool lowUma);
+        Assert(Math.Abs(bUma - (7200f * 0.55f)) < 1e-2f && !lowUma, $"UMA 512MB carveout / 7.2GB DXGI -> 3960 MB (got {bUma}, low={lowUma})");
 
-        // ScreenDistanceSwitcher LOD bias floor
-        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(2.0f, 2.5f) - 2.5f) < 1e-4f, "floor lifts 2.0 -> 2.5");
-        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(3.0f, 2.5f) - 3.0f) < 1e-4f, "higher quality 3.0 preserved");
-        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(2.0f, 0.0f) - 2.0f) < 1e-4f, "0 floor disables override");
-        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(2.0f, 9.0f) - 4.0f) < 1e-4f, "floor clamps at 4.0");
-        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(float.NaN, 2.5f) - 2.5f) < 1e-4f, "NaN quality uses safe default + floor");
+        // UMA with huge DXGI budget is still bounded by 50% of system RAM
+        float bUmaRamCap = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 512,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 9000f,
+            vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 14000f,
+            dxgiDedicatedVramMb: 512f,
+            systemRamMb: 16384,
+            out bool lowUmaRamCap);
+        Assert(Math.Abs(bUmaRamCap - 8192f) < 1e-2f && lowUmaRamCap, $"UMA capped at 50% of 16GB RAM = 8192 MB (got {bUmaRamCap}, low={lowUmaRamCap})");
 
-        // AdaptiveGrid fallback selection when all snap rays fail
-        float[] dists = { 25.0f, 4.0f, 16.0f };
-        // Close prior active cell (<= 8m = 64 sqr) is retained over blocked candidates
-        int idx1 = PerfectCullingMath.SelectFallbackCellIndex(dists, 3, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 36.0f, out bool keep1);
-        Assert(keep1 && idx1 == -1, "close active cell retained with overlap");
+        // 12. Schmitt-trigger low-headroom hysteresis & 64 MB budget write deadband (EF-H2 regression)
+        Assert(!MipStreamingMath.ComputeLowHeadroomState(520f, 4000f, priorLowHeadroom: false), "520 MB does not enter low headroom");
+        Assert(MipStreamingMath.ComputeLowHeadroomState(511f, 4000f, priorLowHeadroom: false), "511 MB enters low headroom");
+        Assert(MipStreamingMath.ComputeLowHeadroomState(520f, 4000f, priorLowHeadroom: true), "520 MB stays in low headroom (hysteresis)");
+        Assert(MipStreamingMath.ComputeLowHeadroomState(703f, 4000f, priorLowHeadroom: true), "703 MB stays in low headroom");
+        Assert(!MipStreamingMath.ComputeLowHeadroomState(704f, 4000f, priorLowHeadroom: true), "704 MB exits low headroom");
+        Assert(!MipStreamingMath.ComputeLowHeadroomState(100f, 0f, priorLowHeadroom: true), "0 nonStreaming exits low headroom");
 
-        // Prior active cell too far (> 8m) -> fall back to closest candidate within 7m (index 1, sqr=4)
-        int idx2 = PerfectCullingMath.SelectFallbackCellIndex(dists, 3, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 100.0f, out bool keep2);
-        Assert(!keep2 && idx2 == 1, $"nearest blocked candidate selected (got {idx2})");
+        Assert(MipStreamingMath.ShouldApplyBudgetChange(0f, 4096f, hasAppliedBudget: false), "first write always applies");
+        Assert(!MipStreamingMath.ShouldApplyBudgetChange(4096f, 4159f, hasAppliedBudget: true), "63 MB delta suppressed by deadband");
+        Assert(MipStreamingMath.ShouldApplyBudgetChange(4096f, 4160f, hasAppliedBudget: true), "64 MB delta applies");
+        Assert(MipStreamingMath.ShouldApplyBudgetChange(4096f, 4100f, hasAppliedBudget: true, forceWrite: true), "forceWrite bypasses deadband");
 
-        // No overlap cells (climbed rock ledge): retain active cell up to 12m (144 sqr)
-        int idx3 = PerfectCullingMath.SelectFallbackCellIndex(ReadOnlySpan<float>.Empty, 0, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 121.0f, out bool keep3);
-        Assert(keep3 && idx3 == -1, "active cell retained up to 12m when no overlaps");
-
-        // No overlap cells and active cell too far (> 12m) -> return null (-1, keep=false)
-        int idx4 = PerfectCullingMath.SelectFallbackCellIndex(ReadOnlySpan<float>.Empty, 0, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 200.0f, out bool keep4);
-        Assert(!keep4 && idx4 == -1, "far active cell not retained beyond 12m");
-
-        // All candidates out of 7m (49 sqr) range and no active cell -> return -1
-        float[] farDists = { 60.0f, 80.0f, float.NaN };
-        int idx5 = PerfectCullingMath.SelectFallbackCellIndex(farDists, 3, hasActiveCell: false, insideActiveCell: false, activeCellSqrDist: 0f, out bool keep5);
-        Assert(!keep5 && idx5 == -1, "candidates beyond 7m rejected");
+        // 13. Unity 2022.3 cleared minimumMipmapLevel sentinel == 8 (EF-C4 regression)
+        Assert(MipStreamingMath.IsMinimumMipmapLevelCleared(-1), "-1 treated as cleared");
+        Assert(MipStreamingMath.IsMinimumMipmapLevelCleared(8), "8 sentinel treated as cleared");
+        Assert(MipStreamingMath.IsMinimumMipmapLevelCleared(9), ">= 8 treated as cleared");
+        for (int m = 0; m <= 7; m++)
+            Assert(!MipStreamingMath.IsMinimumMipmapLevelCleared(m), $"mip {m} is active minimumMipmapLevel");
     }
 
     private static float SampleVanillaIncreaseBudget() => 1024f;

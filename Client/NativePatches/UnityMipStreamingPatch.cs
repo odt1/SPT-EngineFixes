@@ -71,6 +71,7 @@ internal static class UnityMipStreamingPatch
         bool want = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FixMipStreaming)
             && Settings.EnableRenderingAndRaidFixes.Value
             && !RuntimeGate.IsFailed(Settings.EnableRenderingAndRaidFixes)
+            && !RuntimeGate.IsUnavailable(Settings.EnableRenderingAndRaidFixes)
             && QualitySettings.streamingMipmapsActive;
 
         if (!_patch.SetEnabled(want, log) && want)

@@ -13,12 +13,20 @@ internal static class MipStreamingMath
     public const float FallbackAutoBudgetMb = 4096f;
     public const float NonStreamingHeadroomMb = 1024f;
     public const float LowHeadroomThresholdMb = 512f;
+    public const float LowHeadroomExitThresholdMb = 704f;
+    public const float BudgetWriteDeadbandMb = 64f;
     public const float MaxVramCeilingFraction = 0.80f;
     public const float MaxDxgiVramCeilingFraction = 0.88f;
     public const float DxgiReserveFraction = 0.12f;
     public const float DxgiMinReserveMb = 768f;
+    public const float UmaDedicatedThresholdMb = 1024f;
+    public const float UmaBudgetMultiplier = 1.5f;
+    public const float UmaDxgiCeilingFraction = 0.85f;
+    public const float UmaSystemRamCapFraction = 0.50f;
     public const float GpuDrivenFullDetailDistM = 60f;
+    public const float GpuDrivenImpostorDistM = 100f;
     public const float GpuDrivenHalfDetailDistM = 180f;
+    public const int UnityClearedMinimumMipSentinel = 8;
 
     public const int MinUploadBufferMb = 16;
     public const int MaxUploadBufferMb = 512;
@@ -55,6 +63,8 @@ internal static class MipStreamingMath
     /// When dxgiLocalBudgetMb &gt; 0 (live WDDM OS budget minus DWM/background apps), caps the ceiling
     /// against both dxgiLocalBudgetMb - max(768 MB, 12%) and 88% of physical VRAM so 6-8 GB GPUs
     /// tighten automatically under external VRAM pressure while avoiding false starvation on clean desktops.
+    /// Detects integrated/UMA adapters (dedicated VRAM &lt;= 1024 MB while WDDM budget &gt; 1.5x) so APUs
+    /// with 512 MB BIOS carve-outs scale from their real WDDM shared budget (capped by system RAM).
     /// Sets isLowHeadroom when nonStreamingMb leaves less than 512 MB inside the final budget.
     /// </summary>
     public static float ComputeMemoryBudgetMb(
@@ -64,6 +74,29 @@ internal static class MipStreamingMath
         float nonStreamingMb,
         float vanillaMapBudgetMb,
         float dxgiLocalBudgetMb,
+        out bool isLowHeadroom)
+    {
+        return ComputeMemoryBudgetMb(
+            gpuVramMb,
+            vramBudgetPercent,
+            explicitBudgetMb,
+            nonStreamingMb,
+            vanillaMapBudgetMb,
+            dxgiLocalBudgetMb,
+            dxgiDedicatedVramMb: 0f,
+            systemRamMb: 0,
+            out isLowHeadroom);
+    }
+
+    public static float ComputeMemoryBudgetMb(
+        int gpuVramMb,
+        int vramBudgetPercent,
+        int explicitBudgetMb,
+        float nonStreamingMb,
+        float vanillaMapBudgetMb,
+        float dxgiLocalBudgetMb,
+        float dxgiDedicatedVramMb,
+        int systemRamMb,
         out bool isLowHeadroom)
     {
         float safeNonStream = float.IsNaN(nonStreamingMb) || float.IsInfinity(nonStreamingMb) || nonStreamingMb < 0f
@@ -85,6 +118,10 @@ internal static class MipStreamingMath
             ? 0f
             : dxgiLocalBudgetMb;
 
+        float safeDedicated = float.IsNaN(dxgiDedicatedVramMb) || float.IsInfinity(dxgiDedicatedVramMb) || dxgiDedicatedVramMb <= 0f
+            ? 0f
+            : dxgiDedicatedVramMb;
+
         if (gpuVramMb <= 0 && safeDxgiBudget <= 0f)
         {
             float fallback = Math.Max(FallbackAutoBudgetMb, safeVanilla);
@@ -95,22 +132,43 @@ internal static class MipStreamingMath
             return fallback;
         }
 
+        // Detect UMA / integrated APUs (e.g. 512 MB BIOS carveout with ~7.2 GB WDDM local budget).
+        // Discrete GPUs always have dxgiLocalBudgetMb <= dedicated VRAM, never > 1.5x.
+        float refDedicatedMb = safeDedicated > 0f ? safeDedicated : (gpuVramMb > 0 ? gpuVramMb : 0f);
+        bool isUma = safeDxgiBudget > 0f
+            && refDedicatedMb > 0f
+            && refDedicatedMb <= UmaDedicatedThresholdMb
+            && safeDxgiBudget > Math.Max(refDedicatedMb, UmaDedicatedThresholdMb) * UmaBudgetMultiplier;
+
         float pct = Clamp(vramBudgetPercent, 25, 80) / 100f;
         float ceiling;
-        if (safeDxgiBudget > 0f)
+        float baseVram;
+        if (isUma)
+        {
+            float reserve = Math.Max(DxgiMinReserveMb, safeDxgiBudget * DxgiReserveFraction);
+            float dxgiSafeCeiling = Math.Max(
+                MinBudgetMb,
+                Math.Min(safeDxgiBudget - reserve, safeDxgiBudget * UmaDxgiCeilingFraction));
+            ceiling = systemRamMb > 0
+                ? Math.Min(dxgiSafeCeiling, Math.Max(MinBudgetMb, systemRamMb * UmaSystemRamCapFraction))
+                : dxgiSafeCeiling;
+            baseVram = safeDxgiBudget;
+        }
+        else if (safeDxgiBudget > 0f)
         {
             float reserve = Math.Max(DxgiMinReserveMb, safeDxgiBudget * DxgiReserveFraction);
             float dxgiSafeCeiling = Math.Max(MinBudgetMb, safeDxgiBudget - reserve);
             ceiling = gpuVramMb > 0
                 ? Math.Min(Math.Max(MinBudgetMb, gpuVramMb * MaxDxgiVramCeilingFraction), dxgiSafeCeiling)
                 : dxgiSafeCeiling;
+            baseVram = gpuVramMb > 0 ? gpuVramMb : safeDxgiBudget;
         }
         else
         {
             ceiling = Math.Max(MinBudgetMb, gpuVramMb * MaxVramCeilingFraction);
+            baseVram = gpuVramMb;
         }
 
-        float baseVram = gpuVramMb > 0 ? gpuVramMb : safeDxgiBudget;
         float target = baseVram * pct;
 
         // Never drop below the map's own authored budget (up to the safe VRAM ceiling).
@@ -135,9 +193,51 @@ internal static class MipStreamingMath
     }
 
     /// <summary>
-    /// Computes the target requestedMipmapLevel for streaming Texture2Ds driven exclusively by custom
+    /// Schmitt-trigger hysteresis for low-headroom classification (enter below 512 MB, exit at &gt;= 704 MB)
+    /// so borderline VRAM pressure never oscillates GPU-driven mip levels at 1 Hz.
+    /// </summary>
+    public static bool ComputeLowHeadroomState(float headroomMb, float nonStreamingMb, bool priorLowHeadroom)
+    {
+        if (nonStreamingMb <= 0f || float.IsNaN(headroomMb) || float.IsInfinity(headroomMb))
+            return false;
+
+        return priorLowHeadroom
+            ? headroomMb < LowHeadroomExitThresholdMb
+            : headroomMb < LowHeadroomThresholdMb;
+    }
+
+    /// <summary>
+    /// Deadband gate (&gt;= 64 MB) before writing QualitySettings.streamingMipmapsMemoryBudget on 1 Hz ticks,
+    /// preventing Unity QualitySettings dirtying and WDDM eviction/upload oscillation loops.
+    /// </summary>
+    public static bool ShouldApplyBudgetChange(
+        float currentAppliedMb,
+        float targetMb,
+        bool hasAppliedBudget,
+        bool forceWrite = false)
+    {
+        if (forceWrite || !hasAppliedBudget)
+            return true;
+
+        return Math.Abs(targetMb - currentAppliedMb) >= BudgetWriteDeadbandMb;
+    }
+
+    /// <summary>
+    /// Unity 2022.3 stores 8 (not -1) as the cleared sentinel for Texture2D.minimumMipmapLevel
+    /// (verified in UnityPlayer.dll TextureStreamingData::AddTexture 0x670590 &amp; ClearMinimumMipmapLevel 0x0E0E40).
+    /// </summary>
+    public static bool IsMinimumMipmapLevelCleared(int minimumMipmapLevel)
+    {
+        return minimumMipmapLevel < 0 || minimumMipmapLevel >= UnityClearedMinimumMipSentinel;
+    }
+
+    /// <summary>
+    /// Computes the target minimumMipmapLevel floor for streaming Texture2Ds driven by custom
     /// GPU-driven draw paths (GPUInstancer, WindowsManager, Impostors) that bypass Unity's Renderer
-    /// registration and otherwise drop permanently to streamingMipmapsMaxLevelReduction.
+    /// registration. Using minimumMipmapLevel (while keeping requestedMipmapLevel == -1) allows
+    /// TextureStreamingCombineDesiredMipLevels to compute min(calculatedMip, minimumMipmapLevel),
+    /// so shared standard MeshRenderers close to the camera always stay sharp at Mip 0 while
+    /// blind GPU-driven textures sharpen cleanly and still respect Unity's VRAM budget reduction.
     /// </summary>
     public static int ComputeGpuDrivenTargetMip(
         int textureQuality,

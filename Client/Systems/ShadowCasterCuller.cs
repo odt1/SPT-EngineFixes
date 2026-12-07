@@ -1775,7 +1775,7 @@ internal static class ShadowCasterCuller
                 {
                     RenderTexture[]? prevRts = GateFields.DepthRts(__instance);
                     int prevIdx = GateFields.ActiveRender(__instance);
-                    if (prevRts == null || prevRts.Length == 0 || (uint)prevIdx >= (uint)prevRts.Length
+                    if (prevRts == null || prevRts.Length < 2 || (uint)prevIdx >= (uint)prevRts.Length
                         || !IsUnityAlive(prevRts[prevIdx])
                         || prevRts[prevIdx].width != __instance.ShadowPixelsSize
                         || prevRts[prevIdx].height != __instance.ShadowPixelsSize)

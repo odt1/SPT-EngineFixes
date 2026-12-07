@@ -37,8 +37,6 @@ internal static class Settings
     public static ConfigEntry<bool> PauseIdleDistantShadows = null!;
     public static ConfigEntry<float> DistantShadowMoveMeters = null!;
     public static ConfigEntry<float> DistantShadowSunDeg = null!;
-    public static ConfigEntry<bool> FixPerfectCullingHoles = null!;
-    public static ConfigEntry<float> MinScreenSwitcherLodBias = null!;
 
     // Section 3: Graphics, Textures, and Raid Fixes
     public static ConfigEntry<bool> EnableRenderingAndRaidFixes = null!;
@@ -274,21 +272,6 @@ internal static class Settings
             + "Safety: High. Default: 2.0 deg. Recommended: Leave at 2.0 deg.",
             40, new AcceptableValueRange<float>(0.1f, 5.0f));
 
-        FixPerfectCullingHoles = BindAdvanced(config, SectionCulling,
-            "Fix culling holes and early distant building swaps", true,
-            "Fixes two vanilla visibility-culling glitches on maps like Shoreline and Reserve: keeps the camera's active culling cell from dropping to null when leaning against rock/bunker edges (widening the cell search slightly and keeping the nearest valid cell), and applies Minimum building proxy switch LOD distance below.\n"
-            + "Impact: Visuals (prevents sudden disappearing map sections near rocks and buildings at Object LOD 2.0 with negligible CPU cost).\n"
-            + "Safety: High (live-switchable, preserves vanilla culling performance). Default: ON. Recommended: Keep ON.",
-            35);
-
-        MinScreenSwitcherLodBias = BindAdvanced(config, SectionCulling,
-            "Minimum building proxy switch LOD distance (0 for vanilla)", 2.5f,
-            "Keeps PerfectCulling's distant-building detail-to-proxy switch at least at this Object LOD value without raising global Object LOD quality for trees, grass, and small props. Set to 0 to match your graphics menu Object LOD slider.\n"
-            + "Why it was patched: On maps like Reserve, setting Object LOD to 2.0 can swap buildings early to missing or broken low-detail proxies, which players worked around by raising Object LOD to 2.5 at a global FPS cost.\n"
-            + "Impact: Visuals (eliminates premature building disappearances at Object LOD 2.0 without global LOD overhead).\n"
-            + "Safety: High (live-switchable; only active when Fix culling holes is ON). Default: 2.5. Recommended: Leave at 2.5.",
-            34, new AcceptableValueRange<float>(0f, 4.0f));
-
         // =====================================================================
         // Section 3: Graphics, Textures, and Raid Fixes
         // =====================================================================
@@ -343,7 +326,7 @@ internal static class Settings
         MipStreamingVramBudgetPercent = BindAdvanced(config, SectionRendering,
             "MipStreaming GPU memory share (percent)", 55,
             "Sets what percentage of your GPU's VRAM is reserved for textures when Manual GPU memory budget is 0 (auto). Vanilla used tiny hardcoded map limits (1024-3850 MB) that starved modern GPUs.\n"
-            + "What to know: EngineFixes automatically keeps this above textures that cannot stream (such as effects and UI) plus 1 GB of headroom (capped at 80% VRAM) so textures never turn blurry while still leaving room for screen buffers, shadows, DLSS, and Windows.\n"
+            + "What to know: EngineFixes automatically keeps this above textures that cannot stream (such as effects and UI) plus 1 GB of headroom, capped safely from live Windows DXGI VRAM budget (up to 88% of physical VRAM, 80% fallback, with shared-memory support on integrated GPUs) so textures stay crisp while leaving room for screen buffers, shadows, DLSS, and Windows.\n"
             + "Impact: VRAM vs texture sharpness.\n"
             + "Safety: High. Default: 55% (~8.8 GB on a 16 GB GPU, ~4.5 GB on an 8 GB GPU). Recommended: Leave at 55%.",
             63, new AcceptableValueRange<int>(25, 80));
@@ -423,7 +406,7 @@ internal static class Settings
             "Changes how the main raid camera orders solid objects before drawing: instead of sorting strictly front-to-back (vanilla), Unity groups objects that share the same material/shader together.\n"
             + "Impact: CPU (reduces render-state switching overhead on the main and rendering threads). On very old or heavily GPU-bottlenecked cards, front-to-back sorting can occasionally be slightly faster because drawing near objects first lets the GPU skip hidden pixels behind them.\n"
             + "Safety: Lossless (identical visuals). Default: ON. Recommended: Keep ON on modern GPUs.",
-            55);
+            52);
 
         DisableOtherMuzzleShadows = BindAdvanced(config, SectionRendering,
             "Disable shadows on other characters muzzle flashes", true,

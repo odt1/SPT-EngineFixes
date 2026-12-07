@@ -237,6 +237,8 @@ internal static class RaidFixes
         if (__instance == null || !RuntimeGate.InRaid || RuntimeGate.InHideout || !IsMenuVideoPauseEnabled())
             return;
 
+        // Note: if a VideoPlayer inside the newly initialized root is still asynchronously preparing
+        // at Init() return time, PauseMenuVideos() in Tick() catches and pauses it once prepared.
         try
         {
             PauseVideoRootPlayers(__instance);
@@ -254,7 +256,9 @@ internal static class RaidFixes
         if (!Settings.EnableRenderingAndRaidFixes.Value || !Settings.PauseHiddenMenuVideos.Value)
             return false;
         return !RuntimeGate.IsFailed(Settings.EnableRenderingAndRaidFixes)
-            && !RuntimeGate.IsFailed(Settings.PauseHiddenMenuVideos);
+            && !RuntimeGate.IsUnavailable(Settings.EnableRenderingAndRaidFixes)
+            && !RuntimeGate.IsFailed(Settings.PauseHiddenMenuVideos)
+            && !RuntimeGate.IsUnavailable(Settings.PauseHiddenMenuVideos);
     }
 
     private static void PauseMenuVideos()

@@ -106,7 +106,6 @@ public sealed class Plugin : BaseUnityPlugin
             if (!isHeadless)
             {
                 StaticLodCuller.Init(_harmony, Logger);
-                PerfectCullingFixes.Init(_harmony, Logger);
             }
             CullingManagerOpt.Init(_harmony, Logger);
             if (!isHeadless)
@@ -181,7 +180,6 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(CullingManagerOpt.Shutdown);
         if (!RuntimeGate.IsHeadless)
         {
-            SafeCleanup(PerfectCullingFixes.Shutdown);
             SafeCleanup(StaticLodCuller.Shutdown);
             SafeCleanup(CullerBuildCache.Clear);
             SafeCleanup(CameraCullTracker.ResetGlobalSuspend);
@@ -272,7 +270,6 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
         RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseIdleDistantShadows, reason);
-        RuntimeGate.MarkUnavailable(Settings.FixPerfectCullingHoles, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseHiddenMenuVideos, reason);
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
@@ -330,7 +327,7 @@ public sealed class Plugin : BaseUnityPlugin
         try
         {
             // HideoutGame never invokes GameWorld.OnGameStarted(); latch InHideout immediately at Awake.
-            if (__instance is HideoutGameWorld || __instance is NarrateGameWorld)
+            if (__instance != null && (__instance is HideoutGameWorld || __instance is NarrateGameWorld))
             {
                 bool wasInRaid = RuntimeGate.InRaid;
                 RuntimeGate.SetSceneState(inRaid: false, inHideout: true);
@@ -349,6 +346,9 @@ public sealed class Plugin : BaseUnityPlugin
     {
         try
         {
+            if (__instance == null)
+                return;
+
             bool wasInRaid = RuntimeGate.InRaid;
             bool isHideout = __instance is HideoutGameWorld || __instance is NarrateGameWorld;
             bool isRaid = !isHideout;
@@ -356,6 +356,8 @@ public sealed class Plugin : BaseUnityPlugin
 
             if (isRaid)
             {
+                if (wasInRaid)
+                    NotifyRaidEnd();
                 NotifyRaidStart();
             }
             else if (wasInRaid)
@@ -404,7 +406,6 @@ public sealed class Plugin : BaseUnityPlugin
             CameraCullTracker.ResetGlobalSuspend();
             LodGroupNative.ClearAllForcedBits();
             StaticLodCuller.OnRaidStart();
-            PerfectCullingFixes.OnRaidStart();
             ShadowCasterCuller.OnRaidStart();
         }
         RaidFixes.OnRaidStart();
@@ -422,7 +423,6 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
         {
             StaticLodCuller.OnRaidEnd();
-            PerfectCullingFixes.OnRaidEnd();
             LodGroupNative.ClearAllForcedBits();
             CameraCullTracker.ResetGlobalSuspend();
         }
@@ -474,7 +474,6 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
         {
             StaticLodCuller.Apply(RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull));
-            PerfectCullingFixes.Apply();
         }
         CullingManagerOpt.Apply();
         if (!RuntimeGate.IsHeadless)
@@ -501,8 +500,9 @@ public sealed class Plugin : BaseUnityPlugin
             return;
 
         // Reconcile Hideout and raid-exit state defensively against Singleton<GameWorld>.
+        // Always guard Unity fake-null via `world != null` before C# `is` pattern checks.
         GameWorld? world = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        if (world is HideoutGameWorld || world is NarrateGameWorld)
+        if (world != null && (world is HideoutGameWorld || world is NarrateGameWorld))
         {
             if (!RuntimeGate.InHideout || RuntimeGate.InRaid)
             {
@@ -515,7 +515,9 @@ public sealed class Plugin : BaseUnityPlugin
         }
         else if (world != null)
         {
-            if (!_gameStartedHooked && !RuntimeGate.InRaid)
+            // When OnGameStarted could not be hooked, wait until MainPlayer exists (post-map-load)
+            // rather than firing NotifyRaidStart prematurely during initial scene loading.
+            if (!_gameStartedHooked && !RuntimeGate.InRaid && world.MainPlayer != null)
             {
                 RuntimeGate.SetSceneState(inRaid: true, inHideout: false);
                 NotifyRaidStart();
@@ -606,7 +608,6 @@ public sealed class Plugin : BaseUnityPlugin
             CullingManagerOpt.Shutdown();
             if (!RuntimeGate.IsHeadless)
             {
-                PerfectCullingFixes.Shutdown();
                 StaticLodCuller.Shutdown();
                 CullerBuildCache.Clear();
                 CameraCullTracker.ResetGlobalSuspend();

@@ -404,7 +404,9 @@ internal static class RaidGcController
         if (!_inventoryCycleInProgress || !_inInventoryScreen)
             return;
 
-        if (!Settings.CoordinateInventoryGc.Value || RuntimeGate.IsFailed(Settings.CoordinateInventoryGc))
+        if (!Settings.CoordinateInventoryGc.Value
+            || RuntimeGate.IsFailed(Settings.CoordinateInventoryGc)
+            || RuntimeGate.IsUnavailable(Settings.CoordinateInventoryGc))
         {
             _inInventoryScreen = false;
             return;
@@ -541,7 +543,8 @@ internal static class RaidGcController
             || RuntimeGate.InHideout
             || !RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc)
             || !Settings.CoordinateInventoryGc.Value
-            || RuntimeGate.IsFailed(Settings.CoordinateInventoryGc))
+            || RuntimeGate.IsFailed(Settings.CoordinateInventoryGc)
+            || RuntimeGate.IsUnavailable(Settings.CoordinateInventoryGc))
         {
             _inInventoryScreen = false;
             return true;
@@ -567,6 +570,7 @@ internal static class RaidGcController
             {
                 _lastGcCount = gcBefore;
                 _invBaselineBytes = usedBytes;
+                _raidBaselineBytes = usedBytes;
                 _inventoryCycleInProgress = false;
             }
             else if (_invBaselineBytes <= 0L || usedBytes < _invBaselineBytes)

@@ -162,6 +162,8 @@ internal static class MenuUiOpt
     [ThreadStatic] private static int _tlsDefaultConvertersCount;
     [ThreadStatic] private static JsonSerializer? _tlsEftSerializer;
     [ThreadStatic] private static int _tlsEftConvertersCount;
+    [ThreadStatic] private static JsonSerializerSettings? _tlsEftSettingsRef;
+    [ThreadStatic] private static int _tlsEftSettingsConvertersCount;
 
     // 3. FastWishlistEvents
     private const int SlotAdd = 0;
@@ -541,8 +543,6 @@ internal static class MenuUiOpt
         catch (Exception ex)
         {
             _setMongoIdFields = null;
-        _jsonSerRefResolver = null;
-        _jsonSerConverters = null;
             _log?.LogWarning($"[MenuUiOpt] FastMongoIdParse skipped: {ex.Message}");
         }
     }
@@ -844,6 +844,8 @@ internal static class MenuUiOpt
         }
         catch (Exception ex)
         {
+            _jsonSerRefResolver = null;
+            _jsonSerConverters = null;
             _log?.LogWarning($"[MenuUiOpt] FastItemDeserializer skipped: {ex.Message}");
         }
     }
@@ -945,6 +947,8 @@ internal static class MenuUiOpt
     private static JsonSerializer BorrowEftSerializer(out int expectedConvertersCount)
     {
         var curDefault = JsonConvert.DefaultSettings;
+        var eftSettings = EftJsonConverters.SerializerSettings;
+        var eftSettingsConvCount = eftSettings?.Converters?.Count ?? 0;
         if (!ReferenceEquals(_tlsDefaultSettings, curDefault))
         {
             _tlsDefaultSettings = curDefault;
@@ -952,6 +956,16 @@ internal static class MenuUiOpt
             _tlsDefaultConvertersCount = 0;
             _tlsEftSerializer = null;
             _tlsEftConvertersCount = 0;
+            _tlsEftSettingsRef = null;
+            _tlsEftSettingsConvertersCount = 0;
+        }
+        else if (!ReferenceEquals(_tlsEftSettingsRef, eftSettings)
+            || _tlsEftSettingsConvertersCount != eftSettingsConvCount)
+        {
+            _tlsEftSerializer = null;
+            _tlsEftConvertersCount = 0;
+            _tlsEftSettingsRef = eftSettings;
+            _tlsEftSettingsConvertersCount = eftSettingsConvCount;
         }
 
         var ser = _tlsEftSerializer;
@@ -962,16 +976,22 @@ internal static class MenuUiOpt
             return ser;
         }
 
-        ser = JsonSerializer.CreateDefault(EftJsonConverters.SerializerSettings);
+        _tlsEftSettingsRef = eftSettings;
+        _tlsEftSettingsConvertersCount = eftSettingsConvCount;
+        ser = JsonSerializer.CreateDefault(eftSettings);
         expectedConvertersCount = GetSerializerConvertersCount(ser);
         return ser;
     }
 
     private static void ReturnEftSerializer(JsonSerializer ser, int expectedConvertersCount, bool faulted)
     {
+        var eftSettings = EftJsonConverters.SerializerSettings;
+        var eftSettingsConvCount = eftSettings?.Converters?.Count ?? 0;
         if (!faulted
             && _tlsEftSerializer == null
             && ReferenceEquals(_tlsDefaultSettings, JsonConvert.DefaultSettings)
+            && ReferenceEquals(_tlsEftSettingsRef, eftSettings)
+            && _tlsEftSettingsConvertersCount == eftSettingsConvCount
             && CanReuseSerializer(ser, expectedConvertersCount))
         {
             _tlsEftSerializer = ser;
@@ -2630,16 +2650,6 @@ internal static class MenuUiOpt
         }
     }
 
-    private static void SealAndClearAll<TDelegate>(List<(IEventHub<TDelegate> Hub, TDelegate[]? Snap)>? sealedHubs)
-        where TDelegate : Delegate
-    {
-        if (sealedHubs == null) return;
-        for (var i = 0; i < sealedHubs.Count; i++)
-        {
-            sealedHubs[i].Hub.List.SealAndClear();
-        }
-    }
-
     private static bool TryGetOrSealHub<TDelegate>(
         IEventHub<TDelegate> embeddedHub,
         ref List<(IEventHub<TDelegate> Hub, TDelegate[]? Snap)>? sealedHubs,
@@ -2766,7 +2776,8 @@ internal static class MenuUiOpt
                 if (ReferenceEquals(Interlocked.CompareExchange(ref backing, hub.Bridge, cur), cur))
                 {
                     committed = true;
-                    SealAndClearAll(sealedHubs);
+                    // Leave detached hubs permanently sealed with their frozen snapshot intact until GC
+                    // so any in-flight or re-entrant multicast invocation still dispatches every subscriber.
                     promoted = true;
                     Interlocked.Increment(ref UiBindableEventOps);
                     return false;
@@ -2826,6 +2837,107 @@ internal static class MenuUiOpt
                 return false;
             }
 
+            bool hasAnyHub = false;
+            for (var i = 0; i < list.Length; i++)
+            {
+                if (list[i].Target is IEventHub<TDelegate> h && ReferenceEquals(list[i], h.Bridge))
+                {
+                    hasAnyHub = true;
+                    break;
+                }
+            }
+
+            if (!hasAnyHub)
+            {
+                return true;
+            }
+
+            // If `value` itself is multicast on a mixed list, a contiguous subsequence could span a
+            // hub/vanilla boundary: seal embedded hubs, flatten in exact order, apply Delegate.Remove,
+            // and CAS atomically against `cur`.
+            var valueList = MulticastDelegateHelper.GetMulticastListOrNull(value);
+            if (valueList != null)
+            {
+                List<(IEventHub<TDelegate> Hub, TDelegate[]? Snap)>? sealedHubs = null;
+                bool multiCommitted = false;
+                try
+                {
+                    var snapsPerSlot = new TDelegate[]?[list.Length];
+                    var flatLen = 0;
+                    bool sealFailed = false;
+                    for (var i = 0; i < list.Length; i++)
+                    {
+                        var entry = list[i];
+                        if (entry.Target is IEventHub<TDelegate> h && ReferenceEquals(entry, h.Bridge))
+                        {
+                            if (!TryGetOrSealHub(h, ref sealedHubs, out var snap))
+                            {
+                                sealFailed = true;
+                                break;
+                            }
+                            snapsPerSlot[i] = snap;
+                            if (snap != null) flatLen += snap.Length;
+                        }
+                        else
+                        {
+                            flatLen++;
+                        }
+                    }
+
+                    if (sealFailed)
+                    {
+                        UnsealAll(sealedHubs);
+                        sealedHubs = null;
+                        Thread.Yield();
+                        continue;
+                    }
+
+                    TDelegate? flattened = null;
+                    if (flatLen > 0)
+                    {
+                        var flat = new Delegate[flatLen];
+                        var dst = 0;
+                        for (var i = 0; i < list.Length; i++)
+                        {
+                            var entry = list[i];
+                            if (entry.Target is IEventHub<TDelegate> h && ReferenceEquals(entry, h.Bridge))
+                            {
+                                var snap = snapsPerSlot[i];
+                                if (snap != null)
+                                {
+                                    for (var j = 0; j < snap.Length; j++)
+                                        flat[dst++] = snap[j];
+                                }
+                            }
+                            else
+                            {
+                                flat[dst++] = entry;
+                            }
+                        }
+                        flattened = (TDelegate?)Delegate.Combine(flat);
+                    }
+
+                    TDelegate? afterRemove = flattened != null ? (TDelegate?)Delegate.Remove(flattened, value) : null;
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref backing, afterRemove!, cur), cur))
+                    {
+                        multiCommitted = true;
+                        Interlocked.Increment(ref UiBindableEventOps);
+                        return false;
+                    }
+                }
+                finally
+                {
+                    if (!multiCommitted)
+                    {
+                        UnsealAll(sealedHubs);
+                    }
+                }
+
+                continue;
+            }
+
+            // Single-cast removal on a mixed multicast list: walk back-to-front (LIFO).
+            // Never delegate back to vanilla Delegate.Remove here (TOCTOU race with concurrent flattening).
             bool retry = false;
             for (var i = list.Length - 1; i >= 0; i--)
             {
@@ -2845,8 +2957,20 @@ internal static class MenuUiOpt
                 }
                 else if (entry.Equals(value))
                 {
-                    // A vanilla subscriber registered after the hub matches -> let vanilla remove it.
-                    return true;
+                    var remaining = new Delegate[list.Length - 1];
+                    var dst = 0;
+                    for (var j = 0; j < list.Length; j++)
+                    {
+                        if (j != i) remaining[dst++] = list[j];
+                    }
+                    TDelegate? rebuilt = remaining.Length > 0 ? (TDelegate?)Delegate.Combine(remaining) : null;
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref backing, rebuilt!, cur), cur))
+                    {
+                        Interlocked.Increment(ref UiBindableEventOps);
+                        return false;
+                    }
+                    retry = true;
+                    break;
                 }
             }
 
@@ -2856,7 +2980,7 @@ internal static class MenuUiOpt
                 continue;
             }
 
-            return true;
+            return false;
         }
     }
 
@@ -2882,7 +3006,7 @@ internal static class MenuUiOpt
                     if (ReferenceEquals(Interlocked.CompareExchange(ref backing, combined!, cur), cur))
                     {
                         committed = true;
-                        singleHub.List.SealAndClear();
+                        // Leave singleHub permanently sealed with its frozen snapshot intact until GC.
                         return;
                     }
                 }
@@ -2972,7 +3096,7 @@ internal static class MenuUiOpt
                 if (ReferenceEquals(Interlocked.CompareExchange(ref backing, rebuilt!, cur), cur))
                 {
                     mixedCommitted = true;
-                    SealAndClearAll(sealedHubs);
+                    // Leave detached hubs permanently sealed with their frozen snapshots intact until GC.
                     return;
                 }
             }
