@@ -240,7 +240,10 @@ internal static class MonoRuntimePatches
                         NativePatchEngine.WriteUInt64(cave, offset, unchecked((ulong)(moduleBase.ToInt64() + slotRva)));
                     }
 
-                    IntPtr caveAddr = NativePatchEngine.AllocateNearCave($"{Name}.SlowCave", target, cave);
+                    // All three Mono slow caves are entered via indirect 64-bit jmp [rip+disp] and use
+                    // 64-bit absolute literal pools internally (zero rel32 targets), so allocating in
+                    // unrestricted 64-bit VA avoids low-4 GB contention (e.g. FIKA Headless / Wine ASLR).
+                    IntPtr caveAddr = NativePatchEngine.AllocateCave($"{Name}.SlowCave", cave);
                     if (caveAddr == IntPtr.Zero)
                     {
                         log.LogError($"[MonoRuntimePatches] Failed to allocate slow cave for '{Name}'; skipping.");

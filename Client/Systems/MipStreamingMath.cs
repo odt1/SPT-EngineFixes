@@ -19,18 +19,21 @@ internal static class MipStreamingMath
     public const float MaxDxgiVramCeilingFraction = 0.88f;
     public const float DxgiReserveFraction = 0.12f;
     public const float DxgiMinReserveMb = 768f;
+    public const float DxgiMinSaneFraction = 0.20f;
+    public const int DxgiSanityMinVramMb = 4096;
     public const float UmaDedicatedThresholdMb = 4096f;
     public const float UmaMinBudgetAnchorMb = 1024f;
-    public const float UmaBudgetMultiplier = 1.5f;
+    public const float UmaBudgetMultiplier = 1.25f;
     public const float UmaDxgiCeilingFraction = 0.85f;
     public const float UmaSystemRamCapFraction = 0.50f;
+    public const float WineUnifiedRamFraction = 0.65f;
     public const float GpuDrivenFullDetailDistM = 60f;
     public const float GpuDrivenImpostorDistM = 100f;
     public const float GpuDrivenHalfDetailDistM = 180f;
     public const int UnityClearedMinimumMipSentinel = 8;
 
     public const int MinUploadBufferMb = 16;
-    public const int MaxUploadBufferMb = 512;
+    public const int MaxUploadBufferMb = 256;
     public const int AutoUploadBufferFallbackMb = 64;
     public const int MinMaxFileIoRequests = 256;
     public const int MaxMaxFileIoRequests = 4096;
@@ -100,6 +103,35 @@ internal static class MipStreamingMath
         int systemRamMb,
         out bool isLowHeadroom)
     {
+        return ComputeMemoryBudgetMb(
+            gpuVramMb,
+            vramBudgetPercent,
+            explicitBudgetMb,
+            nonStreamingMb,
+            vanillaMapBudgetMb,
+            dxgiLocalBudgetMb,
+            dxgiDedicatedVramMb,
+            systemRamMb,
+            isWine: false,
+            out isLowHeadroom,
+            out _);
+    }
+
+    public static float ComputeMemoryBudgetMb(
+        int gpuVramMb,
+        int vramBudgetPercent,
+        int explicitBudgetMb,
+        float nonStreamingMb,
+        float vanillaMapBudgetMb,
+        float dxgiLocalBudgetMb,
+        float dxgiDedicatedVramMb,
+        int systemRamMb,
+        bool isWine,
+        out bool isLowHeadroom,
+        out bool dxgiBudgetRejected)
+    {
+        dxgiBudgetRejected = false;
+
         float safeNonStream = float.IsNaN(nonStreamingMb) || float.IsInfinity(nonStreamingMb) || nonStreamingMb < 0f
             ? 0f
             : nonStreamingMb;
@@ -133,13 +165,29 @@ internal static class MipStreamingMath
             return fallback;
         }
 
-        // Detect UMA / integrated APUs (512 MB - 4 GB BIOS carveouts with a larger WDDM shared budget).
-        // Discrete GPUs always have dxgiLocalBudgetMb <= dedicated VRAM, never > 1.5x.
+        // Detect UMA / integrated APUs:
+        // 1. Windows WDDM carveouts (512 MB - 4 GB dedicated VRAM with WDDM local budget > 1.25x).
+        //    Discrete WDDM GPUs never report local budget above dedicated VRAM.
+        // 2. Linux / Wine / Proton DXVK RADV APUs (e.g. Steam Deck), which expose unified
+        //    DEVICE_LOCAL RAM (~12-14 GB on 16 GB handhelds) directly as DedicatedVideoMemory.
         float refDedicatedMb = safeDedicated > 0f ? safeDedicated : (gpuVramMb > 0 ? gpuVramMb : 0f);
         bool isUma = safeDxgiBudget > 0f
             && refDedicatedMb > 0f
             && refDedicatedMb <= UmaDedicatedThresholdMb
             && safeDxgiBudget > Math.Max(refDedicatedMb, UmaMinBudgetAnchorMb) * UmaBudgetMultiplier;
+        bool isWineUnified = !isUma
+            && isWine
+            && systemRamMb > 0
+            && refDedicatedMb >= systemRamMb * WineUnifiedRamFraction;
+
+        // Sanity guard against broken WDDM/DXVK wrappers reporting an implausibly tiny Budget
+        // (e.g. <20% of physical VRAM on a >=4 GB discrete GPU), which would crush textures blurry.
+        if (!isUma && !isWineUnified && gpuVramMb >= DxgiSanityMinVramMb
+            && safeDxgiBudget > 0f && safeDxgiBudget < gpuVramMb * DxgiMinSaneFraction)
+        {
+            safeDxgiBudget = 0f;
+            dxgiBudgetRejected = true;
+        }
 
         float pct = Clamp(vramBudgetPercent, 25, 80) / 100f;
         float ceiling;
@@ -154,6 +202,25 @@ internal static class MipStreamingMath
                 ? Math.Min(dxgiSafeCeiling, Math.Max(MinBudgetMb, systemRamMb * UmaSystemRamCapFraction))
                 : dxgiSafeCeiling;
             baseVram = safeDxgiBudget;
+        }
+        else if (isWineUnified)
+        {
+            float ramCeiling = Math.Max(MinBudgetMb, systemRamMb * UmaSystemRamCapFraction);
+            if (safeDxgiBudget > 0f)
+            {
+                float reserve = Math.Max(DxgiMinReserveMb, safeDxgiBudget * DxgiReserveFraction);
+                float dxgiSafeCeiling = Math.Max(
+                    MinBudgetMb,
+                    Math.Min(safeDxgiBudget - reserve, safeDxgiBudget * UmaDxgiCeilingFraction));
+                ceiling = Math.Min(dxgiSafeCeiling, ramCeiling);
+                baseVram = Math.Min(safeDxgiBudget, systemRamMb);
+            }
+            else
+            {
+                float vramCeiling = Math.Max(MinBudgetMb, refDedicatedMb * MaxVramCeilingFraction);
+                ceiling = Math.Min(vramCeiling, ramCeiling);
+                baseVram = Math.Min(refDedicatedMb, systemRamMb);
+            }
         }
         else if (safeDxgiBudget > 0f)
         {

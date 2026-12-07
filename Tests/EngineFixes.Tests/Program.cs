@@ -2397,7 +2397,8 @@ internal static class Program
         Assert(MipStreamingMath.ComputeUploadBufferMb(0, 0) == MipStreamingMath.AutoUploadBufferFallbackMb, "unknown RAM fallback -> 64 MB");
         Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 32) == 32, "explicit 32 MB overrides 64 GB auto");
         Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 4) == MipStreamingMath.MinUploadBufferMb, "explicit min clamp -> 16 MB");
-        Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 9999) == MipStreamingMath.MaxUploadBufferMb, "explicit max clamp -> 512 MB");
+        Assert(MipStreamingMath.ComputeUploadBufferMb(65280, 9999) == MipStreamingMath.MaxUploadBufferMb, "explicit max clamp -> 256 MB");
+        Assert(MipStreamingMath.MaxUploadBufferMb == 256, "upload buffer cap stays <= 256 MB so 2x scene-load boost fits Unity 512 MB limit");
 
         Assert(MipStreamingMath.ComputeMaxFileIoRequests(0) == MipStreamingMath.AutoMaxFileIoRequests, "auto IO -> 1024");
         Assert(MipStreamingMath.ComputeMaxFileIoRequests(-10) == MipStreamingMath.AutoMaxFileIoRequests, "neg IO -> 1024");
@@ -2488,7 +2489,7 @@ internal static class Program
             out bool lowUma2g);
         Assert(Math.Abs(bUma2g - (7200f * 0.55f)) < 1e-2f && !lowUma2g, $"UMA 2GB carveout / 7.2GB DXGI -> 3960 MB (got {bUma2g}, low={lowUma2g})");
 
-        // 4 GB handheld/APU carveout (e.g., ROG Ally) with 12 GB WDDM shared local budget -> UMA (> 4096 * 1.5 = 6144 MB)
+        // 4 GB handheld/APU carveout (e.g., ROG Ally) with 12 GB WDDM shared local budget -> UMA (> 4096 * 1.25 = 5120 MB)
         float bUma4g = MipStreamingMath.ComputeMemoryBudgetMb(
             gpuVramMb: 4096,
             vramBudgetPercent: 55,
@@ -2501,7 +2502,84 @@ internal static class Program
             out bool lowUma4g);
         Assert(Math.Abs(bUma4g - (12000f * 0.55f)) < 1e-2f && !lowUma4g, $"UMA 4GB carveout / 12GB DXGI -> 6600 MB (got {bUma4g}, low={lowUma4g})");
 
-        // Negative boundary: 4 GB discrete GPU (DXGI 3600 <= 6144) stays discrete (3600 - 768 = 2832 MB ceiling)
+        // 16 GB Windows handheld with 4 GB UMA carveout and 5500 MB WDDM budget (> 4096 * 1.25 = 5120 MB) stays in UMA mode
+        float bUma16g4g = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 4096,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 3500f,
+            vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 5500f,
+            dxgiDedicatedVramMb: 4096f,
+            systemRamMb: 16384,
+            out bool lowUma16g4g);
+        Assert(Math.Abs(bUma16g4g - 4524f) < 1e-2f && !lowUma16g4g, $"Windows 16GB handheld 4GB carveout stays UMA (got {bUma16g4g}, low={lowUma16g4g})");
+
+        // 12. Linux / Wine / Proton Steam Deck RADV unified-memory cap (50% system RAM) + discrete bogus DXGI sanity guard
+        float bSteamDeck = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 13000,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 13000f,
+            dxgiDedicatedVramMb: 13000f,
+            systemRamMb: 16384,
+            isWine: true,
+            out bool lowDeck,
+            out bool deckRej);
+        Assert(Math.Abs(bSteamDeck - 8192f) < 1e-2f && !lowDeck && !deckRej,
+            $"Steam Deck RADV/DXVK 16GB unified RAM capped at 50% (8192 MB, got {bSteamDeck})");
+
+        // Windows discrete 16 GB GPU on 16 GB RAM must NOT be misclassified as Wine unified memory
+        float bWinDisc16 = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 16384,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15200f,
+            dxgiDedicatedVramMb: 16384f,
+            systemRamMb: 16384,
+            isWine: false,
+            out bool lowWin16,
+            out bool win16Rej);
+        Assert(bWinDisc16 > 12000f && !lowWin16 && !win16Rej,
+            $"Windows discrete 16GB GPU keeps discrete ceiling (got {bWinDisc16})");
+
+        // Bogus low DXGI budget (<20% of >=4 GB physical VRAM) rejected -> 80% physical VRAM fallback
+        float bBogusDxgi = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 16384,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 1024f,
+            dxgiDedicatedVramMb: 16384f,
+            systemRamMb: 32768,
+            isWine: true,
+            out bool lowBogus,
+            out bool bogusRej);
+        Assert(bogusRej && Math.Abs(bBogusDxgi - (16384f * 0.55f)) < 1e-2f && !lowBogus,
+            $"Bogus 1024 MB DXGI on 16GB GPU rejected cleanly (got {bBogusDxgi}, rej={bogusRej})");
+
+        // Legitimate 8 GB GPU under heavy desktop pressure (2500 MB >= 20% = 1638 MB) is NOT rejected
+        float bTightDxgi = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 8192,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 2000f,
+            vanillaMapBudgetMb: 1024f,
+            dxgiLocalBudgetMb: 2500f,
+            dxgiDedicatedVramMb: 8192f,
+            systemRamMb: 16384,
+            isWine: false,
+            out bool lowTight,
+            out bool tightRej);
+        Assert(!tightRej && Math.Abs(bTightDxgi - (2500f - 768f)) < 1e-2f && lowTight,
+            $"Legitimate tight 2500 MB DXGI on 8GB GPU respected (got {bTightDxgi}, rej={tightRej})");
+
+        // Negative boundary: 4 GB discrete GPU (DXGI 3600 <= 5120) stays discrete (3600 - 768 = 2832 MB ceiling)
         float bDisc4g = MipStreamingMath.ComputeMemoryBudgetMb(
             gpuVramMb: 4096,
             vramBudgetPercent: 55,
@@ -2514,18 +2592,18 @@ internal static class Program
             out bool lowDisc4g);
         Assert(Math.Abs(bDisc4g - (3600f - 768f)) < 1e-2f && lowDisc4g, $"Discrete 4GB GPU stays discrete (got {bDisc4g}, low={lowDisc4g})");
 
-        // Negative boundary: 512 MB carveout with tiny 1500 MB DXGI budget (<= 1024 * 1.5 = 1536) does NOT trigger UMA
+        // Negative boundary: 512 MB carveout with tiny 1200 MB DXGI budget (<= 1024 * 1.25 = 1280) does NOT trigger UMA
         float bTinyNotUma = MipStreamingMath.ComputeMemoryBudgetMb(
             gpuVramMb: 512,
             vramBudgetPercent: 55,
             explicitBudgetMb: 0,
             nonStreamingMb: 0f,
             vanillaMapBudgetMb: 1024f,
-            dxgiLocalBudgetMb: 1500f,
+            dxgiLocalBudgetMb: 1200f,
             dxgiDedicatedVramMb: 512f,
             systemRamMb: 16384,
             out _);
-        Assert(Math.Abs(bTinyNotUma - 512f) < 1e-2f, $"512MB with 1500MB DXGI (<= 1536 anchor) stays non-UMA (got {bTinyNotUma})");
+        Assert(Math.Abs(bTinyNotUma - 512f) < 1e-2f, $"512MB with 1200MB DXGI (<= 1280 anchor) stays non-UMA (got {bTinyNotUma})");
 
         // UMA with huge DXGI budget is still bounded by 50% of system RAM
         float bUmaRamCap = MipStreamingMath.ComputeMemoryBudgetMb(

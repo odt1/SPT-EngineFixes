@@ -91,8 +91,20 @@ internal static class UnityMipStreamingPatch
         _ready = false;
         _loggedActiveCount = 0;
 
-        if (RuntimeGate.IsHeadless || !NativeBridge.Available || !BuildVerifier.UnityPlayerMatched || BuildVerifier.UnityPlayerBase == IntPtr.Zero)
+        if (RuntimeGate.IsHeadless)
             return;
+
+        if (!NativeBridge.Available || !BuildVerifier.UnityPlayerMatched || BuildVerifier.UnityPlayerBase == IntPtr.Zero)
+        {
+            if (Settings.FastUnityMipStreaming != null)
+            {
+                string reason = !NativeBridge.Available
+                    ? "EngineFixesNative.dll unavailable"
+                    : "UnityPlayer.dll build mismatch";
+                RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+            }
+            return;
+        }
 
         long unityBase = BuildVerifier.UnityPlayerBase.ToInt64();
         bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
@@ -142,10 +154,8 @@ internal static class UnityMipStreamingPatch
         if (RuntimeGate.IsHeadless || !_ready)
             return;
 
-        bool want = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FixMipStreaming)
-            && Settings.EnableRenderingAndRaidFixes.Value
-            && !RuntimeGate.IsFailed(Settings.EnableRenderingAndRaidFixes)
-            && !RuntimeGate.IsUnavailable(Settings.EnableRenderingAndRaidFixes)
+        bool want = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastUnityMipStreaming)
+            && RuntimeGate.IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixMipStreaming)
             && QualitySettings.streamingMipmapsActive;
 
         if (_distSqPatch != null && !_distSqPatch.SetEnabled(want, log) && want)

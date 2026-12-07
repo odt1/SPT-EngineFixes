@@ -25,6 +25,7 @@ internal static class Settings
     public static ConfigEntry<bool> FastUnityLightLoops = null!;
     public static ConfigEntry<bool> FastUnityUiPass = null!;
     public static ConfigEntry<bool> FastUnityJobWait = null!;
+    public static ConfigEntry<bool> FastUnityMipStreaming = null!;
     public static ConfigEntry<int> JobWaitSpinUs = null!;
 
     // Section 2: Visibility, Lighting, and Shadows
@@ -45,12 +46,14 @@ internal static class Settings
     public static ConfigEntry<bool> TrimIdleGpuPasses = null!;
     public static ConfigEntry<bool> OptimizeVolumetricLights = null!;
     public static ConfigEntry<bool> FixMipStreaming = null!;
+    public static ConfigEntry<bool> MipStreamingUseDxgiBudget = null!;
     public static ConfigEntry<int> MipStreamingVramBudgetPercent = null!;
     public static ConfigEntry<int> MipStreamingMemoryBudgetMb = null!;
     public static ConfigEntry<int> MipStreamingRenderersPerFrame = null!;
     public static ConfigEntry<int> MipStreamingUploadTimeSliceMs = null!;
     public static ConfigEntry<int> MipStreamingUploadBufferMb = null!;
     public static ConfigEntry<int> MipStreamingMaxIoRequests = null!;
+    public static ConfigEntry<bool> MipStreamingRetainUnusedMips = null!;
     public static ConfigEntry<bool> ProtectFirstPersonWeaponMips = null!;
     public static ConfigEntry<bool> FixGpuDrivenMipStreaming = null!;
     public static ConfigEntry<float> MainCameraMipBiasOffset = null!;
@@ -123,7 +126,7 @@ internal static class Settings
             "Job worker threads (0 for game default)", 0,
             "Sets how many background CPU threads Unity uses for parallel work like visibility checks, lighting, and preparing objects to draw. By default (0), Unity chooses automatically (usually logical threads minus 1, capped internally).\n"
             + "Impact: CPU (affects raid FPS and frame pacing).\n"
-            + "What to know: Too few threads starves background work; too many can cause thread contention on hybrid CPUs or when running bots locally. On 8-core/16-thread CPUs, 6-7 works well, while 0 is already close to optimal on most PCs.\n"
+            + "What to know: Too few threads starves background work; too many can cause contention on dual-CCD X3D CPUs, Intel hybrid P+E CPUs, or when running bots locally. Good starting points if tuning: 6-7 on 8C/16T, 6-8 on 16C dual-CCD X3D (keeps workers on CCD0), or P-cores minus 1-2 (e.g. 6-7) on Intel hybrid CPUs; 0 is already close to optimal on most PCs.\n"
             + "Safety: High (live-switchable). Default: 0 (auto). Recommended: Leave at 0 unless benchmarking your CPU.",
             90, new AcceptableValueRange<int>(0, maxWorkers));
 
@@ -185,18 +188,26 @@ internal static class Settings
 
         FastUnityJobWait = BindAdvanced(config, SectionNative,
             "Cache engine thread wait timer", true,
-            "Every time the main game thread waits briefly for background work to finish, Unity re-reads its boot.config file and parses text from scratch just to look up a wait-time setting that does not exist (burning 4-8% of main CPU thread time).\n"
-            + "What it changes: Reads the wait duration once at startup and caches it.\n"
+            "Every time the main game thread waits briefly for background work to finish, Unity re-reads its boot.config file and parses text from scratch just to look up a wait-time setting that does not exist (burning 4-8% of main CPU thread time), and runs redundant job-queue fences.\n"
+            + "What it changes: Reads the wait duration once at startup, adds CPU pause backoff, skips redundant work-stealing fences on x86-64, and fast-paths empty job lanes.\n"
             + "Impact: CPU (steady FPS boost everywhere in raids).\n"
-            + "Safety: Lossless (keeps Unity's exact wait timing). Default: ON. Recommended: Keep ON.",
+            + "Safety: Lossless on x86-64 (keeps Unity's exact wait timing; turn OFF only if troubleshooting on an ARM64 emulator). Default: ON. Recommended: Keep ON.",
             45);
+
+        FastUnityMipStreaming = BindAdvanced(config, SectionNative,
+            "Speed up texture streaming distance and combine loops", true,
+            "Fixes Unity's native texture-distance overwrite bug (where distant bots stole texture priority from your held weapon) and replaces Unity's slow texture-streaming combine loop with a cache-tiled AVX2/SSE2 kernel.\n"
+            + "What to know: Only active when both this setting and Fix and modernize Texture MipStreaming are ON and MIP Streaming is enabled in game Graphics settings. Toggle OFF to isolate native MipStreaming caves while keeping managed MipStreaming fixes active.\n"
+            + "Impact: CPU (large reduction in background job-worker CPU while MipStreaming is ON) + prevents weapon texture blur under VRAM pressure.\n"
+            + "Safety: Lossless (exact IEEE-754 parity with vanilla). Default: ON. Recommended: Keep ON.",
+            42);
 
         JobWaitSpinUs = BindAdvanced(config, SectionNative,
             "Thread wait spin time in microseconds (negative for default)", -1,
             "Controls how long the main CPU thread stays awake helping finish short background jobs before sleeping. Vanilla Unity default is 500 microseconds (0.5 ms); -1 uses this default and 0 sleeps immediately.\n"
             + "Impact: CPU (frame pacing and rendering wait time).\n"
-            + "What to know: Lower values (0-100) save a tiny bit of idle power on laptops, but testing showed 500 microseconds is faster in raids because the main thread helps finish render jobs instead of waiting for Windows to wake it up.\n"
-            + "Safety: High (live-switchable). Default: -1 (500 microseconds). Recommended: Leave at -1.",
+            + "What to know: Testing showed 500 microseconds is fastest on 6+ core CPUs because the main thread helps finish render jobs instead of waiting for OS wakeups. On 4-core CPUs/laptops running a local SPT server, lowering to 0-50 microseconds can prevent the main thread spin from starving worker threads.\n"
+            + "Safety: High (live-switchable). Default: -1 (500 microseconds). Recommended: Leave at -1 (or 0-50 on 4-core CPUs).",
             40, new AcceptableValueRange<int>(-1, 1000));
 
         // =====================================================================
@@ -243,7 +254,7 @@ internal static class Settings
 
         ShadowProxyMinSize = BindAdvanced(config, SectionCulling,
             "Skip tiny shadow helper meshes below (meters)", 0.5f,
-            "Hides very small static shadow-only helper meshes whose radius is smaller than this size in meters. Vanilla default is 0 (every tiny helper mesh casts a shadow).\n"
+            "Hides very small static shadow-only helper meshes whose largest dimension (bounds size / diameter) is smaller than this value in meters. Vanilla default is 0 (every tiny helper mesh casts a shadow).\n"
             + "Impact: CPU + GPU (cuts extra shadow work from tiny street clutter).\n"
             + "What to know: At 0.5 m, real objects still cast their normal shadows; only tiny invisible shadow-only helper boxes are skipped. Set to 0 if you want 100% vanilla shadow accuracy on small clutter.\n"
             + "Safety: High (tiny visual trade-off on small clutter shadows). Default: 0.5 m. Recommended: 0.5 m (or 0 for purists).",
@@ -323,21 +334,29 @@ internal static class Settings
             + "Safety: High (fully reversible live; compatible with SharperItemIcons and DERP). Default: ON. Recommended: Keep ON (and turn ON MIP Streaming in game Graphics settings).",
             64);
 
+        MipStreamingUseDxgiBudget = BindAdvanced(config, SectionRendering,
+            "MipStreaming use live DXGI VRAM budget", true,
+            "Queries Windows DXGI 1.4 once per second for live OS VRAM budget so auto-sizing adapts when other apps (browser, OBS, Discord) use VRAM and scales properly on integrated/UMA handhelds.\n"
+            + "What to know: Automatically skipped whenever Manual GPU memory budget is > 0. Turn OFF if running under Linux/Wine/Proton/DXVK or an overlay hook (ReShade/RTSS/Special K) that reports unusual DXGI VRAM values - EngineFixes will cleanly use an 80% physical VRAM ceiling instead.\n"
+            + "Impact: Prevents VRAM oversubscription on Windows; zero polling overhead when OFF.\n"
+            + "Safety: High (live-switchable). Default: ON. Recommended: Keep ON (turn OFF only if DXGI misreports VRAM).",
+            63);
+
         MipStreamingVramBudgetPercent = BindAdvanced(config, SectionRendering,
             "MipStreaming GPU memory share (percent)", 55,
             "Sets what percentage of your GPU's VRAM is reserved for textures when Manual GPU memory budget is 0 (auto). Vanilla used tiny hardcoded map limits (1024-3850 MB) that starved modern GPUs.\n"
-            + "What to know: EngineFixes automatically keeps this above textures that cannot stream (such as effects and UI) plus 1 GB of headroom, capped safely from live Windows DXGI VRAM budget (up to 88% of physical VRAM, 80% fallback, with shared-memory support on integrated GPUs) so textures stay crisp while leaving room for screen buffers, shadows, DLSS, and Windows.\n"
+            + "What to know: EngineFixes automatically keeps this above textures that cannot stream (such as effects and UI) plus 1 GB of headroom, capped safely from live DXGI VRAM budget (up to 88% of physical VRAM, 80% fallback, and 50% of system RAM on unified-memory APUs/handhelds) so textures stay crisp while leaving room for screen buffers, shadows, DLSS, and OS overhead. On tight 6-8 GB GPUs, lowering to 45-50% can keep more VRAM free.\n"
             + "Impact: VRAM vs texture sharpness.\n"
-            + "Safety: High. Default: 55% (~8.8 GB on a 16 GB GPU, ~4.5 GB on an 8 GB GPU). Recommended: Leave at 55%.",
-            63, new AcceptableValueRange<int>(25, 80));
+            + "Safety: High. Default: 55% (~8.8 GB on a 16 GB GPU, ~4.5 GB on an 8 GB GPU). Recommended: Leave at 55% (or 45-50% on 6-8 GB GPUs).",
+            62, new AcceptableValueRange<int>(25, 80));
 
         MipStreamingMemoryBudgetMb = BindAdvanced(config, SectionRendering,
             "MipStreaming manual GPU memory budget (MB, 0 for auto)", 0,
-            "Manually sets Unity's total texture memory budget in MB instead of auto-scaling from your GPU's VRAM (explicit values below 512 clamp up to 512 MB). Leave at 0 for automatic sizing.\n"
+            "Manually sets Unity's total texture memory budget in MB instead of auto-scaling from your GPU's VRAM (explicit values below 512 clamp up to 512 MB). Setting this > 0 also skips live DXGI VRAM polling.\n"
             + "What to know: Unity counts BOTH streaming and non-streaming textures inside this single budget (on Streets, non-streaming textures alone use ~5 GB). Setting this too low forces nearby props and attachments to drop to blurry low-res textures; setting it higher than ~80% of your GPU VRAM can cause stuttering.\n"
             + "Impact: VRAM vs texture sharpness.\n"
             + "Safety: High. Default: 0 (auto). Recommended: Leave at 0.",
-            62, new AcceptableValueRange<int>(0, 24576));
+            61, new AcceptableValueRange<int>(0, 24576));
 
         MipStreamingRenderersPerFrame = BindAdvanced(config, SectionRendering,
             "MipStreaming objects checked per frame", 512,
@@ -345,31 +364,39 @@ internal static class Settings
             + "Impact: CPU (runs directly on the main CPU thread and scales linearly: 512 costs ~0.25 ms/frame on Streets, while 2048 costs ~1.0 ms/frame!).\n"
             + "What to know: Static buildings never move and your held weapon is pinned at full detail anyway, so raising this hurts FPS for almost no visual gain. Lowering to 256 can save a tiny bit of CPU on older processors.\n"
             + "Safety: High. Default: 512. Recommended: Keep at 512.",
-            61, new AcceptableValueRange<int>(128, 4096));
+            60, new AcceptableValueRange<int>(128, 4096));
 
         MipStreamingUploadTimeSliceMs = BindAdvanced(config, SectionRendering,
             "MipStreaming texture upload time per frame (ms)", 4,
             "Maximum milliseconds per frame Unity may spend uploading newly streamed textures to your GPU during gameplay. Vanilla Unity default is 2 ms (raid loading boosts are kept separate).\n"
             + "Impact: CPU/GPU upload speed (only used when textures are actively streaming in, zero cost when steady).\n"
-            + "What to know: 4 ms lets fast SSDs and GPUs sharpen textures twice as fast after spawning or turning quickly without noticeable frame hitches. Very slow PCs can lower back to 2 ms.\n"
-            + "Safety: High. Default: 4 ms. Recommended: Keep at 4 ms.",
-            60, new AcceptableValueRange<int>(2, 16));
+            + "What to know: 4 ms lets fast SSDs and GPUs sharpen textures twice as fast after spawning or turning quickly without noticeable hitches. Lower to 2 ms on very slow PCs or 240-360 Hz displays if you want tighter frame pacing during streaming bursts.\n"
+            + "Safety: High. Default: 4 ms. Recommended: Keep at 4 ms (or 2 ms for 240+ Hz pacing).",
+            59, new AcceptableValueRange<int>(2, 16));
 
         MipStreamingUploadBufferMb = BindAdvanced(config, SectionRendering,
             "MipStreaming RAM staging buffer (MB, 0 for auto)", 0,
-            "Size in MB of the system RAM staging buffer Unity uses while loading textures off disk onto your GPU. Completely overrides the game's 16-64 MB MIP Streaming buffer size slider while active (and restores it if disabled; explicit values clamp to 16-512 MB).\n"
-            + "Auto (0) picks by usable system RAM: 32 MB (<16 GB PCs), 64 MB (16 GB PCs), or 128 MB (32+ GB PCs). The game temporarily doubles this during raid loading.\n"
+            "Size in MB of the system RAM staging buffer Unity uses while loading textures off disk onto your GPU. Completely overrides the game's 16-64 MB MIP Streaming buffer size slider while active (and restores it if disabled; explicit values clamp to 16-256 MB because the game doubles this during raid loading up to Unity's 512 MB cap).\n"
+            + "Auto (0) picks by usable system RAM: 32 MB (<16 GB PCs), 64 MB (16 GB PCs), or 128 MB (32+ GB PCs).\n"
             + "Impact: System RAM (tiny cost) and faster texture streaming bursts with fewer hiccups. Does NOT use GPU VRAM.\n"
             + "Safety: High. Default: 0 (auto). Recommended: Leave at 0.",
-            59, new AcceptableValueRange<int>(0, 512));
+            58, new AcceptableValueRange<int>(0, 256));
 
         MipStreamingMaxIoRequests = BindAdvanced(config, SectionRendering,
             "MipStreaming max concurrent disk reads (0 for auto)", 0,
             "Maximum number of simultaneous texture file read requests queued to your drive. Completely overrides the game's 256-1024 MIP Streaming disk usage intensity slider while active (and restores it if disabled; explicit values clamp to 256-4096).\n"
-            + "What to know: Higher does NOT read more total data or wear out your SSD; it just prevents Unity from artificially queuing and delaying texture sharpening on fast SSDs/NVMe. Auto (0) uses 1024 (Unity's standard default; vanilla game defaulted to 512).\n"
+            + "What to know: Higher does NOT read more total data or wear out your SSD; it just prevents Unity from artificially queuing and delaying texture sharpening on fast SSDs/NVMe. Auto (0) uses 1024 (Unity's standard default; vanilla game defaulted to 512). On mechanical HDDs or Steam Deck microSD cards, lowering to 256-512 reduces seek contention.\n"
             + "Impact: Texture pop-in speed on SSDs (zero steady-state CPU/VRAM cost).\n"
-            + "Safety: High. Default: 0 (auto = 1024). Recommended: Leave at 0.",
-            58, new AcceptableValueRange<int>(0, 4096));
+            + "Safety: High. Default: 0 (auto = 1024). Recommended: Leave at 0 (or 256-512 on HDD/microSD).",
+            57, new AcceptableValueRange<int>(0, 4096));
+
+        MipStreamingRetainUnusedMips = BindAdvanced(config, SectionRendering,
+            "MipStreaming keep cached textures on camera turns", true,
+            "Turns off Unity's streamingTextureDiscardUnusedMips debug flag so already-loaded textures stay cached in VRAM up to your budget instead of being evicted the moment you turn your head (Unity still evicts distant textures automatically whenever VRAM reaches budget).\n"
+            + "What to know: Keeping this ON eliminates turn-around texture blur and streaming stutter. On tight 6-8 GB GPUs (or 8-12 GB GPUs running 4K/OBS/heavy ReShade), toggling OFF restores vanilla immediate eviction to keep steady VRAM usage lower.\n"
+            + "Impact: Turn-around sharpness and stutter vs slightly higher steady VRAM usage.\n"
+            + "Safety: High (live-switchable). Default: ON. Recommended: Keep ON (try OFF if VRAM-starved on 6-8 GB GPUs).",
+            56);
 
         ProtectFirstPersonWeaponMips = BindAdvanced(config, SectionRendering,
             "Keep held weapon, attachments, and hands sharp", true,
@@ -377,36 +404,36 @@ internal static class Settings
             + "Why it was patched: Game weapon and attachment files have inconsistent streaming flags, so even with generous VRAM budgets some attachments (like scopes and mounts) could randomly turn blurry in your hands.\n"
             + "Impact: Negligible VRAM (~30-80 MB for your active gun) for guaranteed razor-sharp first-person gear.\n"
             + "Safety: High (zero leaks; tracks active weapon automatically). Default: ON. Recommended: Keep ON.",
-            57);
+            55);
 
         FixGpuDrivenMipStreaming = BindAdvanced(config, SectionRendering,
             "Sharpen GPU-instanced grass, rocks, and windows", true,
             "Drives texture streaming resolution for GPU-instanced foliage, small rocks, and windows (which bypass Unity's standard renderer tracker and otherwise stay stuck 2 mip levels blurry even right next to you).\n"
             + "Impact: Tiny VRAM (~7-25 MB on typical maps) and zero measurable CPU cost (~0.5 Hz check); automatically steps down on low-VRAM GPUs so nearby world props stay prioritized.\n"
             + "Safety: High (respects Unity's VRAM budget and restores original state cleanly on raid exit or toggle OFF). Default: ON. Recommended: Keep ON.",
-            56);
+            54);
 
         MainCameraMipBiasOffset = BindAdvanced(config, SectionRendering,
             "World texture sharpness offset", 0.0f,
             "Optional fine-tuning offset for main-camera world texture streaming sharpness while MipStreaming is ON. 0.0 keeps accurate native and DLSS/FSR sharpness; negative values (-0.5) sharpen triplanar and detail surfaces at slightly higher VRAM cost; positive values (+0.5) save VRAM on 6-8 GB GPUs.\n"
             + "Impact: VRAM vs world texture sharpness.\n"
             + "Safety: High (live-switchable). Default: 0.0. Recommended: Leave at 0.0.",
-            55, new AcceptableValueRange<float>(-1.0f, 1.0f));
+            53, new AcceptableValueRange<float>(-1.0f, 1.0f));
 
         OpticCameraMipBiasOffset = BindAdvanced(config, SectionRendering,
             "Scope view texture sharpness offset", 0.0f,
             "Fine-tunes texture resolution inside magnified picture-in-picture scopes while MipStreaming is ON. 0 keeps native sharpness; positive values (+0.5 to +1.0) use slightly lower-res textures through scopes to save VRAM; negative values force sharper distant textures at higher VRAM cost.\n"
-            + "Impact: VRAM during ADS (especially helpful on 8 GB GPUs on Streets).\n"
+            + "Impact: VRAM during ADS (especially helpful on 6-8 GB GPUs on Streets).\n"
             + "What to know: Vanilla had no separate scope control and upscalers like DLSS/FSR could accidentally force overly heavy textures inside scopes. Compatible with DERP.\n"
-            + "Safety: High (visual sharpness trade-off only if raised above 0). Default: 0.0. Recommended: 0.0 (or +0.5 on 8 GB GPUs).",
-            54, new AcceptableValueRange<float>(-1.0f, 2.0f));
+            + "Safety: High (visual sharpness trade-off only if raised above 0). Default: 0.0. Recommended: 0.0 (or +0.5 on 6-8 GB GPUs).",
+            52, new AcceptableValueRange<float>(-1.0f, 2.0f));
 
-        SortOpaqueByMaterial = BindAdvanced(config, SectionRendering,
+        SortOpaqueByMaterial = BindStandard(config, SectionRendering,
             "Group solid world geometry by material", true,
             "Changes how the main raid camera orders solid objects before drawing: instead of sorting strictly front-to-back (vanilla), Unity groups objects that share the same material/shader together.\n"
-            + "Impact: CPU (reduces render-state switching overhead on the main and rendering threads). On very old or heavily GPU-bottlenecked cards, front-to-back sorting can occasionally be slightly faster because drawing near objects first lets the GPU skip hidden pixels behind them.\n"
-            + "Safety: Lossless (identical visuals). Default: ON. Recommended: Keep ON on modern GPUs.",
-            52);
+            + "Impact: CPU vs GPU trade-off. Cuts CPU render-state overhead on modern GPUs, but on GPU/fill-rate-bound cards (low-end laptops, 6-8 GB GPUs, Steam Deck/ROG Ally APUs), turning this OFF restores front-to-back early-Z rejection and can improve GPU FPS.\n"
+            + "Safety: Lossless (identical visuals; live-switchable). Default: ON. Recommended: Keep ON on modern GPUs; try OFF if GPU-bound.",
+            51);
 
         DisableOtherMuzzleShadows = BindAdvanced(config, SectionRendering,
             "Disable shadows on other characters muzzle flashes", true,
@@ -505,7 +532,7 @@ internal static class Settings
             "Keep GC paused during raids (high-RAM PCs)", false,
             "Opt-in: Normally the engine pauses the game briefly every so often to clean up temporary script memory (garbage collection / GC), which can cause sharp mid-firefight stutters. Turning this ON keeps automatic GC paused during raids and instead relies on a RAM-growth safety limit plus optional incremental cleanups while in inventory.\n"
             + "Impact: Eliminates mid-fight GC stutters at the cost of higher RAM usage during raids (always cleans up on raid exit).\n"
-            + "What to know: Built-in RAM check refuses to pause GC on low-RAM PCs. Keep OFF on 16 GB PCs, heavily modded 32 GB installs where RAM already nears 32 GB (which can push Windows into pagefile swaps), or alongside other GC/RAM-cleaner mods.\n"
+            + "What to know: Requires at least the game's 25 GB usable RAM threshold (blocks 16 GB PCs and 24 GB UMA handhelds with a 4 GB GPU carveout, logging a clear warning if enabled). Keep OFF on heavily modded 32 GB installs where RAM already nears 32 GB (which can push Windows into pagefile swaps) or alongside other GC/RAM-cleaner mods.\n"
             + "Safety: High on 64 GB RAM (or light 32 GB installs with a 2-3 GB safety limit). Default: OFF. Recommended: ON for 64 GB RAM, OFF for 16 GB or heavily modded 32 GB RAM.",
             90);
 
@@ -513,7 +540,7 @@ internal static class Settings
             "Force raid memory cleanup after RAM growth (GB)", 4,
             "Safety valve for Keep GC paused during raids: if script memory grows by this many GB during a raid, EngineFixes forces a cleanup automatically so your PC never runs out of RAM.\n"
             + "Impact: RAM headroom vs frequency of mid-raid safety cleanups.\n"
-            + "What to know: Lower (2-3 GB) is safer on 32 GB PCs; higher (4-8 GB) means most raids finish with zero forced cleanups on 64 GB PCs.\n"
+            + "What to know: Lower (2-3 GB) is safer on 32 GB PCs; 4-8 GB lets most raids finish with zero forced cleanups on 64 GB PCs. Avoid raising above 8 GB without inventory cleanup enabled, or a single forced cleanup on a huge heap can cause a multi-second mid-fight freeze.\n"
             + "Safety: High. Default: 4 GB. Recommended: 2-3 GB on 32 GB RAM, 4-8 GB on 64 GB RAM.",
             80, new AcceptableValueRange<int>(1, 32));
 

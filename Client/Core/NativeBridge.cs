@@ -76,6 +76,7 @@ internal static class NativeBridge
     private static bool _gpuIdsResolved;
 
     public static bool Available { get; private set; }
+    public static bool IsWine { get; private set; }
     public static uint CpuFeatures { get; private set; }
     public static bool HasAvx2 => (CpuFeatures & CpuFeatureAvx2) != 0;
     public static bool HasSse41 => (CpuFeatures & CpuFeatureSse41) != 0;
@@ -86,6 +87,7 @@ internal static class NativeBridge
         _log = log;
         _moduleHandle = IntPtr.Zero;
         Available = false;
+        IsWine = DetectWineRuntime();
         CpuFeatures = 0;
         _monoGcDisable = null;
         _monoGcEnable = null;
@@ -122,7 +124,8 @@ internal static class NativeBridge
             _moduleHandle = h;
             CpuFeatures = EngineFixesCpuFeatures();
             Available = true;
-            log.LogInfo($"[NativeBridge] Loaded {DllName}: AVX2={HasAvx2} SSE4.1={HasSse41} POPCNT={HasPopcnt}");
+            string wineSuffix = IsWine ? " Wine=True" : string.Empty;
+            log.LogInfo($"[NativeBridge] Loaded {DllName}: AVX2={HasAvx2} SSE4.1={HasSse41} POPCNT={HasPopcnt}{wineSuffix}");
         }
         catch (Exception ex)
         {
@@ -156,6 +159,19 @@ internal static class NativeBridge
             isAvx2 = false;
         }
         return GetExportAddress("EngineFixesCombineMipBatchesSse2");
+    }
+
+    private static bool DetectWineRuntime()
+    {
+        try
+        {
+            IntPtr ntdll = GetModuleHandleW("ntdll.dll");
+            return ntdll != IntPtr.Zero && GetProcAddress(ntdll, "wine_get_version") != IntPtr.Zero;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static void ResolveMonoGcGuards()

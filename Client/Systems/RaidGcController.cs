@@ -36,6 +36,7 @@ internal static class RaidGcController
 
     // Raid GC pause state
     private static bool _wePausedGc;
+    private static bool _loggedInsufficientRam;
     private static long _raidBaselineBytes;
     private static float _lastHeadroomCheckTime;
     private static int _externalEnabledUnchangedChecks;
@@ -113,6 +114,7 @@ internal static class RaidGcController
 
         if (!HasSufficientRam())
         {
+            NotifyInsufficientRamIfNeeded();
             RestoreGcEnabledIfPaused();
             return;
         }
@@ -228,10 +230,15 @@ internal static class RaidGcController
         if (!_initialized || RuntimeGate.IsHeadless)
             return;
 
+        bool toggleRequested = RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc);
+        bool sufficientRam = HasSufficientRam();
+        if (toggleRequested && !sufficientRam)
+            NotifyInsufficientRamIfNeeded();
+
         bool wantPaused = RuntimeGate.InRaid
             && !RuntimeGate.InHideout
-            && RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc)
-            && HasSufficientRam();
+            && toggleRequested
+            && sufficientRam;
 
         if (wantPaused)
         {
@@ -272,6 +279,7 @@ internal static class RaidGcController
         _invBaselineBytes = 0L;
         _lastHeadroomCheckTime = 0f;
         _externalEnabledUnchangedChecks = 0;
+        _loggedInsufficientRam = false;
         _lastSliceTime = -1000.0;
         _lastGcCount = 0;
         ResetInventoryCycleState();
@@ -316,6 +324,26 @@ internal static class RaidGcController
     private static bool HasSufficientRam()
     {
         return InGameMemoryManagement.CurrentMemorySize >= InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid;
+    }
+
+    private static void NotifyInsufficientRamIfNeeded()
+    {
+        if (_loggedInsufficientRam || Settings.PauseRaidGc == null)
+            return;
+
+        int requiredGb = InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid;
+        if (requiredGb <= 0)
+            return;
+
+        float detectedGb = InGameMemoryManagement.CurrentMemorySize;
+        if (detectedGb >= requiredGb)
+            return;
+
+        _loggedInsufficientRam = true;
+        string reason = $"requires >= {requiredGb} GB usable RAM (detected {detectedGb:F1} GB)";
+        _log?.LogWarning($"[RaidGcController] PauseRaidGc {reason}; keeping normal GC active.");
+        RuntimeGate.MarkUnavailable(Settings.PauseRaidGc, reason);
+        RuntimeGate.QueueWarning($"EngineFixes: Raid GC Pause requires >= {requiredGb} GB usable RAM (detected {detectedGb:F1} GB); keeping normal GC active.");
     }
 
     private static long GetManagedHeapBytes()

@@ -216,6 +216,7 @@ internal static class MipStreamingFix
     private static bool _hasAppliedBudget;
     private static bool _isLowHeadroom;
     private static bool _loggedLowHeadroomThisRaid;
+    private static bool _loggedDxgiRejected;
 
     // Last applied camera streaming bias inputs (used by Tick to latch lazy upscaler init / mid-raid switches).
     private static bool _hasAppliedCameraBias;
@@ -274,6 +275,7 @@ internal static class MipStreamingFix
         _hasAppliedBudget = false;
         _isLowHeadroom = false;
         _loggedLowHeadroomThisRaid = false;
+        _loggedDxgiRejected = false;
         _hasAppliedCameraBias = false;
         _lastBiasMainOffset = 0f;
 
@@ -915,6 +917,7 @@ internal static class MipStreamingFix
         _activePatchesInstalled = false;
         _activePatchesFailed = false;
         _loggedActiveOnce = false;
+        _loggedDxgiRejected = false;
         _lastMipChangedFrame = -1;
         _lastMipChangedState = false;
         _harmony = null;
@@ -960,7 +963,8 @@ internal static class MipStreamingFix
         float nonStreamMb = Texture.nonStreamingTextureMemory / 1048576f;
         float dxgiBudgetMb = 0f;
         float dxgiDedicatedMb = 0f;
-        if (NativeBridge.TryQueryVramInfo(out float dxgiUsageMb, out float dxgiLocalBudgetMb, out float dxgiNonLocalMb, out float dedicatedMb))
+        bool useDxgi = Settings.MipStreamingUseDxgiBudget.Value && Settings.MipStreamingMemoryBudgetMb.Value <= 0;
+        if (useDxgi && NativeBridge.TryQueryVramInfo(out float dxgiUsageMb, out float dxgiLocalBudgetMb, out float dxgiNonLocalMb, out float dedicatedMb))
         {
             _lastDxgiLocalUsageMb = dxgiUsageMb;
             _lastDxgiLocalBudgetMb = dxgiLocalBudgetMb;
@@ -984,7 +988,17 @@ internal static class MipStreamingFix
             dxgiBudgetMb,
             dxgiDedicatedMb,
             SystemInfo.systemMemorySize,
-            out _);
+            NativeBridge.IsWine,
+            out _,
+            out bool dxgiBudgetRejected);
+
+        if (dxgiBudgetRejected && !_loggedDxgiRejected)
+        {
+            _loggedDxgiRejected = true;
+            _log?.LogWarning(
+                $"[MipStreamingFix] Ignoring implausibly low DXGI VRAM budget ({dxgiBudgetMb:F0} MB vs {SystemInfo.graphicsMemorySize} MB physical VRAM); " +
+                "falling back to 80% physical VRAM ceiling. Disable 'MipStreaming use live DXGI VRAM budget' or set a manual budget in F12 if running under Wine/DXVK or an overlay hook.");
+        }
 
         float headroomMb = budgetMb - nonStreamMb;
         _lastStreamingHeadroomMb = headroomMb;
@@ -997,7 +1011,7 @@ internal static class MipStreamingFix
         if (isLowHeadroom && RuntimeGate.InRaid && !RuntimeGate.InHideout && !_loggedLowHeadroomThisRaid)
         {
             _loggedLowHeadroomThisRaid = true;
-            string dxgiNote = dxgiBudgetMb > 0f
+            string dxgiNote = !dxgiBudgetRejected && dxgiBudgetMb > 0f
                 ? $", DXGI={_lastDxgiLocalUsageMb:F0}/{dxgiBudgetMb:F0} MB"
                 : string.Empty;
             _log?.LogWarning(
@@ -1020,8 +1034,9 @@ internal static class MipStreamingFix
         if (QualitySettings.streamingMipmapsMaxLevelReduction != maxReduction)
             QualitySettings.streamingMipmapsMaxLevelReduction = maxReduction;
 
-        if (Texture.streamingTextureDiscardUnusedMips)
-            Texture.streamingTextureDiscardUnusedMips = false;
+        bool wantDiscardUnused = !Settings.MipStreamingRetainUnusedMips.Value;
+        if (Texture.streamingTextureDiscardUnusedMips != wantDiscardUnused)
+            Texture.streamingTextureDiscardUnusedMips = wantDiscardUnused;
         _appliedStreamingOverrides = true;
 
         // Reconcile auto/override upload buffer, IO queue depth, and gameplay upload slice whenever no scene preset
@@ -1079,9 +1094,9 @@ internal static class MipStreamingFix
             float nonStreamMb = Texture.nonStreamingTextureMemory / 1048576f;
             _log?.LogInfo(
                 $"[MipStreamingFix] Active: budget={QualitySettings.streamingMipmapsMemoryBudget:F0} MB (VRAM={SystemInfo.graphicsMemorySize} MB, " +
-                $"nonStream={nonStreamMb:F0} MB, vanillaMap={_vanillaBudgetMb:F0} MB), maxRed={QualitySettings.streamingMipmapsMaxLevelReduction}, " +
-                $"discardUnused=false, rpf={rpf}, uploadSlice={QualitySettings.asyncUploadTimeSlice} ms, " +
-                $"uploadBuf={QualitySettings.asyncUploadBufferSize} MB, maxIO={QualitySettings.streamingMipmapsMaxFileIORequests}.");
+                $"nonStream={nonStreamMb:F0} MB, vanillaMap={_vanillaBudgetMb:F0} MB, dxgi={(Settings.MipStreamingUseDxgiBudget.Value && Settings.MipStreamingMemoryBudgetMb.Value <= 0 ? "ON" : "OFF")}), " +
+                $"maxRed={QualitySettings.streamingMipmapsMaxLevelReduction}, discardUnused={Texture.streamingTextureDiscardUnusedMips}, rpf={rpf}, " +
+                $"uploadSlice={QualitySettings.asyncUploadTimeSlice} ms, uploadBuf={QualitySettings.asyncUploadBufferSize} MB, maxIO={QualitySettings.streamingMipmapsMaxFileIORequests}.");
         }
     }
 
@@ -1106,6 +1121,7 @@ internal static class MipStreamingFix
     private static void RestoreVanillaStreamingSettings()
     {
         _loggedActiveOnce = false;
+        _loggedDxgiRejected = false;
         _hasAppliedCameraBias = false;
         _hasAppliedBudget = false;
         _lastAppliedBudgetMb = 0f;

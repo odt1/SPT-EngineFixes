@@ -14,11 +14,30 @@ public static class NativePatchEngine
 {
     private const uint MemCommit = 0x1000;
     private const uint MemReserve = 0x2000;
+    private const uint MemDecommit = 0x4000;
     private const uint MemRelease = 0x8000;
+    private const uint MemFree = 0x10000;
+    private const uint PageNoAccess = 0x01;
     private const uint PageReadWrite = 0x04;
     private const uint PageExecuteRead = 0x20;
     private const uint PageExecuteReadWrite = 0x40;
     private const long AllocationGranularity = 0x10000; // 64 KB Windows allocation granularity
+    private const long MaxNearDelta = 0x7C000000L; // 1.9375 GB: leaves >64 MB margin within +/- 2 GB rel32 for intra-module offsets
+    private const long MinUserAddress = 0x10000L;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryBasicInformation
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public uint PartitionIdAndPad;
+        public UIntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+        public uint AlignmentPad;
+    }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
@@ -30,10 +49,27 @@ public static class NativePatchEngine
     private static extern bool VirtualProtect(IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern UIntPtr VirtualQuery(IntPtr lpAddress, out MemoryBasicInformation lpBuffer, UIntPtr dwLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FlushInstructionCache(IntPtr hProcess, IntPtr lpBaseAddress, UIntPtr dwSize);
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentProcess();
+
+    private sealed class NearSlab
+    {
+        public readonly long BaseAddress;
+        public readonly int Size;
+        public int NextOffset;
+
+        public NearSlab(long baseAddress, int size)
+        {
+            BaseAddress = baseAddress;
+            Size = size;
+            NextOffset = 0;
+        }
+    }
 
     private readonly struct CaveBlock
     {
@@ -53,6 +89,7 @@ public static class NativePatchEngine
 
     private static readonly object Sync = new();
     private static readonly List<CaveBlock> AllocatedCaves = new();
+    private static readonly List<NearSlab> NearSlabs = new();
     private static ManualLogSource? _log;
 
     internal static void Init(ManualLogSource log)
@@ -81,8 +118,20 @@ public static class NativePatchEngine
     }
 
     /// <summary>
-    /// Allocates an executable code cave within +/- 1.9 GB of <paramref name="nearAddress"/> so
-    /// 5-byte rel32 jumps reach it directly. Writes <paramref name="code"/> and switches to RX.
+    /// Allocates an executable code cave anywhere in 64-bit user address space for patches whose
+    /// entry jump and internal targets all use 64-bit absolute pointer slots (no rel32 requirement).
+    /// Avoids low-4 GB VA contention when a module (such as mono-2.0-bdwgc.dll under FIKA Headless
+    /// or Wine/Proton) loads at a 32-bit ASLR base.
+    /// </summary>
+    internal static IntPtr AllocateCave(string name, byte[] code, bool keepWritable = false)
+    {
+        return AllocateNearCave(name, IntPtr.Zero, code, keepWritable);
+    }
+
+    /// <summary>
+    /// Allocates an executable code cave within +/- 1.93 GB of <paramref name="nearAddress"/> so
+    /// 5-byte rel32 jumps reach it directly (or anywhere when <paramref name="nearAddress"/> is zero).
+    /// Writes <paramref name="code"/> to an isolated 4 KB-aligned page and switches it to RX (W^X).
     /// </summary>
     internal static IntPtr AllocateNearCave(string name, IntPtr nearAddress, byte[] code, bool keepWritable = false)
     {
@@ -90,10 +139,11 @@ public static class NativePatchEngine
             return IntPtr.Zero;
 
         int allocSize = Math.Max(4096, (code.Length + 4095) & ~4095);
-        IntPtr mem = AllocNear(nearAddress, (UIntPtr)allocSize, PageReadWrite);
+        IntPtr mem = AllocNear(nearAddress, allocSize, PageReadWrite, out bool fromSlab);
         if (mem == IntPtr.Zero)
         {
-            _log?.LogError($"[NativePatchEngine] Failed to allocate near cave '{name}' ({allocSize} B near 0x{nearAddress.ToInt64():X}).");
+            string nearDesc = nearAddress == IntPtr.Zero ? "any VA" : $"near 0x{nearAddress.ToInt64():X}";
+            _log?.LogError($"[NativePatchEngine] Failed to allocate cave '{name}' ({allocSize} B {nearDesc}).");
             return IntPtr.Zero;
         }
 
@@ -103,7 +153,10 @@ public static class NativePatchEngine
         {
             int err = Marshal.GetLastWin32Error();
             _log?.LogError($"[NativePatchEngine] VirtualProtect(0x{targetProtect:X}) failed for cave '{name}' at 0x{mem.ToInt64():X} (Win32 error {err}).");
-            VirtualFree(mem, UIntPtr.Zero, MemRelease);
+            if (fromSlab)
+                VirtualFree(mem, (UIntPtr)allocSize, MemDecommit);
+            else
+                VirtualFree(mem, UIntPtr.Zero, MemRelease);
             return IntPtr.Zero;
         }
         FlushInstructionCache(GetCurrentProcess(), mem, (UIntPtr)code.Length);
@@ -122,7 +175,7 @@ public static class NativePatchEngine
     internal static IntPtr AllocateNearData(string name, IntPtr nearAddress, int size = 4096)
     {
         int allocSize = Math.Max(4096, (size + 4095) & ~4095);
-        IntPtr mem = AllocNear(nearAddress, (UIntPtr)allocSize, PageReadWrite);
+        IntPtr mem = AllocNear(nearAddress, allocSize, PageReadWrite, out _);
         if (mem == IntPtr.Zero)
             mem = VirtualAlloc(IntPtr.Zero, (UIntPtr)allocSize, MemCommit | MemReserve, PageReadWrite);
         if (mem == IntPtr.Zero)
@@ -135,47 +188,161 @@ public static class NativePatchEngine
         return mem;
     }
 
-    private static IntPtr AllocNear(IntPtr nearAddress, UIntPtr size, uint protect)
+    private static IntPtr AllocNear(IntPtr nearAddress, int allocSize, uint protect, out bool fromSlab)
     {
+        fromSlab = false;
         if (nearAddress == IntPtr.Zero)
-            return VirtualAlloc(IntPtr.Zero, size, MemCommit | MemReserve, protect);
+            return VirtualAlloc(IntPtr.Zero, (UIntPtr)allocSize, MemCommit | MemReserve, protect);
 
-        long center = nearAddress.ToInt64() & ~(AllocationGranularity - 1);
-        const long maxDelta = 0x70000000L; // 1.75 GB safe margin within +/- 2 GB rel32
+        long target = nearAddress.ToInt64();
+        int slabReserveSize = Math.Max((int)AllocationGranularity, (int)((allocSize + AllocationGranularity - 1) & ~(AllocationGranularity - 1)));
 
-        for (long delta = AllocationGranularity; delta < maxDelta; delta += 0x100000L) // 1 MB stride
+        // Fast path: commit an independent 4 KB-aligned page inside an already-reserved near 64 KB slab.
+        // Each page has its own VirtualProtect(PAGE_EXECUTE_READ) transition, preserving strict W^X while
+        // packing up to 16 caves into a single 64 KB near-VA slot.
+        lock (Sync)
         {
-            long hi = center + delta;
-            if (hi > 0)
+            for (int i = 0; i < NearSlabs.Count; i++)
             {
-                IntPtr p = VirtualAlloc(new IntPtr(hi), size, MemCommit | MemReserve, protect);
-                if (p != IntPtr.Zero)
-                    return p;
-            }
+                NearSlab slab = NearSlabs[i];
+                if (slab.NextOffset + allocSize > slab.Size)
+                    continue;
 
-            long lo = center - delta;
-            if (lo > 0x10000)
-            {
-                IntPtr p = VirtualAlloc(new IntPtr(lo), size, MemCommit | MemReserve, protect);
-                if (p != IntPtr.Zero)
-                    return p;
+                long pageAddr = slab.BaseAddress + slab.NextOffset;
+                long dist = Math.Abs(pageAddr - target);
+                if (dist > MaxNearDelta)
+                    continue;
+
+                IntPtr committed = VirtualAlloc(new IntPtr(pageAddr), (UIntPtr)allocSize, MemCommit, protect);
+                if (committed != IntPtr.Zero)
+                {
+                    slab.NextOffset += allocSize;
+                    fromSlab = true;
+                    return committed;
+                }
             }
         }
 
-        // Dense fallback (64 KB stride near center)
-        for (long delta = AllocationGranularity; delta < 0x10000000L; delta += AllocationGranularity)
+        // Slow path: scan MEM_FREE regions via VirtualQuery across the full safe +/- 1.93 GB window
+        // so fragmented VA spaces (low-32-bit ASLR, FIKA Headless, Wine/Proton) never miss free holes.
+        IntPtr reserved = ReserveNearViaVirtualQuery(target, slabReserveSize);
+        if (reserved == IntPtr.Zero)
+            reserved = ReserveNearStrideFallback(target, slabReserveSize);
+
+        if (reserved == IntPtr.Zero)
+            return IntPtr.Zero;
+
+        IntPtr firstPage = VirtualAlloc(reserved, (UIntPtr)allocSize, MemCommit, protect);
+        if (firstPage == IntPtr.Zero)
+        {
+            VirtualFree(reserved, UIntPtr.Zero, MemRelease);
+            return IntPtr.Zero;
+        }
+
+        lock (Sync)
+        {
+            var newSlab = new NearSlab(reserved.ToInt64(), slabReserveSize)
+            {
+                NextOffset = allocSize,
+            };
+            NearSlabs.Add(newSlab);
+        }
+
+        fromSlab = true;
+        return firstPage;
+    }
+
+    private static IntPtr ReserveNearViaVirtualQuery(long target, int reserveSize)
+    {
+        long minAddr = target > MaxNearDelta + MinUserAddress ? target - MaxNearDelta : MinUserAddress;
+        long maxAddr = long.MaxValue - MaxNearDelta > target ? target + MaxNearDelta : long.MaxValue - AllocationGranularity;
+        minAddr = (minAddr + AllocationGranularity - 1) & ~(AllocationGranularity - 1);
+
+        var candidates = new List<(long Dist, long Addr)>();
+        long cursor = minAddr;
+        UIntPtr mbiSize = (UIntPtr)Marshal.SizeOf(typeof(MemoryBasicInformation));
+
+        while (cursor < maxAddr)
+        {
+            if (VirtualQuery(new IntPtr(cursor), out MemoryBasicInformation mbi, mbiSize) == UIntPtr.Zero)
+                break;
+
+            long regionBase = mbi.BaseAddress.ToInt64();
+            long regionSize = unchecked((long)mbi.RegionSize.ToUInt64());
+            if (regionSize <= 0)
+                break;
+
+            long regionEnd = regionBase <= long.MaxValue - regionSize ? regionBase + regionSize : long.MaxValue;
+            if (mbi.State == MemFree)
+            {
+                long clampedStart = Math.Max(regionBase, minAddr);
+                long alignedStart = (clampedStart + AllocationGranularity - 1) & ~(AllocationGranularity - 1);
+                long clampedEnd = Math.Min(regionEnd, maxAddr);
+
+                if (alignedStart + reserveSize <= clampedEnd)
+                {
+                    long lastValid = (clampedEnd - reserveSize) & ~(AllocationGranularity - 1);
+                    if (lastValid >= alignedStart)
+                    {
+                        long best;
+                        long targetAligned = target & ~(AllocationGranularity - 1);
+                        if (targetAligned <= alignedStart)
+                            best = alignedStart;
+                        else if (targetAligned >= lastValid)
+                            best = lastValid;
+                        else
+                            best = targetAligned;
+
+                        long dist = Math.Abs(best - target);
+                        if (dist <= MaxNearDelta)
+                            candidates.Add((dist, best));
+
+                        // Also record the opposite edge of a large free region in case the closest slot races.
+                        if (best != alignedStart && Math.Abs(alignedStart - target) <= MaxNearDelta)
+                            candidates.Add((Math.Abs(alignedStart - target), alignedStart));
+                        if (best != lastValid && lastValid != alignedStart && Math.Abs(lastValid - target) <= MaxNearDelta)
+                            candidates.Add((Math.Abs(lastValid - target), lastValid));
+                    }
+                }
+            }
+
+            if (regionEnd <= cursor)
+                break;
+            cursor = regionEnd;
+        }
+
+        if (candidates.Count == 0)
+            return IntPtr.Zero;
+
+        candidates.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            IntPtr p = VirtualAlloc(new IntPtr(candidates[i].Addr), (UIntPtr)reserveSize, MemReserve, PageNoAccess);
+            if (p != IntPtr.Zero)
+                return p;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private static IntPtr ReserveNearStrideFallback(long target, int reserveSize)
+    {
+        long center = target & ~(AllocationGranularity - 1);
+
+        for (long delta = AllocationGranularity; delta <= MaxNearDelta; delta += 0x100000L)
         {
             long hi = center + delta;
-            if (hi > 0)
+            if (hi > 0 && Math.Abs(hi - target) <= MaxNearDelta)
             {
-                IntPtr p = VirtualAlloc(new IntPtr(hi), size, MemCommit | MemReserve, protect);
+                IntPtr p = VirtualAlloc(new IntPtr(hi), (UIntPtr)reserveSize, MemReserve, PageNoAccess);
                 if (p != IntPtr.Zero)
                     return p;
             }
+
             long lo = center - delta;
-            if (lo > 0x10000)
+            if (lo >= MinUserAddress && Math.Abs(lo - target) <= MaxNearDelta)
             {
-                IntPtr p = VirtualAlloc(new IntPtr(lo), size, MemCommit | MemReserve, protect);
+                IntPtr p = VirtualAlloc(new IntPtr(lo), (UIntPtr)reserveSize, MemReserve, PageNoAccess);
                 if (p != IntPtr.Zero)
                     return p;
             }

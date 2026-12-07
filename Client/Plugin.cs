@@ -253,6 +253,7 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         }
     }
@@ -266,6 +267,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.FastUnityLodLoopV2, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityShaderProps, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
         RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
         RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);
@@ -274,6 +276,8 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
         RuntimeGate.MarkUnavailable(Settings.FixMipStreaming, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingRetainUnusedMips, reason);
         RuntimeGate.MarkUnavailable(Settings.ProtectFirstPersonWeaponMips, reason);
         RuntimeGate.MarkUnavailable(Settings.FixGpuDrivenMipStreaming, reason);
         RuntimeGate.MarkUnavailable(Settings.SortOpaqueByMaterial, reason);
