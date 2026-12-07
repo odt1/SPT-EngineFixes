@@ -50,6 +50,14 @@ internal static class Program
         float* outNear,
         byte* outFlags);
 
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesQueryVramInfo(
+        out ulong localUsageBytes,
+        out ulong localBudgetBytes,
+        out ulong nonlocalUsageBytes,
+        out ulong nonlocalBudgetBytes,
+        out ulong dedicatedVramBytes);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
 
@@ -92,8 +100,10 @@ internal static class Program
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
         Run("MipStreamingMath budget, upscaler bias, decal mip & bounds", TestMipStreamingMath);
+        Run("PerfectCullingMath switcher LOD floor, grid radius & snap fallback", TestPerfectCullingMath);
         Run("MipStreamingFix IL manipulators preserve async MoveNext catch-leave & lazy hooks", TestMipStreamingIlManipulators);
         Run("Native CPUID & OSXSAVE feature detection", TestNativeCpuFeatures);
+        Run("Native DXGI 1.4 QueryVramInfo adapter query", TestNativeDxgiVramQuery);
         Run("Native PatchBytesSafe multi-threaded stress (250 cycles)", TestNativePatchBytesSafeStress);
         Run("Native PatchBytesSafe concurrent patchers + thread churn", TestNativePatchBytesSafeConcurrentAndChurn);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
@@ -999,6 +1009,23 @@ internal static class Program
         Assert((feat & ~7u) == 0, "unexpected reserved CPU feature bits");
     }
 
+    private static void TestNativeDxgiVramQuery()
+    {
+        int ok = EngineFixesQueryVramInfo(
+            out ulong localUsage,
+            out ulong localBudget,
+            out ulong nonlocalUsage,
+            out ulong nonlocalBudget,
+            out ulong dedicatedVram);
+        Assert(ok == 1, $"EngineFixesQueryVramInfo returned {ok}");
+        Assert(localBudget > 0UL, "DXGI localBudget must be > 0");
+        Assert(dedicatedVram > 0UL, "DXGI dedicatedVram must be > 0");
+        Console.WriteLine(
+            $"       DXGI VRAM: local={localUsage / 1048576.0:F0}/{localBudget / 1048576.0:F0} MB, " +
+            $"nonlocal={nonlocalUsage / 1048576.0:F0}/{nonlocalBudget / 1048576.0:F0} MB, " +
+            $"dedicated={dedicatedVram / 1048576.0:F0} MB");
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int ReturnIntDelegate();
 
@@ -1790,6 +1817,35 @@ internal static class Program
         CheckM(asmCSharp, "EFT.InventoryLogic.ItemContext", "remove_OnDisposed", 1);
         CheckF(asmCSharp, "EFT.InventoryLogic.ItemContext", "_onDisposed");
 
+        // PerfectCullingFixes targets
+        CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "method_3", 0);
+        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "_lodBias");
+        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "_activeCell");
+        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "kSetCullingCellLock");
+        CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler", "GRID_QUERY_RADIUS");
+        CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneSampler+RecomputeVisibilityJob", "GetNearestOriented", 4);
+        CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.CullingCellData", "ClosestPointOriented", 2);
+
+        // GPU-driven MipStreaming targets (GPUInstancer, WindowsManager, ImpostorsRenderer)
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerManager", "activeManagerList");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerManager", "runtimeDataList");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerTerrainManager", "_terrain");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerRuntimeData", "instanceCount");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerRuntimeData", "instanceLODs");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerRuntimeData", "shadowCasterMaterial");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerRuntimeData", "prototype");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerDetailPrototype", "prototypeTexture");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerDetailPrototype", "bumpMap");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerBillboard", "albedoAtlasTexture");
+        CheckF(asmCSharp, "GPUInstancer.GPUInstancerBillboard", "normalAtlasTexture");
+        CheckM(asmCSharp, "WindowsManager", "InstanceIsActive", 0);
+        CheckF(asmCSharp, "WindowsManager", "WindowsMaterial");
+        CheckF(asmCSharp, "WindowsManager", "_commandBuffers");
+        CheckF(asmCSharp, "WindowsManager", "_requiredTexturesList");
+        CheckF(asmCSharp, "EFT.Impostors.ImpostorsRenderer", "_drawInstance");
+        CheckF(asmCSharp, "EFT.Impostors.ImpostorsRenderer", "_impostorsArray");
+        CheckF(asmCSharp, "EFT.Impostors.ImpostorsDrawInstance", "_materialLoader");
+
         Console.WriteLine($"       Verified {checkedCount} critical EFT/Unity/SPT PE metadata targets against live DLLs");
     }
 
@@ -1973,6 +2029,73 @@ internal static class Program
         Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: true, isAlive: false), "null player / Headless unpins (2)");
         Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: false, isAlive: true), "null player / Headless unpins (3)");
         Assert(!MipStreamingMath.ShouldPinFirstPersonGear(hasPlayer: false, isFirstPerson: false, isAlive: false), "null player / Headless unpins (4)");
+
+        // 9. DXGI 1.4 real-budget auto-sizing and low-headroom detection (6/8/16 GB GPUs)
+        float b16 = MipStreamingMath.ComputeMemoryBudgetMb(16045, 55, 0, 4929f, 1900f, 15277f, out bool low16);
+        Assert(Math.Abs(b16 - 16045f * 0.55f) < 1e-2f && !low16, $"16 GB DXGI normal: {b16}, low={low16}");
+
+        // 8 GB GPU under external VRAM pressure (DXGI budget 6250 MB -> reserve 768 MB -> safe ceiling 5482 MB)
+        float b8Press = MipStreamingMath.ComputeMemoryBudgetMb(8192, 55, 0, 5200f, 1900f, 6250f, out bool low8Press);
+        Assert(Math.Abs(b8Press - (6250f - 768f)) < 1e-2f && low8Press, $"8 GB DXGI pressured ceiling + low headroom: {b8Press}, low={low8Press}");
+
+        // 8 GB GPU on clean desktop (DXGI budget 7450 MB -> reserve 894 MB -> safe ceiling 6556 MB)
+        float b8Clean = MipStreamingMath.ComputeMemoryBudgetMb(8192, 55, 0, 5400f, 1900f, 7450f, out bool low8Clean);
+        Assert(Math.Abs(b8Clean - 6424f) < 1e-2f && !low8Clean, $"8 GB DXGI clean headroom floor: {b8Clean}, low={low8Clean}");
+
+        // 6 GB GPU (DXGI budget 5300 MB -> reserve 768 MB -> ceiling 4532 MB)
+        float b6 = MipStreamingMath.ComputeMemoryBudgetMb(6144, 55, 0, 4200f, 1500f, 5300f, out bool low6);
+        Assert(Math.Abs(b6 - (5300f - 768f)) < 1e-2f && low6, $"6 GB DXGI tight ceiling + low headroom: {b6}, low={low6}");
+
+        // 10. GPU-driven renderer target mip math (quality, SDMode, distance bands, low-headroom yield)
+        int gm0 = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 0f, 60f, 180f, 11, false, out bool gc0);
+        Assert(!gc0 && gm0 == 0, $"High near -> mip 0 (got {gm0})");
+        int gm1 = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 90f, 60f, 180f, 11, false, out bool gc1);
+        Assert(!gc1 && gm1 == 1, $"High mid -> mip 1 (got {gm1})");
+        int gm2 = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 200f, 60f, 180f, 11, false, out bool gc2);
+        Assert(gc2, "Far beyond halfDetailDist clears request");
+        int gmLow = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, true, out bool gcLow);
+        Assert(!gcLow && gmLow == 1, $"Low headroom steps down +1 mip (got {gmLow})");
+        int gmMedSd = MipStreamingMath.ComputeGpuDrivenTargetMip(1, true, 15f, 60f, 180f, 11, false, out bool gcMedSd);
+        Assert(!gcMedSd && gmMedSd == 2, $"Med+SDMode near -> mip 2 (got {gmMedSd})");
+        MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, float.NaN, 60f, 180f, 11, false, out bool gcNan);
+        Assert(gcNan, "NaN distance clears request");
+    }
+
+    private static void TestPerfectCullingMath()
+    {
+        // Grid query radius expansion & restore
+        Assert(Math.Abs(PerfectCullingMath.ComputeGridQueryRadius(false) - 5.0f) < 1e-4f, "vanilla grid radius 5m");
+        Assert(Math.Abs(PerfectCullingMath.ComputeGridQueryRadius(true) - 7.0f) < 1e-4f, "expanded grid radius 7m");
+
+        // ScreenDistanceSwitcher LOD bias floor
+        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(2.0f, 2.5f) - 2.5f) < 1e-4f, "floor lifts 2.0 -> 2.5");
+        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(3.0f, 2.5f) - 3.0f) < 1e-4f, "higher quality 3.0 preserved");
+        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(2.0f, 0.0f) - 2.0f) < 1e-4f, "0 floor disables override");
+        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(2.0f, 9.0f) - 4.0f) < 1e-4f, "floor clamps at 4.0");
+        Assert(Math.Abs(PerfectCullingMath.ComputeEffectiveScreenSwitcherLodBias(float.NaN, 2.5f) - 2.5f) < 1e-4f, "NaN quality uses safe default + floor");
+
+        // AdaptiveGrid fallback selection when all snap rays fail
+        float[] dists = { 25.0f, 4.0f, 16.0f };
+        // Close prior active cell (<= 8m = 64 sqr) is retained over blocked candidates
+        int idx1 = PerfectCullingMath.SelectFallbackCellIndex(dists, 3, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 36.0f, out bool keep1);
+        Assert(keep1 && idx1 == -1, "close active cell retained with overlap");
+
+        // Prior active cell too far (> 8m) -> fall back to closest candidate within 7m (index 1, sqr=4)
+        int idx2 = PerfectCullingMath.SelectFallbackCellIndex(dists, 3, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 100.0f, out bool keep2);
+        Assert(!keep2 && idx2 == 1, $"nearest blocked candidate selected (got {idx2})");
+
+        // No overlap cells (climbed rock ledge): retain active cell up to 12m (144 sqr)
+        int idx3 = PerfectCullingMath.SelectFallbackCellIndex(ReadOnlySpan<float>.Empty, 0, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 121.0f, out bool keep3);
+        Assert(keep3 && idx3 == -1, "active cell retained up to 12m when no overlaps");
+
+        // No overlap cells and active cell too far (> 12m) -> return null (-1, keep=false)
+        int idx4 = PerfectCullingMath.SelectFallbackCellIndex(ReadOnlySpan<float>.Empty, 0, hasActiveCell: true, insideActiveCell: false, activeCellSqrDist: 200.0f, out bool keep4);
+        Assert(!keep4 && idx4 == -1, "far active cell not retained beyond 12m");
+
+        // All candidates out of 7m (49 sqr) range and no active cell -> return -1
+        float[] farDists = { 60.0f, 80.0f, float.NaN };
+        int idx5 = PerfectCullingMath.SelectFallbackCellIndex(farDists, 3, hasActiveCell: false, insideActiveCell: false, activeCellSqrDist: 0f, out bool keep5);
+        Assert(!keep5 && idx5 == -1, "candidates beyond 7m rejected");
     }
 
     private static float SampleVanillaIncreaseBudget() => 1024f;
