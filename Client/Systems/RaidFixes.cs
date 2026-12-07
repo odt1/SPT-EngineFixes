@@ -36,6 +36,8 @@ internal static class RaidFixes
     // Menu video pause state (weak refs + instance ID dedup; zero raid/hideout VideoPlayers touched)
     private static readonly List<WeakReference<VideoPlayer>> PausedMenuVideos = new();
     private static readonly HashSet<int> PausedMenuVideoIds = new();
+    private static int _pendingMenuVideoPauseRetries;
+    private static int _lastMenuVideoRetryFrame;
 
     // Off-camera AmbientLight tracking (strictly int instance IDs; zero Camera refs retained)
     private static readonly Dictionary<int, int> CameraLastCullFrame = new();
@@ -106,6 +108,7 @@ internal static class RaidFixes
         InactiveAmbientCamIds.Clear();
         LandedAirdropIds.Clear();
         ClearEffectDiscoveryCache();
+        _pendingMenuVideoPauseRetries = 0;
 
         if (RuntimeGate.IsHeadless)
             return;
@@ -130,12 +133,31 @@ internal static class RaidFixes
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
         LandedAirdropIds.Clear();
+        _pendingMenuVideoPauseRetries = 0;
     }
 
     public static void Tick()
     {
         if (RuntimeGate.IsHeadless || !RuntimeGate.InRaid || RuntimeGate.InHideout)
             return;
+
+        if (_pendingMenuVideoPauseRetries > 0)
+        {
+            if (!IsMenuVideoPauseEnabled())
+            {
+                _pendingMenuVideoPauseRetries = 0;
+            }
+            else
+            {
+                int frame = Time.frameCount;
+                if (frame - _lastMenuVideoRetryFrame >= IdleCheckFrameInterval)
+                {
+                    _lastMenuVideoRetryFrame = frame;
+                    _pendingMenuVideoPauseRetries--;
+                    PauseMenuVideos();
+                }
+            }
+        }
 
         if (RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.SortOpaqueByMaterial))
         {
@@ -205,6 +227,7 @@ internal static class RaidFixes
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
         LandedAirdropIds.Clear();
+        _pendingMenuVideoPauseRetries = 0;
 
         _log = null;
         _initialized = false;
@@ -237,11 +260,16 @@ internal static class RaidFixes
         if (__instance == null || !RuntimeGate.InRaid || RuntimeGate.InHideout || !IsMenuVideoPauseEnabled())
             return;
 
-        // Note: if a VideoPlayer inside the newly initialized root is still asynchronously preparing
-        // at Init() return time, PauseMenuVideos() in Tick() catches and pauses it once prepared.
+        // If any VideoPlayer inside the newly initialized root is still asynchronously preparing
+        // at Init() return time, schedule bounded Tick() retries so it pauses once prepared.
         try
         {
             PauseVideoRootPlayers(__instance);
+            if (HasUnpausedActiveMenuVideo(__instance))
+            {
+                _pendingMenuVideoPauseRetries = 30;
+                _lastMenuVideoRetryFrame = Time.frameCount;
+            }
         }
         catch (Exception ex)
         {
@@ -320,6 +348,35 @@ internal static class RaidFixes
             for (int i = 0; i < holderPlayers.Length; i++)
                 TryPauseMenuVideo(holderPlayers[i]);
         }
+    }
+
+    private static bool HasUnpausedActiveMenuVideo(VideoEnvironmentUIRoot? root)
+    {
+        if (root == null)
+            return false;
+
+        if (root._videoPlayers != null)
+        {
+            for (int i = 0; i < root._videoPlayers.Length; i++)
+            {
+                VideoPlayer? vp = root._videoPlayers[i];
+                if (vp != null && vp.isActiveAndEnabled && !PausedMenuVideoIds.Contains(vp.GetInstanceID()))
+                    return true;
+            }
+        }
+
+        if (root._videoHolderGameObject != null)
+        {
+            VideoPlayer[] holderPlayers = root._videoHolderGameObject.GetComponentsInChildren<VideoPlayer>(includeInactive: false);
+            for (int i = 0; i < holderPlayers.Length; i++)
+            {
+                VideoPlayer? vp = holderPlayers[i];
+                if (vp != null && vp.isActiveAndEnabled && !PausedMenuVideoIds.Contains(vp.GetInstanceID()))
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private static void TryPauseMenuVideo(VideoPlayer? vp)

@@ -527,7 +527,7 @@ internal static class CombatPhysicsOpt
 
             // Force full 50 Hz snapping on elevation changes, slopes (> ~5.7 deg pitch/roll), or teleports/respawns.
             // Check both current transform.up.y and post-snap LastUpY because MoveByPathSpline lerps pitch toward
-            // horizontal; very gentle slopes (< 5.7 deg) with sub-5 mm per-tick height change may step at 25 Hz.
+            // horizontal; very gentle slopes (< 5.7 deg) with sub-20 mm per-tick height change may step at 25 Hz.
             if (Math.Abs(pos.y - state.LastPos.y) > VehicleFlatDeltaYMax
                 || state.LastSnapDeltaY > VehicleFlatDeltaYMax
                 || vehicleTr.up.y < VehicleFlatUpYMin

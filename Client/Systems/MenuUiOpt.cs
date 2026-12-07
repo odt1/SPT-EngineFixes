@@ -430,6 +430,8 @@ internal static class MenuUiOpt
         _tlsEftSerializer = null;
         _tlsEftConvertersCount = 0;
         _tlsDefaultSettings = null;
+        _tlsEftSettingsRef = null;
+        _tlsEftSettingsConvertersCount = 0;
         _extraSizeStack?.Clear();
     }
 
@@ -907,9 +909,12 @@ internal static class MenuUiOpt
             && GetSerializerConvertersCount(s) == expectedConvertersCount;
     }
 
-    private static JsonSerializer BorrowDefaultSerializer(out int expectedConvertersCount)
+    private static JsonSerializer BorrowDefaultSerializer(
+        out int expectedConvertersCount,
+        out Func<JsonSerializerSettings>? borrowedDefaultSettings)
     {
         var curDefault = JsonConvert.DefaultSettings;
+        borrowedDefaultSettings = curDefault;
         if (!ReferenceEquals(_tlsDefaultSettings, curDefault))
         {
             _tlsDefaultSettings = curDefault;
@@ -917,6 +922,8 @@ internal static class MenuUiOpt
             _tlsDefaultConvertersCount = 0;
             _tlsEftSerializer = null;
             _tlsEftConvertersCount = 0;
+            _tlsEftSettingsRef = null;
+            _tlsEftSettingsConvertersCount = 0;
         }
 
         var ser = _tlsDefaultSerializer;
@@ -932,11 +939,17 @@ internal static class MenuUiOpt
         return ser;
     }
 
-    private static void ReturnDefaultSerializer(JsonSerializer ser, int expectedConvertersCount, bool faulted)
+    private static void ReturnDefaultSerializer(
+        JsonSerializer ser,
+        int expectedConvertersCount,
+        Func<JsonSerializerSettings>? borrowedDefaultSettings,
+        bool faulted)
     {
+        var curDefault = JsonConvert.DefaultSettings;
         if (!faulted
             && _tlsDefaultSerializer == null
-            && ReferenceEquals(_tlsDefaultSettings, JsonConvert.DefaultSettings)
+            && ReferenceEquals(borrowedDefaultSettings, curDefault)
+            && ReferenceEquals(_tlsDefaultSettings, curDefault)
             && CanReuseSerializer(ser, expectedConvertersCount))
         {
             _tlsDefaultSerializer = ser;
@@ -944,11 +957,19 @@ internal static class MenuUiOpt
         }
     }
 
-    private static JsonSerializer BorrowEftSerializer(out int expectedConvertersCount)
+    private static JsonSerializer BorrowEftSerializer(
+        out int expectedConvertersCount,
+        out Func<JsonSerializerSettings>? borrowedDefaultSettings,
+        out JsonSerializerSettings? borrowedEftSettings,
+        out int borrowedEftSettingsConvCount)
     {
         var curDefault = JsonConvert.DefaultSettings;
         var eftSettings = EftJsonConverters.SerializerSettings;
         var eftSettingsConvCount = eftSettings?.Converters?.Count ?? 0;
+        borrowedDefaultSettings = curDefault;
+        borrowedEftSettings = eftSettings;
+        borrowedEftSettingsConvCount = eftSettingsConvCount;
+
         if (!ReferenceEquals(_tlsDefaultSettings, curDefault))
         {
             _tlsDefaultSettings = curDefault;
@@ -983,14 +1004,24 @@ internal static class MenuUiOpt
         return ser;
     }
 
-    private static void ReturnEftSerializer(JsonSerializer ser, int expectedConvertersCount, bool faulted)
+    private static void ReturnEftSerializer(
+        JsonSerializer ser,
+        int expectedConvertersCount,
+        Func<JsonSerializerSettings>? borrowedDefaultSettings,
+        JsonSerializerSettings? borrowedEftSettings,
+        int borrowedEftSettingsConvCount,
+        bool faulted)
     {
+        var curDefault = JsonConvert.DefaultSettings;
         var eftSettings = EftJsonConverters.SerializerSettings;
         var eftSettingsConvCount = eftSettings?.Converters?.Count ?? 0;
         if (!faulted
             && _tlsEftSerializer == null
-            && ReferenceEquals(_tlsDefaultSettings, JsonConvert.DefaultSettings)
+            && ReferenceEquals(borrowedDefaultSettings, curDefault)
+            && ReferenceEquals(_tlsDefaultSettings, curDefault)
+            && ReferenceEquals(borrowedEftSettings, eftSettings)
             && ReferenceEquals(_tlsEftSettingsRef, eftSettings)
+            && borrowedEftSettingsConvCount == eftSettingsConvCount
             && _tlsEftSettingsConvertersCount == eftSettingsConvCount
             && CanReuseSerializer(ser, expectedConvertersCount))
         {
@@ -1001,7 +1032,11 @@ internal static class MenuUiOpt
 
     private static void PopulateFromJToken(JToken token, object target)
     {
-        var ser = BorrowEftSerializer(out var expectedConvertersCount);
+        var ser = BorrowEftSerializer(
+            out var expectedConvertersCount,
+            out var borrowedDefaultSettings,
+            out var borrowedEftSettings,
+            out var borrowedEftSettingsConvCount);
         var faulted = false;
         try
         {
@@ -1015,13 +1050,19 @@ internal static class MenuUiOpt
         }
         finally
         {
-            ReturnEftSerializer(ser, expectedConvertersCount, faulted);
+            ReturnEftSerializer(
+                ser,
+                expectedConvertersCount,
+                borrowedDefaultSettings,
+                borrowedEftSettings,
+                borrowedEftSettingsConvCount,
+                faulted);
         }
     }
 
     private static object? DeserializeFromJToken(JToken token, Type targetType)
     {
-        var ser = BorrowDefaultSerializer(out var expectedConvertersCount);
+        var ser = BorrowDefaultSerializer(out var expectedConvertersCount, out var borrowedDefaultSettings);
         var faulted = false;
         try
         {
@@ -1034,7 +1075,7 @@ internal static class MenuUiOpt
         }
         finally
         {
-            ReturnDefaultSerializer(ser, expectedConvertersCount, faulted);
+            ReturnDefaultSerializer(ser, expectedConvertersCount, borrowedDefaultSettings, faulted);
         }
     }
 
@@ -2849,7 +2890,15 @@ internal static class MenuUiOpt
 
             if (!hasAnyHub)
             {
-                return true;
+                // Apply vanilla Delegate.Remove atomically against `cur` inside the loop so a
+                // concurrent SubscribeIntoBacking promotion into a hub cannot cause a lost unsubscribe.
+                var afterVanilla = Delegate.Remove(cur, value) as TDelegate;
+                if (ReferenceEquals(afterVanilla, cur)
+                    || ReferenceEquals(Interlocked.CompareExchange(ref backing, afterVanilla!, cur), cur))
+                {
+                    return false;
+                }
+                continue;
             }
 
             // If `value` itself is multicast on a mixed list, a contiguous subsequence could span a

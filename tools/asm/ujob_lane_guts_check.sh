@@ -13,10 +13,10 @@ as --64 "$DIR/ujob_lane_guts.s" -o "$TMPDIR_WORK/lg.o"
 objcopy -O binary -j .text "$TMPDIR_WORK/lg.o" "$TMPDIR_WORK/lg.bin"
 nm -n "$TMPDIR_WORK/lg.o" > "$TMPDIR_WORK/lg.syms"
 
-"$PY" - "$DIR/../../Client/NativePatches/UnityJobWaitPatch.cs" "$DLL" "$TMPDIR_WORK/lg.bin" "$TMPDIR_WORK/lg.syms" "$TMPDIR_WORK/bytes.h" <<'PY'
+"$PY" - "$DIR/../../Client/NativePatches/UnityJobWaitPatch.cs" "$DLL" "$TMPDIR_WORK/lg.bin" "$TMPDIR_WORK/lg.syms" "$TMPDIR_WORK/fn.bin" "$TMPDIR_WORK/bytes.h" <<'PY'
 import re, struct, sys
 
-cs_path, dll_path, bin_path, syms_path, out_h = sys.argv[1:]
+cs_path, dll_path, bin_path, syms_path, fn_out, out_h = sys.argv[1:]
 src = open(cs_path, encoding="utf-8").read()
 
 def extract_array(name):
@@ -58,9 +58,26 @@ assert read_rva(0x5779D6, 5) == tso_orig, "RVA 0x5779D6 mismatch"
 assert read_rva(0x578007, 5) == tso_orig, "RVA 0x578007 mismatch"
 assert extract_array("TsoFenceNop") == bytes([0x0F, 0x1F, 0x44, 0x00, 0x00])
 
+# Verify surrounding Load->Load instructions around both TSO fence sites:
+#   handle_ring_t::try_dequeue: 0x5779CA mov r10,[rcx]; ... 0x5779D6 lock or [rsp],0; 0x5779DB mov rax,[rcx+0x40]
+#   lane_try_steal:             0x578000 mov r10,[rsi+0xc0]; 0x578007 lock or [rsp],0; 0x57800C mov rax,[rsi+0x100]
+assert read_rva(0x5779CA, 3) == bytes([0x4C, 0x8B, 0x11]), "RVA 0x5779CA (try_dequeue Load top) mismatch"
+assert read_rva(0x5779DB, 4) == bytes([0x48, 0x8B, 0x41, 0x40]), "RVA 0x5779DB (try_dequeue Load bottom) mismatch"
+assert read_rva(0x578000, 7) == bytes([0x4C, 0x8B, 0x96, 0xC0, 0x00, 0x00, 0x00]), "RVA 0x578000 (lane_try_steal Load top) mismatch"
+assert read_rva(0x57800C, 7) == bytes([0x48, 0x8B, 0x86, 0x00, 0x01, 0x00, 0x00]), "RVA 0x57800C (lane_try_steal Load bottom) mismatch"
+
 lg_orig = extract_array("LaneGutsOriginal")
 assert len(lg_orig) == 24
 assert read_rva(0x578460, 24) == lg_orig, "RVA 0x578460 mismatch"
+
+# Verify lane_guts landing instructions at both cave exits:
+#   0x578478: lock or dword ptr [rsp], r13d
+#   0x578588: mov eax, dword ptr [r14+0x3c]
+assert read_rva(0x578478, 5) == bytes([0xF0, 0x44, 0x09, 0x2C, 0x24]), "RVA 0x578478 (nonempty landing) mismatch"
+assert read_rva(0x578588, 4) == bytes([0x41, 0x8B, 0x46, 0x3C]), "RVA 0x578588 (empty landing) mismatch"
+
+# Dump full lane_guts (0x578420..0x57873A) for CFG interior-jump audit
+open(fn_out, "wb").write(read_rva(0x578420, 0x57873A - 0x578420))
 
 syms = {}
 for line in open(syms_path):
@@ -91,7 +108,42 @@ with open(out_h, "w") as f:
     f.write(f"#define EMPTY_SLOT {em_slot}\n")
     f.write("static const unsigned char CAVE_BYTES[] = {" + ",".join(f"0x{b:02X}" for b in routine) + "};\n")
 
-print(f"bytes OK: TryDequeueTso (5B @ 0x5779D6), LaneTryStealTso (5B @ 0x578007), LaneGutsEmptyFast ({len(routine)}B @ 0x578460)")
+print(f"bytes OK: TryDequeueTso (5B @ 0x5779D6 + Load->Load), LaneTryStealTso (5B @ 0x578007 + Load->Load), LaneGutsEmptyFast ({len(routine)}B @ 0x578460 -> 0x578478 / 0x578588)")
+PY
+
+objdump -D -b binary -m i386:x86-64 -M intel --adjust-vma=0x578420 "$TMPDIR_WORK/fn.bin" > "$TMPDIR_WORK/fn.dis"
+"$PY" - "$TMPDIR_WORK/fn.dis" <<'PY'
+import re, sys
+
+insns = []
+for ln in open(sys.argv[1], encoding="utf-8"):
+    m = re.match(r'^\s*([0-9a-f]+):\s+([0-9a-f ]+?)\t(\S+)(?:\s+(.*))?$', ln)
+    if m:
+        insns.append((int(m.group(1), 16), m.group(3), m.group(4) or ""))
+
+addrs = {a for a, _, _ in insns}
+lo, hi, empty_tgt = 0x578460, 0x578478, 0x578588
+assert lo in addrs and hi in addrs and empty_tgt in addrs, (
+    f"non-instruction boundary: lo={hex(lo)}({lo in addrs}) hi={hex(hi)}({hi in addrs}) empty={hex(empty_tgt)}({empty_tgt in addrs})"
+)
+
+entry_jumps = []
+checked = 0
+for a, mnem, ops in insns:
+    if mnem.startswith("j") or mnem == "call":
+        tm = re.match(r'^0x([0-9a-f]+)\b', ops.strip())
+        if tm:
+            checked += 1
+            tgt = int(tm.group(1), 16)
+            assert not (lo < tgt < hi), (
+                f"branch from {hex(a)} enters interior ({hex(lo)}, {hex(hi)}) at {hex(tgt)}"
+            )
+            if tgt == lo:
+                entry_jumps.append(hex(a))
+
+assert checked >= 20, f"expected >=20 direct branches in lane_guts, saw {checked}"
+assert len(entry_jumps) >= 2, f"expected >=2 loop entry jumps to 0x578460, saw {entry_jumps}"
+print(f"cfg-safety OK [lane_guts]: exact boundaries [0x578460, 0x578478) & 0x578588, 0 interior jumps across {checked} branches, entry jumps from {entry_jumps}")
 PY
 
 cat > "$TMPDIR_WORK/harness.s" <<'EOF'
@@ -111,7 +163,11 @@ run_cave_asm:
     push r13
     push r14
     push r15
-    mov  rbx, r8
+    sub  rsp, 0x18          # 8 pushes (64B) + ret (8B) + 0x18 (24B) = 96B -> rsp % 16 == 0
+    mov  qword ptr [rsp + 0x08], rdx
+    mov  qword ptr [rsp + 0x10], r8
+    mov  rbx, 0xBBBBBBBBBBBBBBBB
+    mov  rsi, 0x5151515151515151
     mov  rdi, rdx
     mov  r12, 0x1212121212121212
     xor  r13, r13
@@ -130,6 +186,14 @@ stub_empty:
 .Lverify:
     cmp  rbp, rsp
     jne  .Lclobber
+    mov  rcx, 0xBBBBBBBBBBBBBBBB
+    cmp  rbx, rcx
+    jne  .Lclobber
+    mov  rcx, 0x5151515151515151
+    cmp  rsi, rcx
+    jne  .Lclobber
+    cmp  rdi, qword ptr [rsp + 0x08]
+    jne  .Lclobber
     mov  rcx, 0x1212121212121212
     cmp  r12, rcx
     jne  .Lclobber
@@ -141,13 +205,15 @@ stub_empty:
     mov  rcx, 0x1515151515151515
     cmp  r15, rcx
     jne  .Lclobber
-    mov  qword ptr [rbx], r9
+    mov  rcx, qword ptr [rsp + 0x10]
+    mov  qword ptr [rcx], r9
     jmp  .Ldone
 
 .Lclobber:
     mov  eax, -1
 
 .Ldone:
+    add  rsp, 0x18
     pop  r15
     pop  r14
     pop  r13

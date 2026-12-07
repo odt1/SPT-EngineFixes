@@ -19,7 +19,8 @@ internal static class MipStreamingMath
     public const float MaxDxgiVramCeilingFraction = 0.88f;
     public const float DxgiReserveFraction = 0.12f;
     public const float DxgiMinReserveMb = 768f;
-    public const float UmaDedicatedThresholdMb = 1024f;
+    public const float UmaDedicatedThresholdMb = 4096f;
+    public const float UmaMinBudgetAnchorMb = 1024f;
     public const float UmaBudgetMultiplier = 1.5f;
     public const float UmaDxgiCeilingFraction = 0.85f;
     public const float UmaSystemRamCapFraction = 0.50f;
@@ -63,8 +64,8 @@ internal static class MipStreamingMath
     /// When dxgiLocalBudgetMb &gt; 0 (live WDDM OS budget minus DWM/background apps), caps the ceiling
     /// against both dxgiLocalBudgetMb - max(768 MB, 12%) and 88% of physical VRAM so 6-8 GB GPUs
     /// tighten automatically under external VRAM pressure while avoiding false starvation on clean desktops.
-    /// Detects integrated/UMA adapters (dedicated VRAM &lt;= 1024 MB while WDDM budget &gt; 1.5x) so APUs
-    /// with 512 MB BIOS carve-outs scale from their real WDDM shared budget (capped by system RAM).
+    /// Detects integrated/UMA adapters (dedicated VRAM &lt;= 4096 MB while WDDM budget &gt; 1.5x) so APUs
+    /// and handhelds with 512 MB - 4 GB BIOS carve-outs scale from their real WDDM shared budget (capped by system RAM).
     /// Sets isLowHeadroom when nonStreamingMb leaves less than 512 MB inside the final budget.
     /// </summary>
     public static float ComputeMemoryBudgetMb(
@@ -132,13 +133,13 @@ internal static class MipStreamingMath
             return fallback;
         }
 
-        // Detect UMA / integrated APUs (e.g. 512 MB BIOS carveout with ~7.2 GB WDDM local budget).
+        // Detect UMA / integrated APUs (512 MB - 4 GB BIOS carveouts with a larger WDDM shared budget).
         // Discrete GPUs always have dxgiLocalBudgetMb <= dedicated VRAM, never > 1.5x.
         float refDedicatedMb = safeDedicated > 0f ? safeDedicated : (gpuVramMb > 0 ? gpuVramMb : 0f);
         bool isUma = safeDxgiBudget > 0f
             && refDedicatedMb > 0f
             && refDedicatedMb <= UmaDedicatedThresholdMb
-            && safeDxgiBudget > Math.Max(refDedicatedMb, UmaDedicatedThresholdMb) * UmaBudgetMultiplier;
+            && safeDxgiBudget > Math.Max(refDedicatedMb, UmaMinBudgetAnchorMb) * UmaBudgetMultiplier;
 
         float pct = Clamp(vramBudgetPercent, 25, 80) / 100f;
         float ceiling;
@@ -249,6 +250,37 @@ internal static class MipStreamingMath
         bool isLowHeadroom,
         out bool shouldClearRequest)
     {
+        return ComputeGpuDrivenTargetMip(
+            textureQuality,
+            applySdMode,
+            minDistToBoundsM,
+            fullDetailDistM,
+            halfDetailDistM,
+            mipmapCount,
+            isLowHeadroom,
+            maxLevelReduction: int.MaxValue,
+            activeMipmapLimit: 0,
+            out shouldClearRequest);
+    }
+
+    /// <summary>
+    /// Overload that accounts for Unity 2022.3's Texture2D_Set_Custom_PropMinimumMipmapLevel clamp
+    /// against streamingMipmapsMaxLevelReduction - activeMipmapLimit. Any target mip &gt;= that
+    /// effective reduction floor cannot sharpen beyond Unity's default reduction and sets
+    /// shouldClearRequest = true to avoid futile 0.5 Hz setter retries.
+    /// </summary>
+    public static int ComputeGpuDrivenTargetMip(
+        int textureQuality,
+        bool applySdMode,
+        float minDistToBoundsM,
+        float fullDetailDistM,
+        float halfDetailDistM,
+        int mipmapCount,
+        bool isLowHeadroom,
+        int maxLevelReduction,
+        int activeMipmapLimit,
+        out bool shouldClearRequest)
+    {
         if (mipmapCount <= 1 || float.IsNaN(minDistToBoundsM) || float.IsInfinity(minDistToBoundsM) || minDistToBoundsM > halfDetailDistM)
         {
             shouldClearRequest = true;
@@ -266,6 +298,17 @@ internal static class MipStreamingMath
             mip = 0;
         else if (mip > maxMip)
             mip = maxMip;
+
+        if (maxLevelReduction != int.MaxValue)
+        {
+            int safeLimit = activeMipmapLimit > 0 ? activeMipmapLimit : 0;
+            int effectiveMaxReduction = maxLevelReduction > safeLimit ? maxLevelReduction - safeLimit : 0;
+            if (effectiveMaxReduction <= 0 || mip >= effectiveMaxReduction)
+            {
+                shouldClearRequest = true;
+                return 0;
+            }
+        }
 
         shouldClearRequest = false;
         return mip;

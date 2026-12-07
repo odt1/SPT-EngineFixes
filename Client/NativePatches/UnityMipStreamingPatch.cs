@@ -66,19 +66,28 @@ internal static class UnityMipStreamingPatch
 
     private static NativePatchEngine.BytePatch? _distSqPatch;
     private static NativePatchEngine.BytePatch? _combinePatch;
+    private static IntPtr _combineTarget;
+    private static IntPtr _combineFn;
+    private static IntPtr _combineLoop3Addr;
     private static bool _combineUsesAvx2;
+    private static bool _combineReady;
+    private static bool _combineAllocFailed;
     private static bool _ready;
     private static int _loggedActiveCount;
 
-    public static bool IsActive =>
-        (_distSqPatch != null && _distSqPatch.Applied)
-        || (_combinePatch != null && _combinePatch.Applied);
+    public static bool IsActive => _distSqPatch != null && _distSqPatch.Applied;
+    public static bool IsCombineActive => _combinePatch != null && _combinePatch.Applied;
 
     internal static void Init(ManualLogSource log)
     {
         _distSqPatch = null;
         _combinePatch = null;
+        _combineTarget = IntPtr.Zero;
+        _combineFn = IntPtr.Zero;
+        _combineLoop3Addr = IntPtr.Zero;
         _combineUsesAvx2 = false;
+        _combineReady = false;
+        _combineAllocFailed = false;
         _ready = false;
         _loggedActiveCount = 0;
 
@@ -112,26 +121,20 @@ internal static class UnityMipStreamingPatch
         }
         else
         {
-            byte[] caveCode = (byte[])CombineRoutine.Clone();
-            NativePatchEngine.WriteUInt64(caveCode, CombineFnSlot, unchecked((ulong)combineFn.ToInt64()));
-            NativePatchEngine.WriteUInt64(caveCode, CombineLoop3Slot, unchecked((ulong)(unityBase + CombineLoop3Rva)));
-
-            IntPtr cave = NativePatchEngine.AllocateNearCave("Unity.MipCombine", combineTarget, caveCode);
-            if (cave != IntPtr.Zero)
+            _combineTarget = combineTarget;
+            _combineFn = combineFn;
+            _combineLoop3Addr = new IntPtr(unityBase + CombineLoop3Rva);
+            _combineUsesAvx2 = isAvx2;
+            _combineReady = true;
+            if (detailed)
             {
-                byte[] jmp = NativePatchEngine.MakeRel32Jump(combineTarget, cave, CombineOriginal.Length);
-                _combinePatch = new NativePatchEngine.BytePatch("Unity.MipCombine", combineTarget, CombineOriginal, jmp);
-                _combineUsesAvx2 = isAvx2;
-                if (detailed)
-                {
-                    log.LogInfo(
-                        $"[UnityMipStreamingPatch] Verified TextureStreamingCombineDesiredMipLevels+0xFF at 0x{combineTarget.ToInt64():X} "
-                        + $"-> cave 0x{cave.ToInt64():X} ({(isAvx2 ? "AVX2" : "SSE2")} @ 0x{combineFn.ToInt64():X}).");
-                }
+                log.LogInfo(
+                    $"[UnityMipStreamingPatch] Verified TextureStreamingCombineDesiredMipLevels+0xFF at 0x{combineTarget.ToInt64():X} "
+                    + $"({(isAvx2 ? "AVX2" : "SSE2")} @ 0x{combineFn.ToInt64():X}; cave deferred until activation).");
             }
         }
 
-        _ready = _distSqPatch != null || _combinePatch != null;
+        _ready = _distSqPatch != null || _combineReady;
     }
 
     internal static void Apply(ManualLogSource log)
@@ -151,13 +154,42 @@ internal static class UnityMipStreamingPatch
             _distSqPatch = null;
         }
 
+        if (want && _combineReady && _combinePatch == null && !_combineAllocFailed)
+        {
+            byte[] caveCode = (byte[])CombineRoutine.Clone();
+            NativePatchEngine.WriteUInt64(caveCode, CombineFnSlot, unchecked((ulong)_combineFn.ToInt64()));
+            NativePatchEngine.WriteUInt64(caveCode, CombineLoop3Slot, unchecked((ulong)_combineLoop3Addr.ToInt64()));
+
+            IntPtr cave = NativePatchEngine.AllocateNearCave("Unity.MipCombine", _combineTarget, caveCode);
+            if (cave != IntPtr.Zero)
+            {
+                byte[] jmp = NativePatchEngine.MakeRel32Jump(_combineTarget, cave, CombineOriginal.Length);
+                _combinePatch = new NativePatchEngine.BytePatch("Unity.MipCombine", _combineTarget, CombineOriginal, jmp);
+                bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
+                if (detailed)
+                {
+                    log.LogInfo(
+                        $"[UnityMipStreamingPatch] Allocated Unity.MipCombine cave at 0x{cave.ToInt64():X} "
+                        + $"({(_combineUsesAvx2 ? "AVX2" : "SSE2")} @ 0x{_combineFn.ToInt64():X}).");
+                }
+            }
+            else
+            {
+                log.LogError("[UnityMipStreamingPatch] Failed to allocate near cave for Unity.MipCombine; Loop 2 SIMD optimization disabled.");
+                _combineAllocFailed = true;
+                _combineReady = false;
+            }
+        }
+
         if (_combinePatch != null && !_combinePatch.SetEnabled(want, log) && want)
         {
             log.LogWarning("[UnityMipStreamingPatch] BytePatch failed for Unity.MipCombine; Loop 2 SIMD optimization disabled.");
             _combinePatch = null;
+            _combineReady = false;
+            _combineAllocFailed = true;
         }
 
-        _ready = _distSqPatch != null || _combinePatch != null;
+        _ready = _distSqPatch != null || _combinePatch != null || (_combineReady && !_combineAllocFailed);
 
         int activeCount = (_distSqPatch != null && _distSqPatch.Applied ? 1 : 0)
             + (_combinePatch != null && _combinePatch.Applied ? 1 : 0);
@@ -187,7 +219,12 @@ internal static class UnityMipStreamingPatch
             _distSqPatch.SetEnabled(false, log);
         _combinePatch = null;
         _distSqPatch = null;
+        _combineTarget = IntPtr.Zero;
+        _combineFn = IntPtr.Zero;
+        _combineLoop3Addr = IntPtr.Zero;
         _combineUsesAvx2 = false;
+        _combineReady = false;
+        _combineAllocFailed = false;
         _ready = false;
         _loggedActiveCount = 0;
     }

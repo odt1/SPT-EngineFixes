@@ -1196,6 +1196,20 @@ internal static class Program
                 }
             }
         }
+
+        // Transient external-lock invariant: if a group in [0, split) transiently fails TryForceCull
+        // and unlocks later, split stays strictly conservative (never orphans forced bits) and heals
+        // cleanly once split retreats past it and advances again.
+        float[] tMetrics = { 5f, 10f, 20f };
+        var tForced = new byte[3];
+        int tSplit = CullerBuildPolicy.StepSortedSplit(tMetrics, 0, 3, 0, 15f);
+        Assert(tSplit == 2, "advance past 5 and 10");
+        tForced[0] = 1; // slot 0 succeeded; slot 1 transiently failed TryForceCull -> tForced[1] = 0
+        int tRetreat = CullerBuildPolicy.StepSortedSplit(tMetrics, 0, 3, tSplit, 6f);
+        Assert(tRetreat == 1, "retreat below 10");
+        Assert(tForced[1] == 0, "transiently-unforced slot never gets over-unforced");
+        int tAdvance = CullerBuildPolicy.StepSortedSplit(tMetrics, 0, 3, tRetreat, 15f);
+        Assert(tAdvance == 2, "re-advancing retries slot 1 cleanly once unlocked");
     }
 
     private static void TestNativeCpuFeatures()
@@ -1732,10 +1746,11 @@ internal static class Program
         }
         Assert(sectionCount == 7, $"Expected 7 config sections, found {sectionCount}");
 
+        int totalBindCalls = Regex.Matches(src, @"\bBind(?:Standard|Advanced)\(config,").Count;
         int keyCount = 0;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenOrders = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Match m in Regex.Matches(src, @"Bind(?:Standard|Advanced)\(config,\s*(Section\w+),\s*""([^""]+)""[\s\S]*?"",\s*\r?\n\s*(\d+)\s*(?:,\s*new\s+AcceptableValueRange|\))"))
+        foreach (Match m in Regex.Matches(src, @"Bind(?:Standard|Advanced)\(config,\s*(Section\w+),\s*""([^""]+)""[\s\S]*?"",\s*(\d+)\s*(?:,\s*new\s+AcceptableValueRange|\))"))
         {
             string sec = m.Groups[1].Value;
             string key = m.Groups[2].Value;
@@ -1746,6 +1761,7 @@ internal static class Program
             keyCount++;
         }
         Console.WriteLine($"       Validated {sectionCount} sections and {keyCount} unique BepInEx config keys (0 forbidden chars, 0 duplicate Orders)");
+        Assert(keyCount == totalBindCalls, $"Config regex missed Bind calls: matched={keyCount}, totalBindCalls={totalBindCalls}");
         Assert(keyCount >= 40, $"Expected >= 40 config keys, found {keyCount}");
     }
 
@@ -2084,6 +2100,7 @@ internal static class Program
         CheckF(asmCSharp, "TextureQuadTree", "_workThreads");
         CheckF(asmCSharp, "TextureQuadTree", "_terminateTokenSource");
         CheckF(asmCSharp, "TextureQuadTree", "_terminateToken");
+        CheckF(asmCSharp, "TextureQuadTree", "ThreadSkipJob");
         CheckM(asmCSharp, "StaticDeferredDecalRenderer", "get_Instance", 0);
         CheckF(asmCSharp, "StaticDeferredDecalRenderer", "_texturesQuadTrees");
         CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "LoadPresetAsync", 1);
@@ -2428,7 +2445,24 @@ internal static class Program
         MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, float.NaN, 60f, 180f, 11, false, out bool gcNan);
         Assert(gcNan, "NaN distance clears request");
 
-        // 11. UMA / APU shared-memory budget sizing (EF-H1 regression: 512 MB BIOS carveout must NOT clamp to 512 MB)
+        // M2 regression: Unity clamps minimumMipmapLevel to maxLevelReduction - activeMipmapLimit;
+        // targets >= effectiveMaxReduction cannot sharpen beyond default floor and must clear instead of looping.
+        int gmClampOk = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 0, out bool gcClampOk);
+        Assert(!gcClampOk && gmClampOk == 0, $"High near with maxRed=2 -> mip 0 (got {gmClampOk})");
+        MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 90f, 60f, 180f, 11, true, maxLevelReduction: 2, activeMipmapLimit: 0, out bool gcClampAtFloor);
+        Assert(gcClampAtFloor, "High mid + lowHeadroom (mip=2 >= maxRed=2) must clear instead of write-looping");
+        MipStreamingMath.ComputeGpuDrivenTargetMip(2, true, 90f, 60f, 180f, 11, true, maxLevelReduction: 2, activeMipmapLimit: 0, out bool gcClampOverFloor);
+        Assert(gcClampOverFloor, "High+SDMode mid + lowHeadroom (mip=3 >= maxRed=2) must clear");
+        int gmLimit0 = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 1, out bool gcLimit0);
+        Assert(!gcLimit0 && gmLimit0 == 0, $"activeMipmapLimit=1 with maxRed=2 (eff=1): mip 0 stays active (got {gmLimit0})");
+        MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 90f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 1, out bool gcLimit1);
+        Assert(gcLimit1, "activeMipmapLimit=1 with maxRed=2 (eff=1): mip 1 clears");
+        MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 2, out bool gcLimitZero);
+        Assert(gcLimitZero, "activeMipmapLimit==maxRed (eff=0): mip 0 clears");
+        MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: int.MinValue, activeMipmapLimit: 2, out bool gcUnderflow);
+        Assert(gcUnderflow, "defensive int.MinValue maxLevelReduction clears without underflow");
+
+        // 11. UMA / APU shared-memory budget sizing (512 MB, 2 GB, and 4 GB ROG Ally carveouts + negative discrete bounds)
         float bUma = MipStreamingMath.ComputeMemoryBudgetMb(
             gpuVramMb: 512,
             vramBudgetPercent: 55,
@@ -2440,6 +2474,58 @@ internal static class Program
             systemRamMb: 16384,
             out bool lowUma);
         Assert(Math.Abs(bUma - (7200f * 0.55f)) < 1e-2f && !lowUma, $"UMA 512MB carveout / 7.2GB DXGI -> 3960 MB (got {bUma}, low={lowUma})");
+
+        // 2 GB APU carveout with 7.2 GB WDDM shared local budget -> UMA (> 2048 * 1.5 = 3072 MB)
+        float bUma2g = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 2048,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 2500f,
+            vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 7200f,
+            dxgiDedicatedVramMb: 2048f,
+            systemRamMb: 16384,
+            out bool lowUma2g);
+        Assert(Math.Abs(bUma2g - (7200f * 0.55f)) < 1e-2f && !lowUma2g, $"UMA 2GB carveout / 7.2GB DXGI -> 3960 MB (got {bUma2g}, low={lowUma2g})");
+
+        // 4 GB handheld/APU carveout (e.g., ROG Ally) with 12 GB WDDM shared local budget -> UMA (> 4096 * 1.5 = 6144 MB)
+        float bUma4g = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 4096,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 4000f,
+            vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 12000f,
+            dxgiDedicatedVramMb: 4096f,
+            systemRamMb: 32768,
+            out bool lowUma4g);
+        Assert(Math.Abs(bUma4g - (12000f * 0.55f)) < 1e-2f && !lowUma4g, $"UMA 4GB carveout / 12GB DXGI -> 6600 MB (got {bUma4g}, low={lowUma4g})");
+
+        // Negative boundary: 4 GB discrete GPU (DXGI 3600 <= 6144) stays discrete (3600 - 768 = 2832 MB ceiling)
+        float bDisc4g = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 4096,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 2500f,
+            vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 3600f,
+            dxgiDedicatedVramMb: 4096f,
+            systemRamMb: 32768,
+            out bool lowDisc4g);
+        Assert(Math.Abs(bDisc4g - (3600f - 768f)) < 1e-2f && lowDisc4g, $"Discrete 4GB GPU stays discrete (got {bDisc4g}, low={lowDisc4g})");
+
+        // Negative boundary: 512 MB carveout with tiny 1500 MB DXGI budget (<= 1024 * 1.5 = 1536) does NOT trigger UMA
+        float bTinyNotUma = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 512,
+            vramBudgetPercent: 55,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 0f,
+            vanillaMapBudgetMb: 1024f,
+            dxgiLocalBudgetMb: 1500f,
+            dxgiDedicatedVramMb: 512f,
+            systemRamMb: 16384,
+            out _);
+        Assert(Math.Abs(bTinyNotUma - 512f) < 1e-2f, $"512MB with 1500MB DXGI (<= 1536 anchor) stays non-UMA (got {bTinyNotUma})");
 
         // UMA with huge DXGI budget is still bounded by 50% of system RAM
         float bUmaRamCap = MipStreamingMath.ComputeMemoryBudgetMb(

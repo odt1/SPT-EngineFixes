@@ -352,18 +352,18 @@ public sealed class Plugin : BaseUnityPlugin
             bool wasInRaid = RuntimeGate.InRaid;
             bool isHideout = __instance is HideoutGameWorld || __instance is NarrateGameWorld;
             bool isRaid = !isHideout;
-            RuntimeGate.SetSceneState(inRaid: isRaid, inHideout: isHideout);
 
+            // Run any missed-Dispose raid teardown BEFORE flipping into the new scene state,
+            // preserving newly loaded LevelPhysicsSettings / LevelSettings budgets on back-to-back raids.
+            if (wasInRaid)
+            {
+                RuntimeGate.SetSceneState(inRaid: false, inHideout: false);
+                NotifyRaidEnd(preserveActiveSceneConfig: isRaid);
+            }
+
+            RuntimeGate.SetSceneState(inRaid: isRaid, inHideout: isHideout);
             if (isRaid)
-            {
-                if (wasInRaid)
-                    NotifyRaidEnd();
                 NotifyRaidStart();
-            }
-            else if (wasInRaid)
-            {
-                NotifyRaidEnd();
-            }
 
             RuntimeGate.RequestApplyFixes();
         }
@@ -418,7 +418,7 @@ public sealed class Plugin : BaseUnityPlugin
             RaidGcController.OnRaidStart();
     }
 
-    private static void NotifyRaidEnd()
+    private static void NotifyRaidEnd(bool preserveActiveSceneConfig = false)
     {
         if (!RuntimeGate.IsHeadless)
         {
@@ -437,9 +437,9 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
         {
             VolumetricLightOpt.OnRaidEnd();
-            MipStreamingFix.OnRaidEnd();
+            MipStreamingFix.OnRaidEnd(preserveActiveSceneConfig);
         }
-        PhysicsFixes.OnRaidEnd();
+        PhysicsFixes.OnRaidEnd(preserveActiveSceneConfig);
         VaultingPerfOpt.OnRaidEnd();
         CombatPhysicsOpt.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)

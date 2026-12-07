@@ -177,13 +177,19 @@ internal static class PhysicsFixes
         Apply();
     }
 
-    public static void OnRaidEnd()
+    public static void OnRaidEnd(bool preserveActiveSceneConfig = false)
     {
         _owedPhysicsTime = 0f;
-        RestoreBroadphaseRegionsIfApplied();
-        _regionsOwner = null;
-        _hasRegionState = false;
-        _appliedFinerRegions = false;
+        // On a back-to-back raid fallback (missed Dispose), LevelPhysicsSettings.ApplySettings()
+        // for the newly loaded map has already run before GameWorld.OnGameStarted(); preserve
+        // that live owner so FinerPhysicsBroadphase stays active in the new raid.
+        if (!preserveActiveSceneConfig || _regionsOwner == null)
+        {
+            RestoreBroadphaseRegionsIfApplied();
+            _regionsOwner = null;
+            _hasRegionState = false;
+            _appliedFinerRegions = false;
+        }
         RestoreHitColliderMatrix();
     }
 

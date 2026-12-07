@@ -113,7 +113,7 @@ internal static unsafe class UnityJobWaitPatch
     private static bool _nativeReady;
     private static bool _nativeFailed;
     private static bool _tsoInitialized;
-    private static bool _loggedOn;
+    private static int _loggedActiveCount;
     private static bool _defaultSpinObserved;
     private static ulong _defaultSpinNs;
     private static long _lastWrittenTicks = -1;
@@ -131,7 +131,7 @@ internal static unsafe class UnityJobWaitPatch
         _nativeReady = BuildVerifier.UnityPlayerMatched && BuildVerifier.UnityPlayerBase != IntPtr.Zero && NativeBridge.Available;
         _nativeFailed = false;
         _tsoInitialized = false;
-        _loggedOn = false;
+        _loggedActiveCount = 0;
         _lastWrittenTicks = -1;
         _workerErrorLogged = false;
 
@@ -226,10 +226,14 @@ internal static unsafe class UnityJobWaitPatch
             if (_patch != null && _patch.Applied)
                 _patch.SetEnabled(false, log);
 
-            if (CountAppliedPatches() == 0 && _loggedOn)
+            int remaining = CountAppliedPatches();
+            if (remaining != _loggedActiveCount)
             {
-                _loggedOn = false;
-                log.LogInfo("[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: OFF");
+                _loggedActiveCount = remaining;
+                if (remaining == 0)
+                    log.LogInfo("[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: OFF");
+                else
+                    log.LogWarning($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: partial OFF ({remaining}/4 still applied)");
             }
             return;
         }
@@ -301,14 +305,21 @@ internal static unsafe class UnityJobWaitPatch
             _laneGutsPatch.SetEnabled(true, log);
 
         int applied = CountAppliedPatches();
-        if (applied > 0 && !_loggedOn)
+        if (applied != _loggedActiveCount)
         {
-            _loggedOn = true;
-            bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
-            if (detailed)
-                log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4; spinCave=0x{_caveAddress.ToInt64():X}, cell=0x{_spinCell.ToInt64():X}, laneGutsCave=0x{_laneGutsCaveAddress.ToInt64():X})");
+            _loggedActiveCount = applied;
+            if (applied > 0)
+            {
+                bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
+                if (detailed)
+                    log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4; spinCave=0x{_caveAddress.ToInt64():X}, cell=0x{_spinCell.ToInt64():X}, laneGutsCave=0x{_laneGutsCaveAddress.ToInt64():X})");
+                else
+                    log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4)");
+            }
             else
-                log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4)");
+            {
+                log.LogInfo("[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: OFF");
+            }
         }
     }
 
@@ -333,7 +344,7 @@ internal static unsafe class UnityJobWaitPatch
         _nativeReady = false;
         _nativeFailed = false;
         _tsoInitialized = false;
-        _loggedOn = false;
+        _loggedActiveCount = 0;
         _lastWrittenTicks = -1;
         _defaultSpinObserved = false;
         _defaultSpinNs = 0;
