@@ -68,6 +68,12 @@ internal static class Program
         out ulong nonlocalBudgetBytes,
         out ulong dedicatedVramBytes);
 
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void EngineFixesCombineMipBatchesAvx2(void* resultsPtr, ulong batchCount, ulong texCount);
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void EngineFixesCombineMipBatchesSse2(void* resultsPtr, ulong batchCount, ulong texCount);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
 
@@ -104,6 +110,7 @@ internal static class Program
         Run("FastDelegateList FIFO/LIFO/re-entrancy/immutable", TestFastDelegateList);
         Run("ShadowCullMath distances, hysteresis & layers", TestShadowCullMath);
         Run("CullerBuildPolicy build deferral, cache TTL & scene chunking", TestCullerBuildPolicy);
+        Run("CullerBuildPolicy sorted cell split O(1)/O(delta) parity", TestSortedCellSplit);
         Run("CameraCullPolicy active/external/multi-camera classification", TestCameraCullPolicy);
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("PhysicsTriggerPolicy declared MonoBehaviour trigger classification", TestPhysicsTriggerPolicy);
@@ -116,6 +123,7 @@ internal static class Program
         Run("Native PatchBytesSafe multi-threaded stress (250 cycles)", TestNativePatchBytesSafeStress);
         Run("Native PatchBytesSafe concurrent patchers + thread churn", TestNativePatchBytesSafeConcurrentAndChurn);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
+        Run("Native CombineMipBatches AVX2 & SSE2 exact IEEE-754 parity", TestNativeMipCombineParity);
         Run("BepInEx config section & key character validation", TestBepInExConfigKeys);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
@@ -1014,6 +1022,182 @@ internal static class Program
         }
     }
 
+    private static void TestSortedCellSplit()
+    {
+        // Edge cases with non-zero start offset (sentinels outside [start, start + count) must never be read)
+        float[] edge = { float.NaN, 1f, 5f, 5f, 5f, 12f, float.PositiveInfinity, float.NaN };
+        const int start = 1;
+        const int count = 6;
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, 0, 0, 10f) == 0, "empty cell must stay 0");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 3, float.NaN) == 0, "NaN threshold must retreat to 0");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 3, float.NegativeInfinity) == 0, "-Inf threshold must retreat to 0");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 0, 1f) == 0, "exact min equality must stay 0 (strict <)");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 0, 5f) == 1, "threshold=5 excludes duplicate 5s");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 1, 5.001f) == 4, "threshold=5.001 crosses all duplicate 5s");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 4, float.PositiveInfinity) == 5, "+Inf metric stays unforced under +Inf threshold");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 5, 5f) == 1, "retreat across duplicate 5s lands at 1");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, -5, 6f) == 4, "negative split clamps cleanly");
+        Assert(CullerBuildPolicy.StepSortedSplit(edge, start, count, 99, 6f) == 4, "overflow split clamps cleanly");
+
+        // 10,000-step randomized differential parity test against naive O(N) linear scan,
+        // including duplicate metrics, +Inf entries, externally-locked groups, and SetAllForced/Unforced transitions.
+        var rng = new Random(0x5017C311);
+        for (int trial = 0; trial < 20; trial++)
+        {
+            int n = 1 + rng.Next(64);
+            int pad = 3;
+            var metrics = new float[pad + n + pad];
+            for (int i = 0; i < metrics.Length; i++)
+                metrics[i] = float.NaN;
+
+            var cellMetrics = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                int kind = rng.Next(12);
+                cellMetrics[i] = kind == 0
+                    ? float.PositiveInfinity
+                    : (kind <= 3 ? (1 + rng.Next(4)) * 10f : (float)(0.5 + rng.NextDouble() * 120.0));
+            }
+            Array.Sort(cellMetrics);
+            Array.Copy(cellMetrics, 0, metrics, pad, n);
+
+            var externLocked = new bool[n];
+            for (int i = 0; i < n; i++)
+                externLocked[i] = rng.Next(10) == 0;
+
+            var fastForced = new byte[n];
+            var refForced = new byte[n];
+            int fastCount = 0;
+            int refCount = 0;
+            int split = 0;
+            byte appliedState = 0; // 0 = Unforced, 1 = Forced, 2 = Mixed
+
+            for (int step = 0; step < 500; step++)
+            {
+                int op = rng.Next(10);
+                if (op == 0)
+                {
+                    // SetCellAllForced
+                    if (appliedState != 1)
+                    {
+                        for (int i = split; i < n; i++)
+                        {
+                            if (fastForced[i] == 0 && !externLocked[i])
+                            {
+                                fastForced[i] = 1;
+                                fastCount++;
+                            }
+                        }
+                        split = n;
+                        appliedState = 1;
+                    }
+
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (refForced[i] == 0 && !externLocked[i])
+                        {
+                            refForced[i] = 1;
+                            refCount++;
+                        }
+                    }
+                }
+                else if (op == 1)
+                {
+                    // SetCellAllUnforced
+                    if (appliedState != 0)
+                    {
+                        for (int i = 0; i < split; i++)
+                        {
+                            if (fastForced[i] != 0)
+                            {
+                                fastForced[i] = 0;
+                                fastCount--;
+                            }
+                        }
+                        split = 0;
+                        appliedState = 0;
+                    }
+
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (refForced[i] != 0)
+                        {
+                            refForced[i] = 0;
+                            refCount--;
+                        }
+                    }
+                }
+                else
+                {
+                    // ApplyCellPerGroupThreshold (mix of smooth drift, jumps, boundary values, NaN, +/-Inf)
+                    float thresh;
+                    int tKind = rng.Next(20);
+                    if (tKind == 0) thresh = float.NaN;
+                    else if (tKind == 1) thresh = float.NegativeInfinity;
+                    else if (tKind == 2) thresh = float.PositiveInfinity;
+                    else if (tKind <= 5) thresh = cellMetrics[rng.Next(n)];
+                    else thresh = (float)(rng.NextDouble() * 140.0 - 5.0);
+
+                    int oldSplit = split;
+                    int newSplit = CullerBuildPolicy.StepSortedSplit(metrics, pad, n, oldSplit, thresh);
+                    if (newSplit > oldSplit)
+                    {
+                        for (int i = oldSplit; i < newSplit; i++)
+                        {
+                            if (fastForced[i] == 0 && !externLocked[i])
+                            {
+                                fastForced[i] = 1;
+                                fastCount++;
+                            }
+                        }
+                    }
+                    else if (newSplit < oldSplit)
+                    {
+                        for (int i = newSplit; i < oldSplit; i++)
+                        {
+                            if (fastForced[i] != 0)
+                            {
+                                fastForced[i] = 0;
+                                fastCount--;
+                            }
+                        }
+                    }
+                    if (newSplit != oldSplit)
+                    {
+                        split = newSplit;
+                        appliedState = newSplit == 0 ? (byte)0 : (newSplit == n ? (byte)1 : (byte)2);
+                    }
+
+                    // Reference O(N) scan
+                    for (int i = 0; i < n; i++)
+                    {
+                        bool tooFar = cellMetrics[i] < thresh;
+                        if (tooFar)
+                        {
+                            if (refForced[i] == 0 && !externLocked[i])
+                            {
+                                refForced[i] = 1;
+                                refCount++;
+                            }
+                        }
+                        else if (refForced[i] != 0)
+                        {
+                            refForced[i] = 0;
+                            refCount--;
+                        }
+                    }
+                }
+
+                Assert(fastCount == refCount, $"trial={trial} step={step}: forcedCount mismatch fast={fastCount} ref={refCount}");
+                for (int i = 0; i < n; i++)
+                {
+                    Assert(fastForced[i] == refForced[i],
+                        $"trial={trial} step={step} i={i}: forced mismatch fast={fastForced[i]} ref={refForced[i]} split={split}");
+                }
+            }
+        }
+    }
+
     private static void TestNativeCpuFeatures()
     {
         uint feat = EngineFixesCpuFeatures();
@@ -1053,6 +1237,164 @@ internal static class Program
             $"       DXGI VRAM: local={localUsage / 1048576.0:F0}/{localBudget / 1048576.0:F0} MB, " +
             $"nonlocal={nonlocalUsage / 1048576.0:F0}/{nonlocalBudget / 1048576.0:F0} MB, " +
             $"dedicated={dedicatedVram / 1048576.0:F0} MB");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeBatchEntry
+    {
+        public float DistSq;
+        public byte Mip;
+        public byte Pad0;
+        public byte Pad1;
+        public byte Pad2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeBatchVec
+    {
+        public IntPtr Data;
+        public ulong Reserved;
+        public ulong Size;
+        public ulong Capacity;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeFinalMipEntry
+    {
+        public float DistSq;
+        public byte CalculatedMip;
+        public byte DesiredMip;
+        public byte TargetMip;
+        public byte Pad;
+        public uint SortKey;
+    }
+
+    private static unsafe void TestNativeMipCombineParity()
+    {
+        bool hasAvx2 = (EngineFixesCpuFeatures() & 1u) != 0;
+        var rng = new Random(0x41B0C0DE);
+        const int batchCount = 37;
+        const int texCount = 1031;
+
+        var initial = new NativeFinalMipEntry[texCount];
+        for (int i = 0; i < texCount; i++)
+        {
+            float d = i switch
+            {
+                0 => BitConverter.Int32BitsToSingle(0x00000000),      // +0.0
+                1 => BitConverter.Int32BitsToSingle(unchecked((int)0x80000000)), // -0.0
+                2 => BitConverter.Int32BitsToSingle(0x7FC00001),      // qNaN
+                3 => 10f,
+                4 => float.PositiveInfinity,
+                _ => (float)(rng.NextDouble() * 50000.0),
+            };
+            initial[i] = new NativeFinalMipEntry
+            {
+                DistSq = d,
+                CalculatedMip = (byte)rng.Next(256),
+                DesiredMip = (byte)rng.Next(256),
+                TargetMip = (byte)rng.Next(256),
+                Pad = (byte)(0x5Au ^ (i & 0xFF)),
+                SortKey = 0xCAFEBABEu ^ (uint)i,
+            };
+        }
+
+        var batchArrays = new NativeBatchEntry[batchCount][];
+        var batchHandles = new GCHandle[batchCount];
+        var batchVecs = new NativeBatchVec[batchCount];
+        try
+        {
+            for (int b = 0; b < batchCount; b++)
+            {
+                int n = b == 1 ? 0 : (b == 2 ? 515 : (b == 3 ? 7 : texCount));
+                var arr = new NativeBatchEntry[n + 1];
+                for (int i = 0; i < n; i++)
+                {
+                    float d = (b == 0 && i == 0) ? BitConverter.Int32BitsToSingle(unchecked((int)0x80000000))
+                        : (b == 0 && i == 1) ? BitConverter.Int32BitsToSingle(0x00000000)
+                        : (b == 0 && i == 2) ? 1f
+                        : (b == 0 && i == 3) ? BitConverter.Int32BitsToSingle(0x7FC00002)
+                        : (b == 0 && i == 4) ? float.NegativeInfinity
+                        : (float)(rng.NextDouble() * 50000.0);
+                    arr[i] = new NativeBatchEntry
+                    {
+                        DistSq = d,
+                        Mip = (byte)rng.Next(256),
+                        Pad0 = (byte)rng.Next(256),
+                        Pad1 = (byte)rng.Next(256),
+                        Pad2 = (byte)rng.Next(256),
+                    };
+                }
+                batchArrays[b] = arr;
+                batchHandles[b] = GCHandle.Alloc(arr, GCHandleType.Pinned);
+                batchVecs[b] = new NativeBatchVec
+                {
+                    Data = b == 5 ? IntPtr.Zero : batchHandles[b].AddrOfPinnedObject(),
+                    Size = (ulong)n,
+                    Capacity = (ulong)n,
+                };
+            }
+
+            // Reference scalar reduction matching vanilla Loop 2 (comiss(acc, batch); cmova)
+            var expected = (NativeFinalMipEntry[])initial.Clone();
+            for (int b = 0; b < batchCount; b++)
+            {
+                if (batchVecs[b].Data == IntPtr.Zero)
+                    continue;
+                int n = (int)Math.Min(batchVecs[b].Size, (ulong)texCount);
+                NativeBatchEntry[] src = batchArrays[b];
+                for (int i = 0; i < n; i++)
+                {
+                    if (expected[i].DistSq > src[i].DistSq)
+                        expected[i].DistSq = src[i].DistSq;
+                    if (src[i].Mip < expected[i].CalculatedMip)
+                        expected[i].CalculatedMip = src[i].Mip;
+                }
+            }
+
+            void VerifyKernel(string name, Action<IntPtr, ulong, ulong> kernel)
+            {
+                var actual = (NativeFinalMipEntry[])initial.Clone();
+                byte* resultsBuf = stackalloc byte[0x70];
+                for (int i = 0; i < 0x70; i++) resultsBuf[i] = 0;
+
+                fixed (NativeBatchVec* pBatches = batchVecs)
+                fixed (NativeFinalMipEntry* pFinal = actual)
+                {
+                    *(IntPtr*)(resultsBuf + 0x10) = (IntPtr)pBatches;
+                    *(ulong*)(resultsBuf + 0x20) = (ulong)batchCount;
+                    *(IntPtr*)(resultsBuf + 0x50) = (IntPtr)pFinal;
+                    *(ulong*)(resultsBuf + 0x60) = (ulong)texCount;
+                    kernel((IntPtr)resultsBuf, (ulong)batchCount, (ulong)texCount);
+                }
+
+                for (int i = 0; i < texCount; i++)
+                {
+                    int gotBits = BitConverter.SingleToInt32Bits(actual[i].DistSq);
+                    int expBits = BitConverter.SingleToInt32Bits(expected[i].DistSq);
+                    Assert(gotBits == expBits, $"{name} distSq mismatch at {i}: got=0x{gotBits:X8} exp=0x{expBits:X8}");
+                    Assert(actual[i].CalculatedMip == expected[i].CalculatedMip,
+                        $"{name} calculatedMip mismatch at {i}: got={actual[i].CalculatedMip} exp={expected[i].CalculatedMip}");
+                    Assert(actual[i].DesiredMip == expected[i].DesiredMip
+                        && actual[i].TargetMip == expected[i].TargetMip
+                        && actual[i].Pad == expected[i].Pad
+                        && actual[i].SortKey == expected[i].SortKey,
+                        $"{name} clobbered untouched FinalMipEntry fields at {i}");
+                }
+            }
+
+            VerifyKernel("SSE2", (p, b, t) => EngineFixesCombineMipBatchesSse2(p.ToPointer(), b, t));
+            if (hasAvx2)
+                VerifyKernel("AVX2", (p, b, t) => EngineFixesCombineMipBatchesAvx2(p.ToPointer(), b, t));
+        }
+        finally
+        {
+            for (int b = 0; b < batchCount; b++)
+            {
+                if (batchHandles[b].IsAllocated)
+                    batchHandles[b].Free();
+            }
+        }
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -1617,7 +1959,6 @@ internal static class Program
         CheckF(unityCore, "UnityEngine.Rendering.CommandBuffer", "m_Ptr");
 
         // Culling & Shadows
-        CheckM(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneGroup", "UpdateSwitchQueuesMT", 0);
         CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.PerfectCullingCrossSceneGroup", "AllCrossGroups");
         CheckF(asmCSharp, "Koenigz.PerfectCulling.EFT.ScreenDistanceSwitcher", "AllSwitchers");
         CheckM(asmCSharp, "CullingManager", "Update", 0);

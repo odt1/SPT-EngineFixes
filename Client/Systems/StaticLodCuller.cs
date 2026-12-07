@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using BepInEx.Logging;
 using EFT;
@@ -14,7 +13,6 @@ using EFT.Vehicle;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
-using Koenigz.PerfectCulling;
 using Koenigz.PerfectCulling.EFT;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -38,7 +36,8 @@ namespace EngineFixes.Systems;
 ///   or CameraLodBiasController).
 /// - All native slot operations validate live NativePtr identity and skip lodCount >= 7 via
 ///   LodGroupNative.
-/// - PerfectCullingCrossSceneGroup.UpdateSwitchQueuesMT hook early-returns off the main thread.
+/// - Per-cell groups are sorted ascending by distance metric so partial-cell threshold updates
+///   run in O(1) when unchanged and O(delta) across only groups crossing the threshold.
 /// </summary>
 internal static class StaticLodCuller
 {
@@ -57,7 +56,7 @@ internal static class StaticLodCuller
     private const float TooFarSafetyMeters = 10f;
     private const float TooFarMinDistance = 30f;
 
-    // Stationary camera skip thresholds (re-evaluates whenever pose/FOV/zoom changes or PerfectCulling switches).
+    // Stationary camera skip thresholds (re-evaluates whenever pose, FOV, zoom, or settings change).
     private const float MoveEpsilonSqr = 0.04f; // 0.2 m
     private const float RotDotThreshold = 0.99999f;      // ~0.51 deg for main FOV
     private const float OpticRotDotThreshold = 0.999999f; // ~0.16 deg for zoomed optic cone
@@ -87,8 +86,6 @@ internal static class StaticLodCuller
     };
 
     private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
-    private static AccessTools.FieldRef<PerfectCullingCrossSceneGroup, FastArray<ushort>?>? _queueActivateRef;
-    private static AccessTools.FieldRef<PerfectCullingCrossSceneGroup, FastArray<ushort>?>? _queueDeactivateRef;
 
     private static ManualLogSource? _log;
     private static bool _initialized;
@@ -112,6 +109,7 @@ internal static class StaticLodCuller
     private static float[] _cellMaxMetric = Array.Empty<float>();
     private static int[] _cellStart = Array.Empty<int>();
     private static int[] _cellGroupCount = Array.Empty<int>();
+    private static int[] _cellSplit = Array.Empty<int>();          // 0..count prefix of metric-sorted groups currently forced
     private static byte[] _cellMainViewState = Array.Empty<byte>(); // 0 = visible, 1 = culled by view
     private static byte[] _cellAppliedState = Array.Empty<byte>();  // AppliedUnforced / AppliedForced / AppliedMixed
     private static float[] _cellNear = Array.Empty<float>();
@@ -149,7 +147,6 @@ internal static class StaticLodCuller
     private static float _lastOpticFov;
     private static float _lastOpticAspect;
     private static float _lastOpticLodBias;
-    private static bool _dirtyFromSwitch;
 
     // Active-camera / multi-camera compatibility state (cleared in ClearData; zero Unity refs).
     private static int _managedLayerMask;
@@ -197,7 +194,7 @@ internal static class StaticLodCuller
         return LodGroupNative.IsLiveGroupForcedCulled(group);
     }
 
-    public static void Init(Harmony harmony, ManualLogSource log)
+    public static void Init(ManualLogSource log)
     {
         if (_initialized)
             return;
@@ -209,35 +206,6 @@ internal static class StaticLodCuller
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, "LODGroupManager layout unavailable");
             _initialized = true;
             return;
-        }
-
-        try
-        {
-            _queueActivateRef = AccessTools.FieldRefAccess<PerfectCullingCrossSceneGroup, FastArray<ushort>?>("_queueActivate");
-            _queueDeactivateRef = AccessTools.FieldRefAccess<PerfectCullingCrossSceneGroup, FastArray<ushort>?>("_queueDeactivate");
-        }
-        catch (Exception ex)
-        {
-            log.LogWarning($"[StaticLodCuller] PerfectCulling queue fields not bound ({ex.Message}); switch hook will invalidate unconditionally.");
-            _queueActivateRef = null;
-            _queueDeactivateRef = null;
-        }
-
-        MethodInfo? switchMethod = AccessTools.Method(
-            typeof(PerfectCullingCrossSceneGroup),
-            nameof(PerfectCullingCrossSceneGroup.UpdateSwitchQueuesMT),
-            Type.EmptyTypes);
-
-        if (switchMethod != null)
-        {
-            harmony.Patch(
-                switchMethod,
-                prefix: new HarmonyMethod(typeof(StaticLodCuller), nameof(OnSwitchQueuesPrefix)),
-                postfix: new HarmonyMethod(typeof(StaticLodCuller), nameof(OnSwitchQueuesPostfix)));
-        }
-        else
-        {
-            log.LogWarning("[StaticLodCuller] PerfectCullingCrossSceneGroup.UpdateSwitchQueuesMT not found.");
         }
 
         Camera.onPreCull += OnPreCull;
@@ -364,36 +332,6 @@ internal static class StaticLodCuller
         {
             _sampledLodBias = rawLodBias;
         }
-    }
-
-    private static void OnSwitchQueuesPrefix(PerfectCullingCrossSceneGroup __instance, out bool __state)
-    {
-        __state = false;
-        // Audit P2 fix: immediately early-return if invoked off the main thread.
-        if (!RuntimeGate.IsMainThread || !_built || !IsFeatureEnabled())
-            return;
-
-        if (_queueActivateRef == null || _queueDeactivateRef == null)
-        {
-            __state = true;
-            return;
-        }
-
-        FastArray<ushort>? act = _queueActivateRef(__instance);
-        FastArray<ushort>? deact = _queueDeactivateRef(__instance);
-        __state = (act != null && act.Count > 0) || (deact != null && deact.Count > 0);
-    }
-
-    private static void OnSwitchQueuesPostfix(bool __state)
-    {
-        // Audit P2 fix: immediately early-return if invoked off the main thread.
-        if (!RuntimeGate.IsMainThread)
-            return;
-
-        if (!__state || !_built || !IsFeatureEnabled())
-            return;
-
-        _dirtyFromSwitch = true;
     }
 
     private static bool HasBuildReadyCamera()
@@ -549,8 +487,7 @@ internal static class StaticLodCuller
             }
         }
 
-        if (!_dirtyFromSwitch
-            && _lastMainPoseValid
+        if (_lastMainPoseValid
             && ReferenceEquals(_lastMainCam, mainCam)
             && _lastOpticActive == opticActive
             && Math.Abs(mainFov - _lastMainFov) <= ScalarEpsilon
@@ -584,7 +521,6 @@ internal static class StaticLodCuller
             }
         }
 
-        _dirtyFromSwitch = false;
         _lastMainCam = mainCam;
         _lastMainPos = mainEye;
         _lastMainRot = mainRot;
@@ -768,8 +704,10 @@ internal static class StaticLodCuller
             return;
 
         int start = _cellStart[cell];
-        int end = start + _cellGroupCount[cell];
-        for (int g = start; g < end; g++)
+        int count = _cellGroupCount[cell];
+        int split = _cellSplit[cell];
+        int end = start + count;
+        for (int g = start + split; g < end; g++)
         {
             if (_groupForced[g] != 0)
                 continue;
@@ -781,6 +719,7 @@ internal static class StaticLodCuller
             }
         }
 
+        _cellSplit[cell] = count;
         _cellAppliedState[cell] = AppliedForced;
     }
 
@@ -791,7 +730,7 @@ internal static class StaticLodCuller
             return;
 
         int start = _cellStart[cell];
-        int end = start + _cellGroupCount[cell];
+        int end = start + _cellSplit[cell];
         for (int g = start; g < end; g++)
         {
             if (_groupForced[g] == 0)
@@ -802,53 +741,50 @@ internal static class StaticLodCuller
             _forcedCount--;
         }
 
+        _cellSplit[cell] = 0;
         _cellAppliedState[cell] = AppliedUnforced;
     }
 
     private static void ApplyCellPerGroupThreshold(int cell, float metricThreshold)
     {
         int start = _cellStart[cell];
-        int end = start + _cellGroupCount[cell];
-        bool anyForced = false;
-        bool anyUnforced = false;
+        int count = _cellGroupCount[cell];
+        int oldSplit = _cellSplit[cell];
+        int newSplit = CullerBuildPolicy.StepSortedSplit(_groupMetric, start, count, oldSplit, metricThreshold);
+        if (newSplit == oldSplit)
+            return;
 
-        for (int g = start; g < end; g++)
+        if (newSplit > oldSplit)
         {
-            bool tooFar = _groupMetric[g] < metricThreshold;
+            for (int g = start + oldSplit, end = start + newSplit; g < end; g++)
+            {
+                if (_groupForced[g] != 0)
+                    continue;
 
-            if (tooFar)
+                if (LodGroupNative.TryForceCull(_groups[g], _groupNative[g], _groupSlot[g]))
+                {
+                    _groupForced[g] = 1;
+                    _forcedCount++;
+                }
+            }
+        }
+        else
+        {
+            for (int g = start + newSplit, end = start + oldSplit; g < end; g++)
             {
                 if (_groupForced[g] == 0)
-                {
-                    if (LodGroupNative.TryForceCull(_groups[g], _groupNative[g], _groupSlot[g]))
-                    {
-                        _groupForced[g] = 1;
-                        _forcedCount++;
-                    }
-                }
-                if (_groupForced[g] != 0)
-                    anyForced = true;
-                else
-                    anyUnforced = true;
-            }
-            else
-            {
-                if (_groupForced[g] != 0)
-                {
-                    LodGroupNative.Unforce(_groups[g], _groupNative[g], _groupSlot[g]);
-                    _groupForced[g] = 0;
-                    _forcedCount--;
-                }
-                anyUnforced = true;
+                    continue;
+
+                LodGroupNative.Unforce(_groups[g], _groupNative[g], _groupSlot[g]);
+                _groupForced[g] = 0;
+                _forcedCount--;
             }
         }
 
-        if (anyForced && !anyUnforced)
-            _cellAppliedState[cell] = AppliedForced;
-        else if (!anyForced)
-            _cellAppliedState[cell] = AppliedUnforced;
-        else
-            _cellAppliedState[cell] = AppliedMixed;
+        _cellSplit[cell] = newSplit;
+        _cellAppliedState[cell] = newSplit == 0
+            ? AppliedUnforced
+            : (newSplit == count ? AppliedForced : AppliedMixed);
     }
 
     internal static void ResyncForcedBits()
@@ -879,6 +815,8 @@ internal static class StaticLodCuller
 
         _forcedCount = 0;
         LodGroupNative.ClearAllForcedBits();
+        if (_cellSplit.Length > 0)
+            Array.Clear(_cellSplit, 0, _cellSplit.Length);
         if (_cellAppliedState.Length > 0)
             Array.Clear(_cellAppliedState, 0, _cellAppliedState.Length);
         if (_cellMainViewState.Length > 0)
@@ -909,6 +847,7 @@ internal static class StaticLodCuller
         _cellMaxMetric = Array.Empty<float>();
         _cellStart = Array.Empty<int>();
         _cellGroupCount = Array.Empty<int>();
+        _cellSplit = Array.Empty<int>();
         _cellMainViewState = Array.Empty<byte>();
         _cellAppliedState = Array.Empty<byte>();
         _cellNear = Array.Empty<float>();
@@ -932,7 +871,6 @@ internal static class StaticLodCuller
         _lastOpticLodBiasCtrl = null;
         _lastOpticAspect = 0f;
         _lastOpticLodBias = 0f;
-        _dirtyFromSwitch = false;
         _managedLayerMask = 0;
         CameraTracker.Reset();
         _sampledShadowDistance = 0f;
@@ -1063,7 +1001,16 @@ internal static class StaticLodCuller
 
         yield return true;
 
-        candidates.Sort((a, b) => a.CellKey.CompareTo(b.CellKey));
+        candidates.Sort((a, b) =>
+        {
+            int cmp = a.CellKey.CompareTo(b.CellKey);
+            if (cmp != 0)
+                return cmp;
+            cmp = a.Metric.CompareTo(b.Metric);
+            if (cmp != 0)
+                return cmp;
+            return a.Slot.CompareTo(b.Slot);
+        });
 
         yield return true;
 
@@ -1155,6 +1102,7 @@ internal static class StaticLodCuller
         _cellMaxMetric = cellMaxMetric;
         _cellStart = cellStart;
         _cellGroupCount = cellGroupCount;
+        _cellSplit = new int[cells];
         _cellMainViewState = new byte[cells];
         _cellAppliedState = new byte[cells];
         _cellNear = new float[cells];

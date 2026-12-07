@@ -18,6 +18,7 @@ CHECKS=(
     is_smb_check.sh
     notify_invisible_check.sh
     ujob_wait_check.sh
+    ujob_lane_guts_check.sh
     find_prop_check.sh
     shader_props_check.sh
     prep_params_check.sh
@@ -28,6 +29,7 @@ CHECKS=(
     lod_loop_v2_check.sh
     lod_remove_sync_check.sh
     unity_mip_distsq_check.sh
+    unity_mip_combine_check.sh
 )
 
 passed=0

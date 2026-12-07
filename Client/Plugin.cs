@@ -105,7 +105,7 @@ public sealed class Plugin : BaseUnityPlugin
             // Managed systems (pure-GPU/rendering and GC controllers stay dormant on FIKA Headless)
             if (!isHeadless)
             {
-                StaticLodCuller.Init(_harmony, Logger);
+                StaticLodCuller.Init(Logger);
             }
             CullingManagerOpt.Init(_harmony, Logger);
             if (!isHeadless)

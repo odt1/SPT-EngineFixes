@@ -13,11 +13,16 @@ using UnityEngine;
 namespace EngineFixes.NativePatches;
 
 /// <summary>
-/// Controls Unity's job system waiting and worker threads:
-/// 1. FastUnityJobWait (native patch in UnityPlayer!ujob_wait_for at RVA 0x57970E;
-///    tools/asm/ujob_wait_spin.s): caches the QPC spin tick budget in a shared RW cell instead of
-///    re-reading BootConfig and running sscanf on every wait, with 8x PAUSE backoff and live
-///    updates from Settings.JobWaitSpinUs.
+/// Controls Unity's job system waiting, work-stealing fences, and worker threads:
+/// 1. FastUnityJobWait (native patches in UnityPlayer!ujob_wait_for / lane_try_steal /
+///    handle_ring_t::try_dequeue / lane_guts):
+///    - Unity.UjobWaitSpin (RVA 0x57970E; tools/asm/ujob_wait_spin.s): caches the QPC spin tick
+///      budget in a shared RW cell instead of re-reading BootConfig/sscanf on every wait, with 8x
+///      PAUSE backoff and live updates from Settings.JobWaitSpinUs.
+///    - Unity.TryDequeueTso (RVA 0x5779D6) & Unity.LaneTryStealTso (RVA 0x578007): 5-byte NOPs
+///      over redundant Chase-Lev Load(top)->Load(bottom) `lock or dword [rsp], 0` fences on x86-64 TSO.
+///    - Unity.LaneGutsEmptyFast (RVA 0x578460; tools/asm/ujob_lane_guts.s): skips bottom
+///      decrement/publish stores and `lock or [rsp], r13d` when the owning lane is already empty.
 /// 2. JobWorkerThreads (managed JobsUtility.JobWorkerCount override when !RuntimeGate.DisabledAll):
 ///    saves the original JobsUtility.JobWorkerCount before overriding and restores it cleanly on
 ///    toggle, A/B disable, or Shutdown().
@@ -34,6 +39,15 @@ internal static unsafe class UnityJobWaitPatch
     internal const int SleepSlot = 0x98;
     internal const int CellSlot = 0xA0;
 
+    internal const long TryDequeueTsoRva = 0x5779D6;
+    internal const long LaneTryStealTsoRva = 0x578007;
+    internal const long LaneGutsRva = 0x578460;
+    internal const long LaneGutsNonEmptyRva = 0x578478;
+    internal const long LaneGutsEmptyRva = 0x578588;
+
+    internal const int LaneGutsNonEmptySlot = 0x38;
+    internal const int LaneGutsEmptySlot = 0x40;
+
     private const long DefaultSpinNsRva = 0x1BFF938;
     private const ulong MaxSaneDefaultSpinNs = 50_000_000UL;
     private const ulong FallbackDefaultSpinNs = 100_000UL;
@@ -42,6 +56,34 @@ internal static unsafe class UnityJobWaitPatch
     {
         0x33, 0xC0, 0x4D, 0x85, 0xED, 0x0F, 0x85, 0x07, 0x01, 0x00, 0x00, 0x48, 0x8D, 0x4D, 0xCF, 0x48,
         0x89, 0x45, 0xCF,
+    };
+
+    // lock or dword ptr [rsp], 0 -> 5-byte NOP (x86-64 TSO guarantees Load->Load ordering)
+    internal static readonly byte[] TsoFenceOriginal =
+    {
+        0xF0, 0x83, 0x0C, 0x24, 0x00,
+    };
+
+    internal static readonly byte[] TsoFenceNop =
+    {
+        0x0F, 0x1F, 0x44, 0x00, 0x00,
+    };
+
+    // UnityPlayer!lane_guts RVA 0x578460..0x578477 (24 bytes)
+    internal static readonly byte[] LaneGutsOriginal =
+    {
+        0x4C, 0x8B, 0x8F, 0x08, 0x01, 0x00, 0x00, 0x49, 0xFF, 0xC9, 0x4C, 0x89, 0x8F, 0x08, 0x01, 0x00,
+        0x00, 0x4C, 0x89, 0x8F, 0x00, 0x01, 0x00, 0x00,
+    };
+
+    // tools/asm/ujob_lane_guts.s (72 bytes; slots at 0x38, 0x40)
+    internal static readonly byte[] LaneGutsRoutine =
+    {
+        0x4C, 0x8B, 0x8F, 0x08, 0x01, 0x00, 0x00, 0x49, 0xFF, 0xC9, 0x4C, 0x89, 0xC8, 0x48, 0x2B, 0x87,
+        0xC0, 0x00, 0x00, 0x00, 0x48, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x73, 0x14, 0x4C, 0x89, 0x8F, 0x08,
+        0x01, 0x00, 0x00, 0x4C, 0x89, 0x8F, 0x00, 0x01, 0x00, 0x00, 0xFF, 0x25, 0x08, 0x00, 0x00, 0x00,
+        0xFF, 0x25, 0x0A, 0x00, 0x00, 0x00, 0x66, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
 
     // tools/asm/ujob_wait_spin.s (168 bytes; slots at 0x88, 0x90, 0x98, 0xA0)
@@ -60,12 +102,17 @@ internal static unsafe class UnityJobWaitPatch
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
 
-    // Native spin-loop patch state
+    // Native job-scheduler patch state (spin loop + TSO fence NOPs + lane_guts empty fast path)
     private static NativePatchEngine.BytePatch? _patch;
+    private static NativePatchEngine.BytePatch? _tryDequeueTsoPatch;
+    private static NativePatchEngine.BytePatch? _laneTryStealTsoPatch;
+    private static NativePatchEngine.BytePatch? _laneGutsPatch;
     private static IntPtr _caveAddress;
+    private static IntPtr _laneGutsCaveAddress;
     private static IntPtr _spinCell;
     private static bool _nativeReady;
     private static bool _nativeFailed;
+    private static bool _tsoInitialized;
     private static bool _loggedOn;
     private static bool _defaultSpinObserved;
     private static ulong _defaultSpinNs;
@@ -83,6 +130,7 @@ internal static unsafe class UnityJobWaitPatch
     {
         _nativeReady = BuildVerifier.UnityPlayerMatched && BuildVerifier.UnityPlayerBase != IntPtr.Zero && NativeBridge.Available;
         _nativeFailed = false;
+        _tsoInitialized = false;
         _loggedOn = false;
         _lastWrittenTicks = -1;
         _workerErrorLogged = false;
@@ -96,6 +144,68 @@ internal static unsafe class UnityJobWaitPatch
         }
     }
 
+    private static void InitTsoPatches(ManualLogSource log)
+    {
+        if (_tsoInitialized)
+            return;
+        _tsoInitialized = true;
+
+        IntPtr unityBase = BuildVerifier.UnityPlayerBase;
+
+        IntPtr tdTarget = new IntPtr(unityBase.ToInt64() + TryDequeueTsoRva);
+        if (NativePatchEngine.VerifyBytes(tdTarget, TsoFenceOriginal))
+        {
+            _tryDequeueTsoPatch = new NativePatchEngine.BytePatch("Unity.TryDequeueTso", tdTarget, TsoFenceOriginal, TsoFenceNop);
+        }
+        else
+        {
+            log.LogWarning($"[UnityJobWaitPatch] Byte mismatch at handle_ring_t::try_dequeue RVA 0x{TryDequeueTsoRva:X}; skipping.");
+        }
+
+        IntPtr ltsTarget = new IntPtr(unityBase.ToInt64() + LaneTryStealTsoRva);
+        if (NativePatchEngine.VerifyBytes(ltsTarget, TsoFenceOriginal))
+        {
+            _laneTryStealTsoPatch = new NativePatchEngine.BytePatch("Unity.LaneTryStealTso", ltsTarget, TsoFenceOriginal, TsoFenceNop);
+        }
+        else
+        {
+            log.LogWarning($"[UnityJobWaitPatch] Byte mismatch at lane_try_steal RVA 0x{LaneTryStealTsoRva:X}; skipping.");
+        }
+
+        IntPtr lgTarget = new IntPtr(unityBase.ToInt64() + LaneGutsRva);
+        if (NativePatchEngine.VerifyBytes(lgTarget, LaneGutsOriginal))
+        {
+            byte[] lgCode = (byte[])LaneGutsRoutine.Clone();
+            NativePatchEngine.WriteUInt64(lgCode, LaneGutsNonEmptySlot, unchecked((ulong)(unityBase.ToInt64() + LaneGutsNonEmptyRva)));
+            NativePatchEngine.WriteUInt64(lgCode, LaneGutsEmptySlot, unchecked((ulong)(unityBase.ToInt64() + LaneGutsEmptyRva)));
+            IntPtr lgCave = NativePatchEngine.AllocateNearCave("Unity.LaneGutsEmptyFast", lgTarget, lgCode);
+            if (lgCave != IntPtr.Zero)
+            {
+                _laneGutsCaveAddress = lgCave;
+                byte[] lgJump = NativePatchEngine.MakeRel32Jump(lgTarget, lgCave, LaneGutsOriginal.Length);
+                _laneGutsPatch = new NativePatchEngine.BytePatch("Unity.LaneGutsEmptyFast", lgTarget, LaneGutsOriginal, lgJump);
+            }
+            else
+            {
+                log.LogError("[UnityJobWaitPatch] Failed to allocate cave for LaneGutsEmptyFast; skipping.");
+            }
+        }
+        else
+        {
+            log.LogWarning($"[UnityJobWaitPatch] Byte mismatch at lane_guts RVA 0x{LaneGutsRva:X}; skipping.");
+        }
+    }
+
+    private static int CountAppliedPatches()
+    {
+        int n = 0;
+        if (_patch != null && _patch.Applied) n++;
+        if (_tryDequeueTsoPatch != null && _tryDequeueTsoPatch.Applied) n++;
+        if (_laneTryStealTsoPatch != null && _laneTryStealTsoPatch.Applied) n++;
+        if (_laneGutsPatch != null && _laneGutsPatch.Applied) n++;
+        return n;
+    }
+
     internal static void Apply(ManualLogSource log)
     {
         if (Settings.JobWorkerThreads != null)
@@ -107,23 +217,28 @@ internal static unsafe class UnityJobWaitPatch
         bool wantSpin = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastUnityJobWait);
         if (!wantSpin)
         {
+            if (_laneGutsPatch != null && _laneGutsPatch.Applied)
+                _laneGutsPatch.SetEnabled(false, log);
+            if (_laneTryStealTsoPatch != null && _laneTryStealTsoPatch.Applied)
+                _laneTryStealTsoPatch.SetEnabled(false, log);
+            if (_tryDequeueTsoPatch != null && _tryDequeueTsoPatch.Applied)
+                _tryDequeueTsoPatch.SetEnabled(false, log);
             if (_patch != null && _patch.Applied)
+                _patch.SetEnabled(false, log);
+
+            if (CountAppliedPatches() == 0 && _loggedOn)
             {
-                if (_patch.SetEnabled(false, log) && _loggedOn)
-                {
-                    _loggedOn = false;
-                    log.LogInfo("[UnityJobWaitPatch] ujob_wait_for spin loop: OFF");
-                }
+                _loggedOn = false;
+                log.LogInfo("[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: OFF");
             }
             return;
         }
 
-        if (_nativeFailed)
-            return;
+        InitTsoPatches(log);
 
         int spinUs = Settings.JobWaitSpinUs != null ? Settings.JobWaitSpinUs.Value : -1;
 
-        if (_patch == null)
+        if (!_nativeFailed && _patch == null)
         {
             IntPtr unityBase = BuildVerifier.UnityPlayerBase;
             IntPtr target = new IntPtr(unityBase.ToInt64() + TargetRva);
@@ -132,69 +247,92 @@ internal static unsafe class UnityJobWaitPatch
             {
                 log.LogWarning($"[UnityJobWaitPatch] Original byte mismatch at RVA 0x{TargetRva:X}; skipping.");
                 _nativeFailed = true;
-                return;
             }
-
-            if (_spinCell == IntPtr.Zero)
+            else
             {
-                _spinCell = NativePatchEngine.AllocateNearData("Unity.UjobWaitSpin.TickBudget", target, 8);
                 if (_spinCell == IntPtr.Zero)
                 {
-                    log.LogError("[UnityJobWaitPatch] Failed to allocate spin tick budget cell; skipping.");
-                    _nativeFailed = true;
-                    return;
+                    _spinCell = NativePatchEngine.AllocateNearData("Unity.UjobWaitSpin.TickBudget", target, 8);
+                    if (_spinCell == IntPtr.Zero)
+                    {
+                        log.LogError("[UnityJobWaitPatch] Failed to allocate spin tick budget cell; skipping.");
+                        _nativeFailed = true;
+                    }
+                }
+
+                if (!_nativeFailed)
+                {
+                    // Populate spin budget BEFORE installing the trampoline so the first worker sees a valid value.
+                    SyncSpinTicks(log, spinUs);
+
+                    byte[] code = (byte[])Routine.Clone();
+                    NativePatchEngine.WriteUInt64(code, QpcIatSlot, unchecked((ulong)(unityBase.ToInt64() + QpcIatRva)));
+                    NativePatchEngine.WriteUInt64(code, BackCmpSlot, unchecked((ulong)(unityBase.ToInt64() + BackCmpRva)));
+                    NativePatchEngine.WriteUInt64(code, SleepSlot, unchecked((ulong)(unityBase.ToInt64() + SleepRva)));
+                    NativePatchEngine.WriteUInt64(code, CellSlot, unchecked((ulong)_spinCell.ToInt64()));
+
+                    IntPtr caveAddr = NativePatchEngine.AllocateNearCave("Unity.UjobWaitSpin", target, code);
+                    if (caveAddr == IntPtr.Zero)
+                    {
+                        log.LogError("[UnityJobWaitPatch] Failed to allocate cave for UjobWaitSpin; skipping.");
+                        _nativeFailed = true;
+                    }
+                    else
+                    {
+                        _caveAddress = caveAddr;
+                        byte[] jump = NativePatchEngine.MakeRel32Jump(target, caveAddr, Original.Length);
+                        _patch = new NativePatchEngine.BytePatch("Unity.UjobWaitSpin", target, Original, jump);
+                    }
                 }
             }
-
-            // Populate spin budget BEFORE installing the trampoline so the first worker sees a valid value.
-            SyncSpinTicks(log, spinUs);
-
-            byte[] code = (byte[])Routine.Clone();
-            NativePatchEngine.WriteUInt64(code, QpcIatSlot, unchecked((ulong)(unityBase.ToInt64() + QpcIatRva)));
-            NativePatchEngine.WriteUInt64(code, BackCmpSlot, unchecked((ulong)(unityBase.ToInt64() + BackCmpRva)));
-            NativePatchEngine.WriteUInt64(code, SleepSlot, unchecked((ulong)(unityBase.ToInt64() + SleepRva)));
-            NativePatchEngine.WriteUInt64(code, CellSlot, unchecked((ulong)_spinCell.ToInt64()));
-
-            IntPtr caveAddr = NativePatchEngine.AllocateNearCave("Unity.UjobWaitSpin", target, code);
-            if (caveAddr == IntPtr.Zero)
-            {
-                log.LogError("[UnityJobWaitPatch] Failed to allocate cave for UjobWaitSpin; skipping.");
-                _nativeFailed = true;
-                return;
-            }
-
-            _caveAddress = caveAddr;
-            byte[] jump = NativePatchEngine.MakeRel32Jump(target, caveAddr, Original.Length);
-            _patch = new NativePatchEngine.BytePatch("Unity.UjobWaitSpin", target, Original, jump);
         }
-        else
+        else if (_patch != null)
         {
             SyncSpinTicks(log, spinUs);
         }
 
-        if (!_patch.Applied)
+        if (_patch != null && !_patch.Applied)
+            _patch.SetEnabled(true, log);
+        if (_tryDequeueTsoPatch != null && !_tryDequeueTsoPatch.Applied)
+            _tryDequeueTsoPatch.SetEnabled(true, log);
+        if (_laneTryStealTsoPatch != null && !_laneTryStealTsoPatch.Applied)
+            _laneTryStealTsoPatch.SetEnabled(true, log);
+        if (_laneGutsPatch != null && !_laneGutsPatch.Applied)
+            _laneGutsPatch.SetEnabled(true, log);
+
+        int applied = CountAppliedPatches();
+        if (applied > 0 && !_loggedOn)
         {
-            if (_patch.SetEnabled(true, log) && !_loggedOn)
-            {
-                _loggedOn = true;
-                bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
-                if (detailed)
-                    log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin loop: ON (RVA 0x{TargetRva:X}, cave=0x{_caveAddress.ToInt64():X}, cell=0x{_spinCell.ToInt64():X})");
-                else
-                    log.LogInfo("[UnityJobWaitPatch] ujob_wait_for spin loop: ON");
-            }
+            _loggedOn = true;
+            bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
+            if (detailed)
+                log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4; spinCave=0x{_caveAddress.ToInt64():X}, cell=0x{_spinCell.ToInt64():X}, laneGutsCave=0x{_laneGutsCaveAddress.ToInt64():X})");
+            else
+                log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4)");
         }
     }
 
     internal static void Shutdown(ManualLogSource log)
     {
+        if (_laneGutsPatch != null && _laneGutsPatch.Applied)
+            _laneGutsPatch.SetEnabled(false, log);
+        if (_laneTryStealTsoPatch != null && _laneTryStealTsoPatch.Applied)
+            _laneTryStealTsoPatch.SetEnabled(false, log);
+        if (_tryDequeueTsoPatch != null && _tryDequeueTsoPatch.Applied)
+            _tryDequeueTsoPatch.SetEnabled(false, log);
         if (_patch != null && _patch.Applied)
             _patch.SetEnabled(false, log);
+
         _patch = null;
+        _tryDequeueTsoPatch = null;
+        _laneTryStealTsoPatch = null;
+        _laneGutsPatch = null;
         _caveAddress = IntPtr.Zero;
+        _laneGutsCaveAddress = IntPtr.Zero;
         _spinCell = IntPtr.Zero;
         _nativeReady = false;
         _nativeFailed = false;
+        _tsoInitialized = false;
         _loggedOn = false;
         _lastWrittenTicks = -1;
         _defaultSpinObserved = false;

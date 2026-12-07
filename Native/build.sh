@@ -33,7 +33,7 @@ fi
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off \
     -shared -Wl,--kill-at -static-libgcc \
     -o EngineFixesNative.dll \
-    patchmem.c lodcull.c dxgi_vram.c \
+    patchmem.c lodcull.c dxgi_vram.c mipcombine.c \
     -lkernel32
 
 "$STRIP" --strip-unneeded EngineFixesNative.dll

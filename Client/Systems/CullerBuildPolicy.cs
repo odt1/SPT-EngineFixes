@@ -1,8 +1,10 @@
+using System.Runtime.CompilerServices;
+
 namespace EngineFixes.Systems;
 
 /// <summary>
-/// Pure C# scheduling, cache-TTL, and scene-hierarchy expansion policy shared by
-/// StaticLodCuller and ShadowCasterCuller raid-start builds.
+/// Pure C# scheduling, cache-TTL, scene-hierarchy expansion, and sorted cell split policy
+/// shared by StaticLodCuller and ShadowCasterCuller.
 /// Compiled into both EngineFixes.Client (netstandard2.1) and EngineFixes.Tests (net10.0).
 /// </summary>
 public static class CullerBuildPolicy
@@ -77,5 +79,43 @@ public static class CullerBuildPolicy
 
         float elapsed = nowSec - storedAtSec;
         return elapsed < 0f || elapsed >= ttlSec;
+    }
+
+    /// <summary>
+    /// Computes the next forced-prefix split index in [0, count] for a cell whose group metrics
+    /// in [start, start + count) are sorted ascending, starting from the previous split index.
+    /// Returns in O(1) (two float compares) when unchanged, or steps linearly across only the
+    /// delta groups whose (metric &lt; metricThreshold) predicate flipped.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int StepSortedSplit(
+        float[] metrics,
+        int start,
+        int count,
+        int currentSplit,
+        float metricThreshold)
+    {
+        if (count <= 0 || float.IsNaN(metricThreshold))
+            return 0;
+
+        int split = currentSplit;
+        if (split < 0)
+            split = 0;
+        else if (split > count)
+            split = count;
+
+        if ((split == 0 || metrics[start + split - 1] < metricThreshold)
+            && (split == count || metrics[start + split] >= metricThreshold))
+        {
+            return split;
+        }
+
+        while (split < count && metrics[start + split] < metricThreshold)
+            split++;
+
+        while (split > 0 && metrics[start + split - 1] >= metricThreshold)
+            split--;
+
+        return split;
     }
 }

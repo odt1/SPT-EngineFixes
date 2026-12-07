@@ -28,6 +28,7 @@ internal static class NativeBridge
     private delegate void MonoGcToggleDelegate();
 
     private static ManualLogSource? _log;
+    private static IntPtr _moduleHandle;
     private static MonoGcToggleDelegate? _monoGcDisable;
     private static MonoGcToggleDelegate? _monoGcEnable;
 
@@ -83,6 +84,7 @@ internal static class NativeBridge
     public static void Init(ManualLogSource log)
     {
         _log = log;
+        _moduleHandle = IntPtr.Zero;
         Available = false;
         CpuFeatures = 0;
         _monoGcDisable = null;
@@ -117,16 +119,43 @@ internal static class NativeBridge
                 return;
             }
 
+            _moduleHandle = h;
             CpuFeatures = EngineFixesCpuFeatures();
             Available = true;
             log.LogInfo($"[NativeBridge] Loaded {DllName}: AVX2={HasAvx2} SSE4.1={HasSse41} POPCNT={HasPopcnt}");
         }
         catch (Exception ex)
         {
+            _moduleHandle = IntPtr.Zero;
             Available = false;
             CpuFeatures = 0;
             log.LogError($"[NativeBridge] Failed to initialize {DllName}: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Resolves a native export address from EngineFixesNative.dll via GetProcAddress so
+    /// native code-cave trampolines can call SIMD kernels directly with zero managed transitions.
+    /// </summary>
+    public static IntPtr GetExportAddress(string exportName)
+    {
+        if (!Available || _moduleHandle == IntPtr.Zero || string.IsNullOrEmpty(exportName))
+            return IntPtr.Zero;
+
+        return GetProcAddress(_moduleHandle, exportName);
+    }
+
+    public static IntPtr GetCombineMipBatchesAddress(out bool isAvx2)
+    {
+        isAvx2 = HasAvx2;
+        if (isAvx2)
+        {
+            IntPtr avx2 = GetExportAddress("EngineFixesCombineMipBatchesAvx2");
+            if (avx2 != IntPtr.Zero)
+                return avx2;
+            isAvx2 = false;
+        }
+        return GetExportAddress("EngineFixesCombineMipBatchesSse2");
     }
 
     private static void ResolveMonoGcGuards()
