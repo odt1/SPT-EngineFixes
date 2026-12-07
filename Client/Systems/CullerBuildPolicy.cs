@@ -9,7 +9,13 @@ namespace EngineFixes.Systems;
 /// </summary>
 public static class CullerBuildPolicy
 {
+    public const float BuildDelaySeconds = 5f;
+    public const float ShadowBuildForceCapSeconds = 20f;
     public const float SharedCacheTtlSeconds = 20f;
+    public const double BuildSliceMs = 2.5;
+    public const int ShadowDisableBudget = 350;
+    public const double ShadowDisableBudgetMs = 1.5;
+    public const int DisableBudgetPollMask = 15;
     public const int MaxSceneExpandDepth = 4;
     public const int Depth2ExpandChildThreshold = 8;
     public const int Depth3ExpandChildThreshold = 32;
@@ -79,6 +85,28 @@ public static class CullerBuildPolicy
 
         float elapsed = nowSec - storedAtSec;
         return elapsed < 0f || elapsed >= ttlSec;
+    }
+
+    /// <summary>
+    /// Evaluates the hybrid count + wall-clock disable budget used by <c>ShadowCasterCuller.Step</c>
+    /// inside <c>Camera.onPreCull</c>. Stops immediately once the per-frame count cap is reached, or
+    /// on every 16th disable once elapsed ticks hit <paramref name="maxTicks"/>, keeping fast CPUs
+    /// at full throughput while preventing frame-time spikes on slower CPUs or heavy frames.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool ShouldStopDisableBudget(
+        int remainingCount,
+        int disabledCount,
+        long elapsedTicks,
+        long maxTicks)
+    {
+        if (remainingCount <= 0)
+            return true;
+
+        return maxTicks > 0
+            && disabledCount > 0
+            && (disabledCount & DisableBudgetPollMask) == 0
+            && elapsedTicks >= maxTicks;
     }
 
     /// <summary>

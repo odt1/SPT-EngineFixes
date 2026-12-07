@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Threading;
 using BepInEx.Logging;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
+using Mono.Cecil;
 using UnityEngine;
 
 namespace EngineFixes.Systems;
@@ -411,6 +413,15 @@ internal static class PhysicsFixes
         if (!isRetry && !ScannedAssemblies.Add(asm))
             return;
 
+        // Check UniTask 3D trigger PE metadata references before GetTypes() so even an assembly
+        // with a partial ReflectionTypeLoadException is inspected once without runtime hooks.
+        if (!isRetry && TryFindUniTaskTriggerReference(asm, out string? uniTaskRef))
+        {
+            string consumerAsm = asm.GetName().Name ?? "unknown";
+            RecordDetectedTriggerListener($"{consumerAsm} (UniTask trigger ref: {uniTaskRef})");
+            return;
+        }
+
         Type?[] types;
         bool hadPartialLoad = false;
         try
@@ -465,6 +476,93 @@ internal static class PhysicsFixes
         string asmName = asm.GetName().Name ?? "unknown";
         string desc = $"{asmName} ({listener.FullName ?? listener.Name})";
         RecordDetectedTriggerListener(desc);
+    }
+
+    private static bool TryFindUniTaskTriggerReference(Assembly asm, out string? referenceDescription)
+    {
+        referenceDescription = null;
+
+        string? asmName;
+        try
+        {
+            asmName = asm.GetName().Name;
+        }
+        catch
+        {
+            return false;
+        }
+
+        // UniTask.dll itself defines the allowlisted adapters; only check consumers referencing it.
+        if (string.Equals(asmName, "UniTask", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        bool referencesUniTask = false;
+        try
+        {
+            AssemblyName[] refs = asm.GetReferencedAssemblies();
+            for (int i = 0; i < refs.Length; i++)
+            {
+                if (string.Equals(refs[i].Name, "UniTask", StringComparison.OrdinalIgnoreCase))
+                {
+                    referencesUniTask = true;
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!referencesUniTask)
+            return false;
+
+        string? location;
+        try
+        {
+            location = asm.Location;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(location) || !File.Exists(location))
+            return false;
+
+        try
+        {
+            using ModuleDefinition module = ModuleDefinition.ReadModule(
+                location,
+                new ReaderParameters { ReadSymbols = false, ReadingMode = ReadingMode.Deferred });
+
+            foreach (TypeReference tr in module.GetTypeReferences())
+            {
+                string fullName = tr.FullName;
+                if (PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference(fullName))
+                {
+                    referenceDescription = fullName;
+                    return true;
+                }
+            }
+
+            foreach (MemberReference mr in module.GetMemberReferences())
+            {
+                string? declFullName = mr.DeclaringType?.FullName;
+                if (PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference(declFullName, mr.Name))
+                {
+                    referenceDescription = $"{declFullName}.{mr.Name}";
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (Settings.DetailedPatchLogging.Value)
+                _log?.LogWarning($"[PhysicsFixes] UniTask trigger reference scan warning for '{asmName ?? "unknown"}': {ex.Message}");
+        }
+
+        return false;
     }
 
     private static void ScanHarmonyTriggerPatches()

@@ -1,29 +1,45 @@
 namespace Cysharp.Threading.Tasks.Triggers
 {
-    // Test fixture mirroring UniTask's optional trigger adapter components bundled inside
-    // BepInEx\plugins\UnityToolkit\UniTask.dll for PhysicsTriggerPolicy regression tests.
+    // Test fixtures mirroring real UniTask.dll's sealed 3D trigger adapter components
+    // (bundled inside BepInEx\plugins\UnityToolkit\UniTask.dll) for PhysicsTriggerPolicy tests.
     internal class AsyncTriggerFixtureMonoBehaviour { }
     internal class AsyncTriggerFixtureCollider { }
 
-    internal class AsyncTriggerEnterTrigger : AsyncTriggerFixtureMonoBehaviour
+    internal abstract class AsyncTriggerBase<T> : AsyncTriggerFixtureMonoBehaviour { }
+
+    internal sealed class AsyncTriggerEnterTrigger : AsyncTriggerBase<AsyncTriggerFixtureCollider>
     {
         private void OnTriggerEnter(AsyncTriggerFixtureCollider other) { }
+
+        internal sealed class NestedTrigger : AsyncTriggerFixtureMonoBehaviour
+        {
+            private void OnTriggerEnter(AsyncTriggerFixtureCollider other) { }
+        }
     }
 
-    internal sealed class AsyncTriggerStayTrigger : AsyncTriggerFixtureMonoBehaviour
+    internal sealed class AsyncTriggerStayTrigger : AsyncTriggerBase<AsyncTriggerFixtureCollider>
     {
         private void OnTriggerStay(AsyncTriggerFixtureCollider other) { }
     }
 
-    internal sealed class AsyncTriggerExitTrigger : AsyncTriggerFixtureMonoBehaviour
+    internal sealed class AsyncTriggerExitTrigger : AsyncTriggerBase<AsyncTriggerFixtureCollider>
     {
         private void OnTriggerExit(AsyncTriggerFixtureCollider other) { }
+    }
+
+    internal sealed class AsyncTriggerCustomMod : AsyncTriggerFixtureMonoBehaviour
+    {
+        private void OnTriggerEnter(AsyncTriggerFixtureCollider other) { }
     }
 }
 
 namespace EngineFixes.Tests.UniTaskDerivedFixture
 {
-    // Any third-party mod subclassing a UniTask trigger adapter has its own namespace/name
-    // and must STILL be flagged by PhysicsTriggerPolicy via the ancestor walk.
-    internal sealed class ModCustomHitTrigger : Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger { }
+    // Third-party mod subclassing UniTask's abstract AsyncTriggerBase<T> and declaring OnTriggerEnter
+    // must still be detected by PhysicsTriggerPolicy.
+    internal sealed class ModCustomUniTaskBaseTrigger
+        : Cysharp.Threading.Tasks.Triggers.AsyncTriggerBase<Cysharp.Threading.Tasks.Triggers.AsyncTriggerFixtureCollider>
+    {
+        private void OnTriggerEnter(Cysharp.Threading.Tasks.Triggers.AsyncTriggerFixtureCollider other) { }
+    }
 }

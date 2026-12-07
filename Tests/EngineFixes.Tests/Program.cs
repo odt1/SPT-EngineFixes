@@ -918,29 +918,88 @@ internal static class Program
         Assert(!PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch("MineDirectional", "OnTriggerStay", "com.fika.core", "Fika.Core.Main.Patches.Mines.MineDirectional_OnTriggerEnter_Patch"),
             "OnTriggerStay on MineDirectional must not be allowlisted");
 
-        // Known-safe library trigger adapters (UniTask AsyncTrigger*Trigger bundled by UnityToolkit)
-        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger"),
+        // Known-safe library trigger adapters (exact 3 sealed 3D types inside UniTask.dll only)
+        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger"),
             "UniTask AsyncTriggerEnterTrigger is allowlisted");
-        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.AsyncTriggerStayTrigger"),
-            "UniTask AsyncTriggerStayTrigger is allowlisted");
-        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExitTrigger"),
+        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("unitask", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerStayTrigger"),
+            "UniTask AsyncTriggerStayTrigger is allowlisted case-insensitively on assembly name");
+        Assert(PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerExitTrigger"),
             "UniTask AsyncTriggerExitTrigger is allowlisted");
-        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("MyMod.AsyncTriggerEnterTrigger"),
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("SomeMod", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger"),
+            "ILRepacked or spoofed AsyncTriggerEnterTrigger outside UniTask.dll must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType(null, "Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger"),
+            "null assembly name must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger"),
+            "empty assembly name must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", "MyMod.AsyncTriggerEnterTrigger"),
             "non-Cysharp AsyncTriggerEnterTrigger must not be allowlisted");
-        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("Cysharp.Threading.Tasks.Triggers.CustomModTrigger"),
-            "arbitrary type in Cysharp namespace must not be allowlisted");
-        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType(null), "null library type name is not allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerCustomMod"),
+            "prefix collision in Cysharp namespace must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger+NestedTrigger"),
+            "nested type under AsyncTriggerEnterTrigger must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", "Cysharp.Threading.Tasks.Triggers.AsyncTriggerBase`1"),
+            "open generic AsyncTriggerBase`1 must not be allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", ""), "empty library type name is not allowlisted");
+        Assert(!PhysicsTriggerPolicy.IsKnownSafeLibraryTriggerType("UniTask", null), "null library type name is not allowlisted");
+
+        // Consumer PE TypeRef/MemberRef predicates (detects real composition usage in third-party plugins)
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger"),
+            "AsyncTriggerEnterTrigger TypeRef detected");
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerStayTrigger"),
+            "AsyncTriggerStayTrigger TypeRef detected");
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExitTrigger"),
+            "AsyncTriggerExitTrigger TypeRef detected");
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.Triggers.IAsyncOnTriggerEnterHandler"),
+            "IAsyncOnTriggerEnterHandler TypeRef detected");
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.Triggers.IAsyncOnTriggerStayHandler"),
+            "IAsyncOnTriggerStayHandler TypeRef detected");
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.Triggers.IAsyncOnTriggerExitHandler"),
+            "IAsyncOnTriggerExitHandler TypeRef detected");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnter2DTrigger"),
+            "2D UniTask trigger TypeRef ignored");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference("Cysharp.Threading.Tasks.TriggerEvent`1"),
+            "generic UniTask TriggerEvent`1 TypeRef ignored");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference(""), "empty TypeRef ignored");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerTypeReference(null), "null TypeRef ignored");
+
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExtensions", "GetAsyncTriggerEnterTrigger"),
+            "GetAsyncTriggerEnterTrigger MemberRef detected");
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExtensions", "GetAsyncTriggerStayTrigger"),
+            "GetAsyncTriggerStayTrigger MemberRef detected");
+        Assert(PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExtensions", "GetAsyncTriggerExitTrigger"),
+            "GetAsyncTriggerExitTrigger MemberRef detected");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExtensions", "GetAsyncTriggerEnter2DTrigger"),
+            "2D GetAsyncTriggerEnter2DTrigger MemberRef ignored");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference("Other.Extensions", "GetAsyncTriggerEnterTrigger"),
+            "unrelated declaring type MemberRef ignored");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference(null, "GetAsyncTriggerEnterTrigger"), "null declaring type ignored");
+        Assert(!PhysicsTriggerPolicy.IsUniTaskTriggerMemberReference("Cysharp.Threading.Tasks.Triggers.AsyncTriggerExtensions", ""), "empty member name ignored");
 
         Type utMono = typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerFixtureMonoBehaviour);
         Type utCol = typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerFixtureCollider);
-        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger), utMono, utCol, null, out bool utFail1) && !utFail1,
-            "UniTask AsyncTriggerEnterTrigger must not disable SkipUnusedHitTriggers");
-        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerStayTrigger), utMono, utCol, null, out bool utFail2) && !utFail2,
-            "UniTask AsyncTriggerStayTrigger must not disable SkipUnusedHitTriggers");
-        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerExitTrigger), utMono, utCol, null, out bool utFail3) && !utFail3,
-            "UniTask AsyncTriggerExitTrigger must not disable SkipUnusedHitTriggers");
-        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::EngineFixes.Tests.UniTaskDerivedFixture.ModCustomHitTrigger), utMono, utCol, null, out _),
-            "third-party mod subclassing UniTask AsyncTriggerEnterTrigger must still be detected");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger), utMono, utCol, null, out _),
+            "AsyncTriggerEnterTrigger inside a non-UniTask assembly (ILRepack/spoof) must still be flagged");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger), utMono, utCol, null, "UniTask", out bool utFail1) && !utFail1,
+            "UniTask.dll AsyncTriggerEnterTrigger must not disable SkipUnusedHitTriggers");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerStayTrigger), utMono, utCol, null, "UniTask", out bool utFail2) && !utFail2,
+            "UniTask.dll AsyncTriggerStayTrigger must not disable SkipUnusedHitTriggers");
+        Assert(!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerExitTrigger), utMono, utCol, null, "UniTask", out bool utFail3) && !utFail3,
+            "UniTask.dll AsyncTriggerExitTrigger must not disable SkipUnusedHitTriggers");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerCustomMod), utMono, utCol, null, "UniTask", out _),
+            "prefix-colliding AsyncTriggerCustomMod must still be flagged even if assemblyName is UniTask");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger.NestedTrigger), utMono, utCol, null, "UniTask", out _),
+            "nested trigger type under AsyncTriggerEnterTrigger must still be flagged");
+        Assert(PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(typeof(global::EngineFixes.Tests.UniTaskDerivedFixture.ModCustomUniTaskBaseTrigger), utMono, utCol, null, out _),
+            "third-party mod subclassing UniTask AsyncTriggerBase<T> with OnTriggerEnter must still be detected");
+
+        MethodInfo utEnterMethod = typeof(global::Cysharp.Threading.Tasks.Triggers.AsyncTriggerEnterTrigger)
+            .GetMethod("OnTriggerEnter", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert(PhysicsTriggerPolicy.IsUnityTriggerCallbackMethod(utEnterMethod, utMono, utCol),
+            "Harmony patch scan must still flag patches targeting AsyncTriggerEnterTrigger.OnTriggerEnter");
+
+        string physicsSrc = File.ReadAllText(Path.Combine(FindRepoRoot(), "Client", "Systems", "PhysicsFixes.cs"));
+        Assert(Regex.Matches(physicsSrc, @"\bTryFindUniTaskTriggerReference\s*\(").Count >= 2,
+            "PhysicsFixes must invoke TryFindUniTaskTriggerReference to detect composition-based UniTask trigger consumers");
     }
 
     private static void TestRaidGcMath()
@@ -1018,20 +1077,42 @@ internal static class Program
         Assert(CullerBuildPolicy.ShouldExpandSceneNode(3, CullerBuildPolicy.Depth3ExpandChildThreshold + 1), "depth 3 above threshold expands");
         Assert(!CullerBuildPolicy.ShouldExpandSceneNode(4, 10000), "depth 4+ never expands");
 
+        // Shared timing & hybrid disable-budget invariants (TTL must outlive Shadow force-cap window)
+        Assert(CullerBuildPolicy.BuildDelaySeconds == 5f, "culler build delay is 5 s");
+        Assert(CullerBuildPolicy.ShadowBuildForceCapSeconds == 20f, "shadow build force cap is 20 s");
+        Assert(CullerBuildPolicy.SharedCacheTtlSeconds > (CullerBuildPolicy.ShadowBuildForceCapSeconds - CullerBuildPolicy.BuildDelaySeconds),
+            "shared LODGroup cache TTL must outlive the full Shadow build deferral window");
+        Assert(CullerBuildPolicy.BuildSliceMs > 0.0 && CullerBuildPolicy.BuildSliceMs <= 2.5,
+            "culler build slice stays bounded at <= 2.5 ms");
+        Assert(CullerBuildPolicy.ShadowDisableBudget == 350 && CullerBuildPolicy.ShadowDisableBudgetMs == 1.5,
+            "shadow disable budget is hybrid 350 proxies / 1.5 ms");
+
+        // Hybrid count + wall-clock disable budget policy
+        Assert(CullerBuildPolicy.ShouldStopDisableBudget(0, 350, 0, 15000), "stops immediately when count cap hits 0");
+        Assert(CullerBuildPolicy.ShouldStopDisableBudget(-1, 350, 0, 15000), "stops on negative remaining count");
+        Assert(!CullerBuildPolicy.ShouldStopDisableBudget(100, 0, 999999, 15000), "0 disables never triggers time cap");
+        Assert(!CullerBuildPolicy.ShouldStopDisableBudget(100, 15, 999999, 15000), "only checks clock on 16-disable poll boundary");
+        Assert(!CullerBuildPolicy.ShouldStopDisableBudget(100, 16, 14999, 15000), "continues below time cap on poll boundary");
+        Assert(CullerBuildPolicy.ShouldStopDisableBudget(100, 16, 15000, 15000), "stops at exact time cap on 16-disable boundary");
+        Assert(CullerBuildPolicy.ShouldStopDisableBudget(100, 32, 20000, 15000), "stops above time cap on 32-disable boundary");
+        Assert(!CullerBuildPolicy.ShouldStopDisableBudget(100, 16, 20000, 0), "non-positive maxTicks disables time cap safely");
+
         // Raid-start build serialization between StaticLodCuller and ShadowCasterCuller
-        Assert(CullerBuildPolicy.ShouldDeferShadowBuild(true, false, 100f, 25f), "active StaticLod build always defers Shadow build");
-        Assert(CullerBuildPolicy.ShouldDeferShadowBuild(false, true, 10f, 25f), "pending StaticLod defers Shadow before force cap");
-        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, 25f, 25f), "force cap releases pending deferral");
-        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, false, 10f, 25f), "disabled/built StaticLod does not defer Shadow");
-        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, float.NaN, 25f), "NaN time fails open");
+        float delay = CullerBuildPolicy.BuildDelaySeconds;
+        float cap = CullerBuildPolicy.ShadowBuildForceCapSeconds;
+        Assert(CullerBuildPolicy.ShouldDeferShadowBuild(true, false, 100f, cap), "active StaticLod build always defers Shadow build");
+        Assert(CullerBuildPolicy.ShouldDeferShadowBuild(false, true, delay, cap), "pending StaticLod defers Shadow before force cap");
+        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, cap, cap), "force cap releases pending deferral");
+        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, false, delay, cap), "disabled/built StaticLod does not defer Shadow");
+        Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, float.NaN, cap), "NaN time fails open");
 
         // Raid-scoped LODGroup[] cache TTL expiry
-        Assert(CullerBuildPolicy.IsSharedCacheExpired(-1f, 10f), "unset cache is expired");
-        Assert(!CullerBuildPolicy.IsSharedCacheExpired(10f, 10f), "fresh cache at t=0 is valid");
-        Assert(!CullerBuildPolicy.IsSharedCacheExpired(10f, 29.9f), "cache within TTL is valid");
-        Assert(CullerBuildPolicy.IsSharedCacheExpired(10f, 30f), "cache at TTL expires");
-        Assert(CullerBuildPolicy.IsSharedCacheExpired(10f, 9f), "backward clock jump expires cache");
-        Assert(CullerBuildPolicy.IsSharedCacheExpired(10f, float.NaN), "NaN clock expires cache");
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(-1f, delay), "unset cache is expired");
+        Assert(!CullerBuildPolicy.IsSharedCacheExpired(delay, delay), "fresh cache at t=0 is valid");
+        Assert(!CullerBuildPolicy.IsSharedCacheExpired(delay, delay + CullerBuildPolicy.SharedCacheTtlSeconds - 0.1f), "cache within TTL is valid");
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(delay, delay + CullerBuildPolicy.SharedCacheTtlSeconds), "cache at TTL expires");
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(delay, delay - 1f), "backward clock jump expires cache");
+        Assert(CullerBuildPolicy.IsSharedCacheExpired(delay, float.NaN), "NaN clock expires cache");
 
         // Regression guard: raid-start culler and menu-video code must never re-introduce
         // un-yieldable global FindObjectsInactive.Include / FindObjectsOfType(..., true) scans.
@@ -1045,13 +1126,16 @@ internal static class Program
                 $"{fileName} must not call FindObjectsOfType(..., includeInactive: true)");
         }
 
-        // Regression guard: ShadowCasterCuller DFS must use a single MonoBehaviour GetComponentsInChildren
-        // sweep per subtree rather than 5 redundant per-type walks.
+        // Regression guard: ShadowCasterCuller DFS must invoke single-pass ClassifyMonoBehaviours
+        // across all 3 DFS branches (declaration + 3 call sites), never re-introduce per-type
+        // GetComponentsInChildren sweeps, and clear its buffer before returning.
         string shadowSrc = File.ReadAllText(Path.Combine(systemsDir, "ShadowCasterCuller.cs"));
-        Assert(shadowSrc.Contains("ClassifyMonoBehaviours(", StringComparison.Ordinal),
-            "ShadowCasterCuller must route DFS subtree classification through single-pass ClassifyMonoBehaviours");
-        Assert(!shadowSrc.Contains("tr.GetComponentsInChildren(true, disablerBuf)", StringComparison.Ordinal),
+        Assert(Regex.Matches(shadowSrc, @"\bClassifyMonoBehaviours\s*\(").Count >= 4,
+            "ShadowCasterCuller must declare and invoke ClassifyMonoBehaviours across all 3 DFS branches");
+        Assert(!Regex.IsMatch(shadowSrc, @"GetComponentsInChildren\s*(?:<\s*(?:DisablerCullingObject|CullingObject|LampController|ControlledLampGroup|AreaLight)\s*>)?\s*\([^;]*(?:disabler|culling|lamp|controlledLamp|area)Buf", RegexOptions.IgnoreCase),
             "ShadowCasterCuller DFS must not run redundant per-type GetComponentsInChildren walks");
+        Assert(Regex.IsMatch(shadowSrc, @"private static void ClassifyMonoBehaviours\b[\s\S]*?buffer\.Clear\(\);\s*\}"),
+            "ClassifyMonoBehaviours must clear buffer before returning so no MonoBehaviour refs survive across yield");
     }
 
     private static void TestSortedCellSplit()
