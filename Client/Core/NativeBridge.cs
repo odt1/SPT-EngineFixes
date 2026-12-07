@@ -295,9 +295,25 @@ internal static class NativeBridge
         out float nonlocalUsageMb,
         out float dedicatedVramMb)
     {
+        return TryQueryVramInfo(
+            out localUsageMb,
+            out localBudgetMb,
+            out nonlocalUsageMb,
+            out _,
+            out dedicatedVramMb);
+    }
+
+    public static bool TryQueryVramInfo(
+        out float localUsageMb,
+        out float localBudgetMb,
+        out float nonlocalUsageMb,
+        out float nonlocalBudgetMb,
+        out float dedicatedVramMb)
+    {
         localUsageMb = 0f;
         localBudgetMb = 0f;
         nonlocalUsageMb = 0f;
+        nonlocalBudgetMb = 0f;
         dedicatedVramMb = 0f;
 
         if (!Available || _vramQueryUnsupported)
@@ -328,7 +344,7 @@ internal static class NativeBridge
                 out ulong localUsage,
                 out ulong localBudget,
                 out ulong nonlocalUsage,
-                out _,
+                out ulong nonlocalBudget,
                 out ulong dedicatedVram) == 0)
             {
                 return false;
@@ -338,6 +354,7 @@ internal static class NativeBridge
             localUsageMb = localUsage * invMb;
             localBudgetMb = localBudget * invMb;
             nonlocalUsageMb = nonlocalUsage * invMb;
+            nonlocalBudgetMb = nonlocalBudget * invMb;
             dedicatedVramMb = dedicatedVram * invMb;
             return localBudget > 0UL;
         }

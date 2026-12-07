@@ -234,6 +234,8 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+            RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
             return;
         }
 

@@ -2515,7 +2515,7 @@ internal static class Program
             out bool lowUma16g4g);
         Assert(Math.Abs(bUma16g4g - 4524f) < 1e-2f && !lowUma16g4g, $"Windows 16GB handheld 4GB carveout stays UMA (got {bUma16g4g}, low={lowUma16g4g})");
 
-        // 12. Linux / Wine / Proton Steam Deck RADV unified-memory cap (50% system RAM) + discrete bogus DXGI sanity guard
+        // 12. Linux / Wine / Proton Steam Deck RADV unified-memory cap (50% system RAM) + discrete Linux GPUs + bogus DXGI sanity guard
         float bSteamDeck = MipStreamingMath.ComputeMemoryBudgetMb(
             gpuVramMb: 13000,
             vramBudgetPercent: 80,
@@ -2526,10 +2526,99 @@ internal static class Program
             dxgiDedicatedVramMb: 13000f,
             systemRamMb: 16384,
             isWine: true,
+            gpuVendorId: 0x1002,
+            dxgiNonLocalBudgetMb: 0f,
             out bool lowDeck,
             out bool deckRej);
         Assert(Math.Abs(bSteamDeck - 8192f) < 1e-2f && !lowDeck && !deckRej,
             $"Steam Deck RADV/DXVK 16GB unified RAM capped at 50% (8192 MB, got {bSteamDeck})");
+
+        // High #2 regression: Steam Deck RADV unified APU with bogus low DXGI Budget (512 MB) rejects DXGI -> safe 50% RAM fallback
+        float bDeckBogus = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 13000,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 512f,
+            dxgiDedicatedVramMb: 13000f,
+            systemRamMb: 16384,
+            isWine: true,
+            gpuVendorId: 0x1002,
+            dxgiNonLocalBudgetMb: 0f,
+            out bool lowDeckBogus,
+            out bool deckBogusRej);
+        Assert(deckBogusRej && Math.Abs(bDeckBogus - 8192f) < 1e-2f && !lowDeckBogus,
+            $"Steam Deck bogus 512 MB DXGI rejected cleanly -> 8192 MB fallback (got {bDeckBogus}, rej={deckBogusRej})");
+
+        // High #1 regressions: discrete Linux/Wine NVIDIA & AMD GPUs must NOT be capped at 50% system RAM
+        float bWineNv16 = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 16045,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15200f,
+            dxgiDedicatedVramMb: 16045f,
+            systemRamMb: 16384,
+            isWine: true,
+            gpuVendorId: MipStreamingMath.NvidiaVendorId,
+            dxgiNonLocalBudgetMb: 0f,
+            out bool lowWineNv16,
+            out bool wineNv16Rej);
+        Assert(bWineNv16 > 12000f && !lowWineNv16 && !wineNv16Rej,
+            $"Wine discrete NVIDIA 16GB on 16GB RAM keeps discrete budget (got {bWineNv16})");
+
+        float bWineNv5090 = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 32768,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 0f,
+            dxgiDedicatedVramMb: 0f,
+            systemRamMb: 32768,
+            isWine: true,
+            gpuVendorId: MipStreamingMath.NvidiaVendorId,
+            dxgiNonLocalBudgetMb: 0f,
+            out bool lowWine5090,
+            out bool wine5090Rej);
+        Assert(Math.Abs(bWineNv5090 - 32768f * 0.80f) < 1e-2f && !lowWine5090 && !wine5090Rej,
+            $"Wine discrete NVIDIA 32GB on 32GB RAM (DXGI OFF) keeps 80% VRAM (got {bWineNv5090})");
+
+        float bWineAmdDisc = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 16384,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15200f,
+            dxgiDedicatedVramMb: 16384f,
+            systemRamMb: 16384,
+            isWine: true,
+            gpuVendorId: 0x1002,
+            dxgiNonLocalBudgetMb: 8192f,
+            out bool lowWineAmd,
+            out bool wineAmdRej);
+        Assert(bWineAmdDisc > 12000f && !lowWineAmd && !wineAmdRej,
+            $"Wine discrete AMD 16GB (separate 8GB non-local heap) keeps discrete budget (got {bWineAmdDisc})");
+
+        float bWineAmd24NoDxgi = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 24576,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 5000f,
+            vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 0f,
+            dxgiDedicatedVramMb: 0f,
+            systemRamMb: 32768,
+            isWine: true,
+            gpuVendorId: 0x1002,
+            dxgiNonLocalBudgetMb: 0f,
+            out bool lowWineAmd24,
+            out bool wineAmd24Rej);
+        Assert(Math.Abs(bWineAmd24NoDxgi - 24576f * 0.80f) < 1e-2f && !lowWineAmd24 && !wineAmd24Rej,
+            $"Wine discrete AMD 24GB on 32GB RAM (DXGI OFF) keeps 80% VRAM (got {bWineAmd24NoDxgi})");
 
         // Windows discrete 16 GB GPU on 16 GB RAM must NOT be misclassified as Wine unified memory
         float bWinDisc16 = MipStreamingMath.ComputeMemoryBudgetMb(
@@ -2547,7 +2636,7 @@ internal static class Program
         Assert(bWinDisc16 > 12000f && !lowWin16 && !win16Rej,
             $"Windows discrete 16GB GPU keeps discrete ceiling (got {bWinDisc16})");
 
-        // Bogus low DXGI budget (<20% of >=4 GB physical VRAM) rejected -> 80% physical VRAM fallback
+        // Bogus low DXGI budget (<20% of >=3.5 GB physical VRAM) rejected -> 80% physical VRAM fallback
         float bBogusDxgi = MipStreamingMath.ComputeMemoryBudgetMb(
             gpuVramMb: 16384,
             vramBudgetPercent: 55,
@@ -2562,6 +2651,22 @@ internal static class Program
             out bool bogusRej);
         Assert(bogusRej && Math.Abs(bBogusDxgi - (16384f * 0.55f)) < 1e-2f && !lowBogus,
             $"Bogus 1024 MB DXGI on 16GB GPU rejected cleanly (got {bBogusDxgi}, rej={bogusRej})");
+
+        // Medium #6 regression: real 4 GB GPU reporting 3960 MB (< 4096, >= 3584) still triggers bogus DXGI rejection
+        float bBogus4g = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 3960,
+            vramBudgetPercent: 80,
+            explicitBudgetMb: 0,
+            nonStreamingMb: 2000f,
+            vanillaMapBudgetMb: 1024f,
+            dxgiLocalBudgetMb: 512f,
+            dxgiDedicatedVramMb: 3960f,
+            systemRamMb: 16384,
+            isWine: false,
+            out bool lowBogus4g,
+            out bool bogus4gRej);
+        Assert(bogus4gRej && Math.Abs(bBogus4g - 3960f * 0.80f) < 1e-2f && !lowBogus4g,
+            $"Bogus 512 MB DXGI on 3960 MB (4GB) GPU rejected cleanly (got {bBogus4g}, rej={bogus4gRej})");
 
         // Legitimate 8 GB GPU under heavy desktop pressure (2500 MB >= 20% = 1638 MB) is NOT rejected
         float bTightDxgi = MipStreamingMath.ComputeMemoryBudgetMb(

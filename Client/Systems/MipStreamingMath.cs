@@ -20,13 +20,16 @@ internal static class MipStreamingMath
     public const float DxgiReserveFraction = 0.12f;
     public const float DxgiMinReserveMb = 768f;
     public const float DxgiMinSaneFraction = 0.20f;
-    public const int DxgiSanityMinVramMb = 4096;
+    public const int DxgiSanityMinVramMb = 3584;
     public const float UmaDedicatedThresholdMb = 4096f;
     public const float UmaMinBudgetAnchorMb = 1024f;
     public const float UmaBudgetMultiplier = 1.25f;
     public const float UmaDxgiCeilingFraction = 0.85f;
     public const float UmaSystemRamCapFraction = 0.50f;
     public const float WineUnifiedRamFraction = 0.65f;
+    public const int NvidiaVendorId = 0x10DE;
+    public const float WineNonLocalDiscreteThresholdMb = 512f;
+    public const int WineNoDxgiUnifiedMaxRamMb = 20480;
     public const float GpuDrivenFullDetailDistM = 60f;
     public const float GpuDrivenImpostorDistM = 100f;
     public const float GpuDrivenHalfDetailDistM = 180f;
@@ -67,7 +70,7 @@ internal static class MipStreamingMath
     /// When dxgiLocalBudgetMb &gt; 0 (live WDDM OS budget minus DWM/background apps), caps the ceiling
     /// against both dxgiLocalBudgetMb - max(768 MB, 12%) and 88% of physical VRAM so 6-8 GB GPUs
     /// tighten automatically under external VRAM pressure while avoiding false starvation on clean desktops.
-    /// Detects integrated/UMA adapters (dedicated VRAM &lt;= 4096 MB while WDDM budget &gt; 1.5x) so APUs
+    /// Detects integrated/UMA adapters (dedicated VRAM &lt;= 4096 MB while WDDM budget &gt; 1.25x) so APUs
     /// and handhelds with 512 MB - 4 GB BIOS carve-outs scale from their real WDDM shared budget (capped by system RAM).
     /// Sets isLowHeadroom when nonStreamingMb leaves less than 512 MB inside the final budget.
     /// </summary>
@@ -130,6 +133,37 @@ internal static class MipStreamingMath
         out bool isLowHeadroom,
         out bool dxgiBudgetRejected)
     {
+        return ComputeMemoryBudgetMb(
+            gpuVramMb,
+            vramBudgetPercent,
+            explicitBudgetMb,
+            nonStreamingMb,
+            vanillaMapBudgetMb,
+            dxgiLocalBudgetMb,
+            dxgiDedicatedVramMb,
+            systemRamMb,
+            isWine,
+            gpuVendorId: 0,
+            dxgiNonLocalBudgetMb: 0f,
+            out isLowHeadroom,
+            out dxgiBudgetRejected);
+    }
+
+    public static float ComputeMemoryBudgetMb(
+        int gpuVramMb,
+        int vramBudgetPercent,
+        int explicitBudgetMb,
+        float nonStreamingMb,
+        float vanillaMapBudgetMb,
+        float dxgiLocalBudgetMb,
+        float dxgiDedicatedVramMb,
+        int systemRamMb,
+        bool isWine,
+        int gpuVendorId,
+        float dxgiNonLocalBudgetMb,
+        out bool isLowHeadroom,
+        out bool dxgiBudgetRejected)
+    {
         dxgiBudgetRejected = false;
 
         float safeNonStream = float.IsNaN(nonStreamingMb) || float.IsInfinity(nonStreamingMb) || nonStreamingMb < 0f
@@ -155,6 +189,10 @@ internal static class MipStreamingMath
             ? 0f
             : dxgiDedicatedVramMb;
 
+        float safeNonLocalBudget = float.IsNaN(dxgiNonLocalBudgetMb) || float.IsInfinity(dxgiNonLocalBudgetMb) || dxgiNonLocalBudgetMb <= 0f
+            ? 0f
+            : dxgiNonLocalBudgetMb;
+
         if (gpuVramMb <= 0 && safeDxgiBudget <= 0f)
         {
             float fallback = Math.Max(FallbackAutoBudgetMb, safeVanilla);
@@ -169,7 +207,9 @@ internal static class MipStreamingMath
         // 1. Windows WDDM carveouts (512 MB - 4 GB dedicated VRAM with WDDM local budget > 1.25x).
         //    Discrete WDDM GPUs never report local budget above dedicated VRAM.
         // 2. Linux / Wine / Proton DXVK RADV APUs (e.g. Steam Deck), which expose unified
-        //    DEVICE_LOCAL RAM (~12-14 GB on 16 GB handhelds) directly as DedicatedVideoMemory.
+        //    DEVICE_LOCAL RAM (~12-14 GB on 16 GB handhelds) directly as DedicatedVideoMemory with
+        //    no separate host non-local segment. Exclude NVIDIA (never an x86 unified APU) and any
+        //    discrete AMD/Intel GPU reporting a separate host non-local memory segment (> 512 MB).
         float refDedicatedMb = safeDedicated > 0f ? safeDedicated : (gpuVramMb > 0 ? gpuVramMb : 0f);
         bool isUma = safeDxgiBudget > 0f
             && refDedicatedMb > 0f
@@ -177,13 +217,17 @@ internal static class MipStreamingMath
             && safeDxgiBudget > Math.Max(refDedicatedMb, UmaMinBudgetAnchorMb) * UmaBudgetMultiplier;
         bool isWineUnified = !isUma
             && isWine
+            && gpuVendorId != NvidiaVendorId
             && systemRamMb > 0
-            && refDedicatedMb >= systemRamMb * WineUnifiedRamFraction;
+            && refDedicatedMb >= systemRamMb * WineUnifiedRamFraction
+            && safeNonLocalBudget <= WineNonLocalDiscreteThresholdMb
+            && (safeDxgiBudget > 0f || systemRamMb <= WineNoDxgiUnifiedMaxRamMb);
 
         // Sanity guard against broken WDDM/DXVK wrappers reporting an implausibly tiny Budget
-        // (e.g. <20% of physical VRAM on a >=4 GB discrete GPU), which would crush textures blurry.
-        if (!isUma && !isWineUnified && gpuVramMb >= DxgiSanityMinVramMb
-            && safeDxgiBudget > 0f && safeDxgiBudget < gpuVramMb * DxgiMinSaneFraction)
+        // (e.g. <20% of physical/unified VRAM on a >=3.5 GB GPU), which would crush textures blurry.
+        float sanityRefMb = isWineUnified ? Math.Min(refDedicatedMb, systemRamMb) : gpuVramMb;
+        if (!isUma && sanityRefMb >= DxgiSanityMinVramMb
+            && safeDxgiBudget > 0f && safeDxgiBudget < sanityRefMb * DxgiMinSaneFraction)
         {
             safeDxgiBudget = 0f;
             dxgiBudgetRejected = true;

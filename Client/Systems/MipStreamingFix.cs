@@ -962,14 +962,16 @@ internal static class MipStreamingFix
 
         float nonStreamMb = Texture.nonStreamingTextureMemory / 1048576f;
         float dxgiBudgetMb = 0f;
+        float dxgiNonLocalBudgetMb = 0f;
         float dxgiDedicatedMb = 0f;
         bool useDxgi = Settings.MipStreamingUseDxgiBudget.Value && Settings.MipStreamingMemoryBudgetMb.Value <= 0;
-        if (useDxgi && NativeBridge.TryQueryVramInfo(out float dxgiUsageMb, out float dxgiLocalBudgetMb, out float dxgiNonLocalMb, out float dedicatedMb))
+        if (useDxgi && NativeBridge.TryQueryVramInfo(out float dxgiUsageMb, out float dxgiLocalBudgetMb, out float dxgiNonLocalMb, out float nonlocalBudgetMb, out float dedicatedMb))
         {
             _lastDxgiLocalUsageMb = dxgiUsageMb;
             _lastDxgiLocalBudgetMb = dxgiLocalBudgetMb;
             _lastDxgiNonLocalUsageMb = dxgiNonLocalMb;
             dxgiBudgetMb = dxgiLocalBudgetMb;
+            dxgiNonLocalBudgetMb = nonlocalBudgetMb;
             dxgiDedicatedMb = dedicatedMb;
         }
         else
@@ -989,6 +991,8 @@ internal static class MipStreamingFix
             dxgiDedicatedMb,
             SystemInfo.systemMemorySize,
             NativeBridge.IsWine,
+            SystemInfo.graphicsDeviceVendorID,
+            dxgiNonLocalBudgetMb,
             out _,
             out bool dxgiBudgetRejected);
 

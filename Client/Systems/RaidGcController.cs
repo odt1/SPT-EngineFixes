@@ -37,6 +37,7 @@ internal static class RaidGcController
     // Raid GC pause state
     private static bool _wePausedGc;
     private static bool _loggedInsufficientRam;
+    private static bool _ramThresholdChecked;
     private static long _raidBaselineBytes;
     private static float _lastHeadroomCheckTime;
     private static int _externalEnabledUnchangedChecks;
@@ -105,6 +106,16 @@ internal static class RaidGcController
     {
         if (!_initialized || RuntimeGate.IsHeadless)
             return;
+
+        // One-shot check once backend /client/settings populates EFT's RAM floor (25 GB) so a
+        // pre-enabled PauseRaidGc config warns and annotates F12 in Main Menu rather than waiting
+        // until raid entry.
+        if (!_ramThresholdChecked && InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid > 0)
+        {
+            _ramThresholdChecked = true;
+            if (IsPauseToggleUserRequested() && !HasSufficientRam())
+                NotifyInsufficientRamIfNeeded();
+        }
 
         if (!RuntimeGate.InRaid || RuntimeGate.InHideout || !RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc))
         {
@@ -230,14 +241,13 @@ internal static class RaidGcController
         if (!_initialized || RuntimeGate.IsHeadless)
             return;
 
-        bool toggleRequested = RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc);
         bool sufficientRam = HasSufficientRam();
-        if (toggleRequested && !sufficientRam)
+        if (IsPauseToggleUserRequested() && !sufficientRam)
             NotifyInsufficientRamIfNeeded();
 
         bool wantPaused = RuntimeGate.InRaid
             && !RuntimeGate.InHideout
-            && toggleRequested
+            && RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc)
             && sufficientRam;
 
         if (wantPaused)
@@ -280,6 +290,7 @@ internal static class RaidGcController
         _lastHeadroomCheckTime = 0f;
         _externalEnabledUnchangedChecks = 0;
         _loggedInsufficientRam = false;
+        _ramThresholdChecked = false;
         _lastSliceTime = -1000.0;
         _lastGcCount = 0;
         ResetInventoryCycleState();
@@ -319,6 +330,15 @@ internal static class RaidGcController
         {
             _wePausedGc = false;
         }
+    }
+
+    private static bool IsPauseToggleUserRequested()
+    {
+        return !RuntimeGate.DisabledAll
+            && Settings.PauseRaidGc != null
+            && Settings.PauseRaidGc.Value
+            && !RuntimeGate.IsFailed(Settings.PauseRaidGc)
+            && !RuntimeGate.IsUnavailable(Settings.PauseRaidGc);
     }
 
     private static bool HasSufficientRam()
