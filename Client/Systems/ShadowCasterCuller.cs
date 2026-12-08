@@ -37,11 +37,6 @@ namespace EngineFixes.Systems;
 internal static class ShadowCasterCuller
 {
     private const float CellSize = 16f;
-    private const int DisableBudget = CullerBuildPolicy.ShadowDisableBudget;
-    private const double DisableBudgetMs = CullerBuildPolicy.ShadowDisableBudgetMs;
-    private const float BuildDelaySeconds = CullerBuildPolicy.BuildDelaySeconds;
-    private const float BuildForceCapSeconds = CullerBuildPolicy.ShadowBuildForceCapSeconds;
-    private const double BuildSliceMs = CullerBuildPolicy.BuildSliceMs;
 
     // Stationary idle gate: skip walking all spatial cells when every cell has settled,
     // shadowDistance hasn't changed, and the camera moved less than 1 m (vs 15 m cushion / 10 m hysteresis).
@@ -99,8 +94,10 @@ internal static class ShadowCasterCuller
 
     private static IEnumerator<bool>? _build;
     private static bool _built;
+    private static float _raidStartUnscaled = -1f;
     private static float _buildAt = -1f;
     private static float _forceBuildAt = -1f;
+    private static bool _initialDrainDone;
     private static DistantShadow? _distantShadow;
     private static bool _distantShadowSearched;
     private static Camera? _camera;
@@ -159,6 +156,18 @@ internal static class ShadowCasterCuller
             && RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.PauseIdleDistantShadows);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static CullerWarmupMode GetWarmupMode()
+    {
+        return Settings.CullerWarmupMode != null ? Settings.CullerWarmupMode.Value : CullerWarmupMode.Fast;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static CullerWarmupProfile GetWarmupProfile()
+    {
+        return CullerBuildPolicy.GetWarmupProfile(GetWarmupMode());
+    }
+
     public static void Init(Harmony harmony, ManualLogSource log)
     {
         if (_initialized)
@@ -184,6 +193,10 @@ internal static class ShadowCasterCuller
     public static void OnRaidStart()
     {
         Clear();
+        _raidStartUnscaled = Time.unscaledTime;
+        CullerWarmupProfile profile = GetWarmupProfile();
+        _buildAt = _raidStartUnscaled + profile.BuildDelaySeconds;
+        _forceBuildAt = _raidStartUnscaled + profile.ShadowBuildForceCapSeconds;
     }
 
     public static void OnRaidEnd()
@@ -217,6 +230,21 @@ internal static class ShadowCasterCuller
             _hasLastStep = false;
             _lastStepFrame = -1;
         }
+        else if (RuntimeGate.InRaid && _build == null)
+        {
+            float now = Time.unscaledTime;
+            CullerWarmupProfile profile = GetWarmupProfile();
+            if (_buildAt < 0f)
+            {
+                _buildAt = now + profile.BuildDelaySeconds;
+                _forceBuildAt = now + profile.ShadowBuildForceCapSeconds;
+            }
+            else if (_raidStartUnscaled >= 0f && now < _buildAt)
+            {
+                _buildAt = _raidStartUnscaled + profile.BuildDelaySeconds;
+                _forceBuildAt = _raidStartUnscaled + profile.ShadowBuildForceCapSeconds;
+            }
+        }
     }
 
     public static void Shutdown()
@@ -233,7 +261,8 @@ internal static class ShadowCasterCuller
 
     /// <summary>
     /// Called from Plugin.Update while in raid: samples un-overridden shadowDistance, waits for
-    /// DistantShadow's one-shot InvalidateRenderers() scan to finish, then builds in ~2.5 ms slices.
+    /// DistantShadow's one-shot InvalidateRenderers() scan to finish, then builds in time-sliced passes
+    /// governed by Settings.CullerWarmupMode.
     /// </summary>
     public static void Tick()
     {
@@ -257,8 +286,10 @@ internal static class ShadowCasterCuller
         float nowUnscaled = Time.unscaledTime;
         if (_buildAt < 0f)
         {
-            _buildAt = nowUnscaled + BuildDelaySeconds;
-            _forceBuildAt = nowUnscaled + BuildForceCapSeconds;
+            if (_raidStartUnscaled < 0f) _raidStartUnscaled = nowUnscaled;
+            CullerWarmupProfile profile = GetWarmupProfile();
+            _buildAt = nowUnscaled + profile.BuildDelaySeconds;
+            _forceBuildAt = nowUnscaled + profile.ShadowBuildForceCapSeconds;
         }
 
         if (nowUnscaled < _buildAt) return;
@@ -387,10 +418,12 @@ internal static class ShadowCasterCuller
 
     private static void Step(Camera camera)
     {
-        int budget = DisableBudget;
+        CullerWarmupProfile profile = GetWarmupProfile();
+        int budget = _initialDrainDone ? profile.SteadyDisableBudget : profile.InitialDisableBudget;
+        double budgetMs = _initialDrainDone ? profile.SteadyDisableBudgetMs : profile.InitialDisableBudgetMs;
         int disabledCount = 0;
         long budgetStart = 0;
-        long budgetLimit = (long)(DisableBudgetMs * Stopwatch.Frequency / 1000.0);
+        long budgetLimit = (long)(budgetMs * Stopwatch.Frequency / 1000.0);
         float minSize = Math.Max(0f, Settings.ShadowProxyMinSize.Value);
         if (Math.Abs(minSize - _lastMinSize) > 1e-4f)
         {
@@ -647,6 +680,18 @@ internal static class ShadowCasterCuller
 
             if (_tinyCursor >= _renderers.Length) _tinyDirty = false;
         }
+
+        if (!_initialDrainDone)
+        {
+            bool allDeadDrained = _deadCursor >= _deadRenderers.Length
+                && (!_deadAllDisabled || _deadLodCursor >= _deadLodGroups.Length);
+            if (allDeadDrained && !_cellsNeedPass && !_tinyDirty)
+            {
+                _initialDrainDone = true;
+                float settledSec = _raidStartUnscaled >= 0f ? Math.Max(0f, Time.unscaledTime - _raidStartUnscaled) : 0f;
+                _log?.LogInfo($"[ShadowCasterCuller] Initial drain complete in {settledSec:F1}s (warmup={GetWarmupMode()}, disabled={DisabledRenderers} proxies, {DisabledLodGroups} LODGroups).");
+            }
+        }
     }
 
     /// <summary>
@@ -738,8 +783,10 @@ internal static class ShadowCasterCuller
         _cellLodStart = Array.Empty<int>();
         _cellLodProgress = Array.Empty<int>();
         _built = false;
+        _raidStartUnscaled = -1f;
         _buildAt = -1f;
         _forceBuildAt = -1f;
+        _initialDrainDone = false;
         _distantShadow = null;
         _distantShadowSearched = false;
         _camera = null;
@@ -820,7 +867,8 @@ internal static class ShadowCasterCuller
 
     private static IEnumerator<bool> Build()
     {
-        long slice = (long)(BuildSliceMs * Stopwatch.Frequency / 1000.0);
+        CullerWarmupMode warmupMode = GetWarmupMode();
+        long slice = (long)(CullerBuildPolicy.GetWarmupProfile(warmupMode).BuildSliceMs * Stopwatch.Frequency / 1000.0);
         long start = Stopwatch.GetTimestamp();
 
         // 1. Collect every Renderer and LODGroup whose .enabled or GameObject active state is
@@ -1113,7 +1161,7 @@ internal static class ShadowCasterCuller
         yield return true;
 
         // 3. Scan static ShadowsOnly MeshRenderers into dead-layer vs 16 m directional/local-only cells.
-        //    Give FindObjectsByType<MeshRenderer> its own frame before starting the 2.5 ms classification loop.
+        //    Give FindObjectsByType<MeshRenderer> its own frame before starting the time-sliced loop.
         var moving = new Dictionary<Transform, bool>(1024);
         var tempComponents = new List<Component>(16);
         var deadList = new List<MeshRenderer>();
@@ -1347,7 +1395,8 @@ internal static class ShadowCasterCuller
             }
         }
         _managedLayerMask = (managedLayerMask | receivingMask) & ~skipLayers;
-        _log?.LogInfo($"[ShadowCasterCuller] {ManagedRenderers} static ShadowsOnly proxies ({DeadLayerRenderers} dead-layer, {LocalOnlyRenderers} local-only in {localCells} cells, {_renderers.Length - LocalOnlyRenderers} directional in {cells - localCells} cells), {ManagedLodGroups} pure-ShadowsOnly LODGroups ({_deadLodGroups.Length} dead-layer, {_cellLodGroups.Length} spatial), dir mask 0x{directionalShadowMask:X8}, local mask 0x{localShadowMask:X8}");
+        float builtSec = _raidStartUnscaled >= 0f ? Math.Max(0f, Time.unscaledTime - _raidStartUnscaled) : 0f;
+        _log?.LogInfo($"[ShadowCasterCuller] {ManagedRenderers} static ShadowsOnly proxies ({DeadLayerRenderers} dead-layer, {LocalOnlyRenderers} local-only in {localCells} cells, {_renderers.Length - LocalOnlyRenderers} directional in {cells - localCells} cells), {ManagedLodGroups} pure-ShadowsOnly LODGroups ({_deadLodGroups.Length} dead-layer, {_cellLodGroups.Length} spatial), dir mask 0x{directionalShadowMask:X8}, local mask 0x{localShadowMask:X8} (warmup={warmupMode}, +{builtSec:F1}s)");
     }
 
     private static void ClassifyMonoBehaviours(

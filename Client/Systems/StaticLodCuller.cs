@@ -41,9 +41,7 @@ namespace EngineFixes.Systems;
 /// </summary>
 internal static class StaticLodCuller
 {
-    private const float BuildDelaySeconds = CullerBuildPolicy.BuildDelaySeconds;
     private const float CellSize = 24f;
-    private const double BuildSliceMs = CullerBuildPolicy.BuildSliceMs;
 
     // Frustum classification hysteresis margins (meters / distance fraction).
     private const float ShowMargin = 4f;
@@ -93,6 +91,7 @@ internal static class StaticLodCuller
     // Build scheduling & incremental build state.
     private static IEnumerator<bool>? _buildRoutine;
     private static bool _built;
+    private static float _raidStartUnscaled = -1f;
     private static float _buildAt = -1f;
     private static int _lastBuildStepFrame = -1;
 
@@ -185,6 +184,18 @@ internal static class StaticLodCuller
             && RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static CullerWarmupMode GetWarmupMode()
+    {
+        return Settings.CullerWarmupMode != null ? Settings.CullerWarmupMode.Value : CullerWarmupMode.Fast;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static CullerWarmupProfile GetWarmupProfile()
+    {
+        return CullerBuildPolicy.GetWarmupProfile(GetWarmupMode());
+    }
+
     /// <summary>
     /// Coordination helper for ShadowCasterCuller and diagnostics: reports whether a live
     /// LODGroup currently has our forced-cull (0x80) mask set in UnityPlayer's slot table.
@@ -215,7 +226,8 @@ internal static class StaticLodCuller
     public static void OnRaidStart()
     {
         ClearData();
-        _buildAt = Time.unscaledTime + BuildDelaySeconds;
+        _raidStartUnscaled = Time.unscaledTime;
+        _buildAt = _raidStartUnscaled + GetWarmupProfile().BuildDelaySeconds;
         SampleSettingsFromUpdate();
     }
 
@@ -241,8 +253,15 @@ internal static class StaticLodCuller
         }
 
         _lastMainPoseValid = false;
-        if (RuntimeGate.InRaid && !_built && _buildAt < 0f)
-            _buildAt = Time.unscaledTime + BuildDelaySeconds;
+        if (RuntimeGate.InRaid && !_built && _buildRoutine == null)
+        {
+            float now = Time.unscaledTime;
+            float delay = GetWarmupProfile().BuildDelaySeconds;
+            if (_buildAt < 0f)
+                _buildAt = now + delay;
+            else if (_raidStartUnscaled >= 0f && now < _buildAt)
+                _buildAt = _raidStartUnscaled + delay;
+        }
     }
 
     public static void Tick()
@@ -266,10 +285,14 @@ internal static class StaticLodCuller
         if (_built)
             return;
 
+        float now = Time.unscaledTime;
         if (_buildAt < 0f)
-            _buildAt = Time.unscaledTime + BuildDelaySeconds;
+        {
+            if (_raidStartUnscaled < 0f) _raidStartUnscaled = now;
+            _buildAt = now + GetWarmupProfile().BuildDelaySeconds;
+        }
 
-        if (Time.unscaledTime < _buildAt)
+        if (now < _buildAt)
             return;
 
         if (_buildRoutine == null)
@@ -837,6 +860,7 @@ internal static class StaticLodCuller
         _buildRoutine?.Dispose();
         _buildRoutine = null;
         _built = false;
+        _raidStartUnscaled = -1f;
         _buildAt = -1f;
         _lastBuildStepFrame = -1;
 
@@ -891,7 +915,8 @@ internal static class StaticLodCuller
 
     private static IEnumerator<bool> BuildSpatialIndex()
     {
-        long sliceTicks = (long)(BuildSliceMs * Stopwatch.Frequency / 1000.0);
+        CullerWarmupMode warmupMode = GetWarmupMode();
+        long sliceTicks = (long)(CullerBuildPolicy.GetWarmupProfile(warmupMode).BuildSliceMs * Stopwatch.Frequency / 1000.0);
         long startTick = Stopwatch.GetTimestamp();
 
         int excludedLayerMask = 0;
@@ -925,7 +950,7 @@ internal static class StaticLodCuller
         if (ShadowCasterCuller.NeedsSharedLodGroups())
             CullerBuildCache.StoreLodGroups(allGroups, Time.unscaledTime);
 
-        // Give the native LODGroup scan its own frame before starting the 2.5 ms candidate slices.
+        // Give the native LODGroup scan its own frame before starting time-sliced candidate passes.
         yield return true;
         startTick = Stopwatch.GetTimestamp();
 
@@ -1113,7 +1138,8 @@ internal static class StaticLodCuller
         managedLayerMask &= ~excludedLayerMask;
         _managedLayerMask = managedLayerMask != 0 ? managedLayerMask : ~excludedLayerMask;
 
-        _log?.LogInfo($"[StaticLodCuller] Indexed {totalGroups} static LODGroups in {cells} cells (native SIMD={NativeBridge.Available}, layers=0x{_managedLayerMask:X8}).");
+        float builtSec = _raidStartUnscaled >= 0f ? Math.Max(0f, Time.unscaledTime - _raidStartUnscaled) : 0f;
+        _log?.LogInfo($"[StaticLodCuller] Indexed {totalGroups} static LODGroups in {cells} cells (warmup={warmupMode}, +{builtSec:F1}s, native SIMD={NativeBridge.Available}, layers=0x{_managedLayerMask:X8}).");
     }
 
     private static void FinalizeCell(

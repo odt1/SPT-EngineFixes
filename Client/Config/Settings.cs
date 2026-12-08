@@ -1,5 +1,6 @@
 using System;
 using BepInEx.Configuration;
+using EngineFixes.Systems;
 using Unity.Jobs.LowLevel.Unsafe;
 
 namespace EngineFixes.Config;
@@ -30,6 +31,7 @@ internal static class Settings
 
     // Section 2: Visibility, Lighting, and Shadows
     public static ConfigEntry<bool> EnableCullingAndShadows = null!;
+    public static ConfigEntry<CullerWarmupMode> CullerWarmupMode = null!;
     public static ConfigEntry<bool> StaticLodCull = null!;
     public static ConfigEntry<bool> OptimizeCullingManager = null!;
     public static ConfigEntry<bool> OptimizeLightSystems = null!;
@@ -221,6 +223,16 @@ internal static class Settings
             + "Impact: CPU + GPU (one of the biggest FPS gains in the mod, especially when aiming through magnified scopes).\n"
             + "Safety: High (nearby visuals, shadows, and zoomed scopes stay intact). Default: ON. Recommended: Keep ON.",
             100);
+
+        CullerWarmupMode = BindStandard(config, SectionCulling,
+            "Raid-start culler warmup", Systems.CullerWarmupMode.Fast,
+            "Controls how aggressively EngineFixes builds its one-time raid-start LOD and shadow indexes right after spawning.\n"
+            + "Fast (default): Front-loads warmup into the first ~5-8 seconds of the raid (2 s delay, 5 ms build slices, denser initial shadow drain) so full FPS kicks in before you leave spawn; automatically drops to smooth pacing for the rest of the raid.\n"
+            + "Balanced: Spreads warmup over ~9-14 seconds (5 s delay, 2.5 ms slices) for gentler spawn frames.\n"
+            + "Smooth: Delays warmup to 8 s with very light 1.5 ms slices (~15-24 s settle) if you want the smoothest possible first few seconds on maps like Factory.\n"
+            + "Impact: Only affects the one-time raid-start warmup; steady-state raid FPS is identical across all modes.\n"
+            + "Safety: Lossless. Default: Fast. Recommended: Fast (or Smooth for instant-spawn Factory runs).",
+            95);
 
         StaticLodCull = BindAdvanced(config, SectionCulling,
             "Skip detail updates for distant and off-screen objects", true,

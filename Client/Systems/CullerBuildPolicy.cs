@@ -3,22 +3,98 @@ using System.Runtime.CompilerServices;
 namespace EngineFixes.Systems;
 
 /// <summary>
+/// Controls how aggressively raid-start LOD and shadow spatial indexes build and perform their
+/// initial one-shot proxy drain right after spawning. Mid-raid culling and post-ShowAll() recovery
+/// always use smooth pacing once the initial raid-start drain finishes.
+/// </summary>
+public enum CullerWarmupMode
+{
+    Fast = 0,
+    Balanced = 1,
+    Smooth = 2,
+}
+
+/// <summary>
+/// Resolved timing and hybrid disable-budget parameters for a <see cref="CullerWarmupMode"/>.
+/// </summary>
+public readonly struct CullerWarmupProfile
+{
+    public float BuildDelaySeconds { get; }
+    public float ShadowBuildForceCapSeconds { get; }
+    public double BuildSliceMs { get; }
+    public int InitialDisableBudget { get; }
+    public double InitialDisableBudgetMs { get; }
+    public int SteadyDisableBudget { get; }
+    public double SteadyDisableBudgetMs { get; }
+
+    public CullerWarmupProfile(
+        float buildDelaySeconds,
+        float shadowBuildForceCapSeconds,
+        double buildSliceMs,
+        int initialDisableBudget,
+        double initialDisableBudgetMs,
+        int steadyDisableBudget,
+        double steadyDisableBudgetMs)
+    {
+        BuildDelaySeconds = buildDelaySeconds;
+        ShadowBuildForceCapSeconds = shadowBuildForceCapSeconds;
+        BuildSliceMs = buildSliceMs;
+        InitialDisableBudget = initialDisableBudget;
+        InitialDisableBudgetMs = initialDisableBudgetMs;
+        SteadyDisableBudget = steadyDisableBudget;
+        SteadyDisableBudgetMs = steadyDisableBudgetMs;
+    }
+}
+
+/// <summary>
 /// Pure C# scheduling, cache-TTL, scene-hierarchy expansion, and sorted cell split policy
 /// shared by StaticLodCuller and ShadowCasterCuller.
 /// Compiled into both EngineFixes.Client (netstandard2.1) and EngineFixes.Tests (net10.0).
 /// </summary>
 public static class CullerBuildPolicy
 {
-    public const float BuildDelaySeconds = 5f;
-    public const float ShadowBuildForceCapSeconds = 20f;
+    public const float ShadowBuildDeferralWindowSeconds = 15f;
     public const float SharedCacheTtlSeconds = 20f;
-    public const double BuildSliceMs = 2.5;
-    public const int ShadowDisableBudget = 350;
-    public const double ShadowDisableBudgetMs = 1.5;
     public const int DisableBudgetPollMask = 15;
     public const int MaxSceneExpandDepth = 4;
     public const int Depth2ExpandChildThreshold = 8;
     public const int Depth3ExpandChildThreshold = 32;
+
+    /// <summary>
+    /// Returns the timing and hybrid disable-budget profile for <paramref name="mode"/>.
+    /// Unknown enum values fall back safely to <see cref="CullerWarmupMode.Fast"/>.
+    /// Every profile enforces a 15 s force-cap deferral window (5 s below <see cref="SharedCacheTtlSeconds"/>).
+    /// </summary>
+    public static CullerWarmupProfile GetWarmupProfile(CullerWarmupMode mode)
+    {
+        return mode switch
+        {
+            CullerWarmupMode.Balanced => new CullerWarmupProfile(
+                buildDelaySeconds: 5f,
+                shadowBuildForceCapSeconds: 5f + ShadowBuildDeferralWindowSeconds,
+                buildSliceMs: 2.5,
+                initialDisableBudget: 350,
+                initialDisableBudgetMs: 1.5,
+                steadyDisableBudget: 350,
+                steadyDisableBudgetMs: 1.5),
+            CullerWarmupMode.Smooth => new CullerWarmupProfile(
+                buildDelaySeconds: 8f,
+                shadowBuildForceCapSeconds: 8f + ShadowBuildDeferralWindowSeconds,
+                buildSliceMs: 1.5,
+                initialDisableBudget: 200,
+                initialDisableBudgetMs: 1.0,
+                steadyDisableBudget: 200,
+                steadyDisableBudgetMs: 1.0),
+            _ => new CullerWarmupProfile(
+                buildDelaySeconds: 2f,
+                shadowBuildForceCapSeconds: 2f + ShadowBuildDeferralWindowSeconds,
+                buildSliceMs: 5.0,
+                initialDisableBudget: 750,
+                initialDisableBudgetMs: 3.0,
+                steadyDisableBudget: 350,
+                steadyDisableBudgetMs: 1.5),
+        };
+    }
 
     /// <summary>
     /// Decides whether a scene Transform at the given depth should be expanded into its direct

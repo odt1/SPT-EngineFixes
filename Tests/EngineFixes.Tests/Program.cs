@@ -1077,15 +1077,47 @@ internal static class Program
         Assert(CullerBuildPolicy.ShouldExpandSceneNode(3, CullerBuildPolicy.Depth3ExpandChildThreshold + 1), "depth 3 above threshold expands");
         Assert(!CullerBuildPolicy.ShouldExpandSceneNode(4, 10000), "depth 4+ never expands");
 
-        // Shared timing & hybrid disable-budget invariants (TTL must outlive Shadow force-cap window)
-        Assert(CullerBuildPolicy.BuildDelaySeconds == 5f, "culler build delay is 5 s");
-        Assert(CullerBuildPolicy.ShadowBuildForceCapSeconds == 20f, "shadow build force cap is 20 s");
-        Assert(CullerBuildPolicy.SharedCacheTtlSeconds > (CullerBuildPolicy.ShadowBuildForceCapSeconds - CullerBuildPolicy.BuildDelaySeconds),
-            "shared LODGroup cache TTL must outlive the full Shadow build deferral window");
-        Assert(CullerBuildPolicy.BuildSliceMs > 0.0 && CullerBuildPolicy.BuildSliceMs <= 2.5,
-            "culler build slice stays bounded at <= 2.5 ms");
-        Assert(CullerBuildPolicy.ShadowDisableBudget == 350 && CullerBuildPolicy.ShadowDisableBudgetMs == 1.5,
-            "shadow disable budget is hybrid 350 proxies / 1.5 ms");
+        // Warmup preset invariants (Fast / Balanced / Smooth + invalid fallback; TTL > 15 s deferral window)
+        CullerWarmupProfile fast = CullerBuildPolicy.GetWarmupProfile(CullerWarmupMode.Fast);
+        CullerWarmupProfile balanced = CullerBuildPolicy.GetWarmupProfile(CullerWarmupMode.Balanced);
+        CullerWarmupProfile smooth = CullerBuildPolicy.GetWarmupProfile(CullerWarmupMode.Smooth);
+        CullerWarmupProfile fallback = CullerBuildPolicy.GetWarmupProfile((CullerWarmupMode)99);
+
+        Assert(fast.BuildDelaySeconds == 2f && fast.ShadowBuildForceCapSeconds == 17f && fast.BuildSliceMs == 5.0
+            && fast.InitialDisableBudget == 750 && fast.InitialDisableBudgetMs == 3.0
+            && fast.SteadyDisableBudget == 350 && fast.SteadyDisableBudgetMs == 1.5,
+            "Fast warmup profile matches 2 s / 17 s / 5 ms / 750@3ms -> 350@1.5ms");
+        Assert(balanced.BuildDelaySeconds == 5f && balanced.ShadowBuildForceCapSeconds == 20f && balanced.BuildSliceMs == 2.5
+            && balanced.InitialDisableBudget == 350 && balanced.InitialDisableBudgetMs == 1.5
+            && balanced.SteadyDisableBudget == 350 && balanced.SteadyDisableBudgetMs == 1.5,
+            "Balanced warmup profile matches 5 s / 20 s / 2.5 ms / 350@1.5ms");
+        Assert(smooth.BuildDelaySeconds == 8f && smooth.ShadowBuildForceCapSeconds == 23f && smooth.BuildSliceMs == 1.5
+            && smooth.InitialDisableBudget == 200 && smooth.InitialDisableBudgetMs == 1.0
+            && smooth.SteadyDisableBudget == 200 && smooth.SteadyDisableBudgetMs == 1.0,
+            "Smooth warmup profile matches 8 s / 23 s / 1.5 ms / 200@1.0ms");
+        Assert(fallback.BuildDelaySeconds == fast.BuildDelaySeconds && fallback.BuildSliceMs == fast.BuildSliceMs
+            && fallback.InitialDisableBudget == fast.InitialDisableBudget && fallback.SteadyDisableBudget == fast.SteadyDisableBudget,
+            "unknown CullerWarmupMode falls back safely to Fast");
+
+        Assert(fast.BuildDelaySeconds < balanced.BuildDelaySeconds && balanced.BuildDelaySeconds < smooth.BuildDelaySeconds,
+            "warmup delays increase monotonically Fast < Balanced < Smooth");
+        Assert(fast.BuildSliceMs > balanced.BuildSliceMs && balanced.BuildSliceMs > smooth.BuildSliceMs,
+            "warmup build slices decrease monotonically Fast > Balanced > Smooth");
+        Assert(fast.InitialDisableBudget > balanced.InitialDisableBudget && balanced.InitialDisableBudget > smooth.InitialDisableBudget,
+            "warmup initial disable budgets decrease monotonically Fast > Balanced > Smooth");
+
+        foreach (CullerWarmupProfile p in new[] { fast, balanced, smooth })
+        {
+            float deferralWindow = p.ShadowBuildForceCapSeconds - p.BuildDelaySeconds;
+            Assert(Math.Abs(deferralWindow - CullerBuildPolicy.ShadowBuildDeferralWindowSeconds) < 1e-4f,
+                "every warmup profile preserves the 15 s Shadow force-cap deferral window");
+            Assert(CullerBuildPolicy.SharedCacheTtlSeconds > deferralWindow,
+                "shared LODGroup cache TTL must outlive every profile's Shadow build deferral window");
+            Assert(p.InitialDisableBudget >= p.SteadyDisableBudget && p.SteadyDisableBudget > 0,
+                "initial disable budget must be >= positive steady budget");
+            Assert(p.InitialDisableBudgetMs >= p.SteadyDisableBudgetMs && p.SteadyDisableBudgetMs > 0.0,
+                "initial disable time cap must be >= positive steady time cap");
+        }
 
         // Hybrid count + wall-clock disable budget policy
         Assert(CullerBuildPolicy.ShouldStopDisableBudget(0, 350, 0, 15000), "stops immediately when count cap hits 0");
@@ -1098,8 +1130,8 @@ internal static class Program
         Assert(!CullerBuildPolicy.ShouldStopDisableBudget(100, 16, 20000, 0), "non-positive maxTicks disables time cap safely");
 
         // Raid-start build serialization between StaticLodCuller and ShadowCasterCuller
-        float delay = CullerBuildPolicy.BuildDelaySeconds;
-        float cap = CullerBuildPolicy.ShadowBuildForceCapSeconds;
+        float delay = fast.BuildDelaySeconds;
+        float cap = fast.ShadowBuildForceCapSeconds;
         Assert(CullerBuildPolicy.ShouldDeferShadowBuild(true, false, 100f, cap), "active StaticLod build always defers Shadow build");
         Assert(CullerBuildPolicy.ShouldDeferShadowBuild(false, true, delay, cap), "pending StaticLod defers Shadow before force cap");
         Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, cap, cap), "force cap releases pending deferral");
@@ -1128,7 +1160,8 @@ internal static class Program
 
         // Regression guard: ShadowCasterCuller DFS must invoke single-pass ClassifyMonoBehaviours
         // across all 3 DFS branches (declaration + 3 call sites), never re-introduce per-type
-        // GetComponentsInChildren sweeps, and clear its buffer before returning.
+        // GetComponentsInChildren sweeps, clear its buffer before returning, and preserve
+        // _initialDrainDone across mid-raid ShowAll() calls (only resetting on Clear()).
         string shadowSrc = File.ReadAllText(Path.Combine(systemsDir, "ShadowCasterCuller.cs"));
         Assert(Regex.Matches(shadowSrc, @"\bClassifyMonoBehaviours\s*\(").Count >= 4,
             "ShadowCasterCuller must declare and invoke ClassifyMonoBehaviours across all 3 DFS branches");
@@ -1136,6 +1169,12 @@ internal static class Program
             "ShadowCasterCuller DFS must not run redundant per-type GetComponentsInChildren walks");
         Assert(Regex.IsMatch(shadowSrc, @"private static void ClassifyMonoBehaviours\b[\s\S]*?buffer\.Clear\(\);\s*\}"),
             "ClassifyMonoBehaviours must clear buffer before returning so no MonoBehaviour refs survive across yield");
+        Match showAllMatch = Regex.Match(shadowSrc, @"public static void ShowAll\(\)[\s\S]*?\n    \}");
+        Assert(showAllMatch.Success && !showAllMatch.Value.Contains("_initialDrainDone", StringComparison.Ordinal),
+            "ShowAll() must not reset _initialDrainDone so mid-raid recovery stays on smooth pacing");
+        Match clearMatch = Regex.Match(shadowSrc, @"public static void Clear\(\)[\s\S]*?\n    \}");
+        Assert(clearMatch.Success && clearMatch.Value.Contains("_initialDrainDone = false;", StringComparison.Ordinal),
+            "Clear() must reset _initialDrainDone on raid exit");
     }
 
     private static void TestSortedCellSplit()
