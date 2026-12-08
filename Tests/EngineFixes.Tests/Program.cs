@@ -1175,6 +1175,19 @@ internal static class Program
         Match clearMatch = Regex.Match(shadowSrc, @"public static void Clear\(\)[\s\S]*?\n    \}");
         Assert(clearMatch.Success && clearMatch.Value.Contains("_initialDrainDone = false;", StringComparison.Ordinal),
             "Clear() must reset _initialDrainDone on raid exit");
+        Assert(shadowSrc.Contains("_buildScheduleAnchorUnscaled", StringComparison.Ordinal)
+            && shadowSrc.Contains("goto CheckInitialDrain;", StringComparison.Ordinal),
+            "ShadowCasterCuller must track a separate build-schedule anchor and latch _initialDrainDone on stationary frames");
+
+        string lodSrc = File.ReadAllText(Path.Combine(systemsDir, "StaticLodCuller.cs"));
+        Assert(lodSrc.Contains("_buildScheduleAnchorUnscaled", StringComparison.Ordinal),
+            "StaticLodCuller must track a separate build-schedule anchor to prevent backwards timer jumps on F12 edits");
+
+        string mipSrc = File.ReadAllText(Path.Combine(systemsDir, "MipStreamingFix.cs"));
+        Assert(mipSrc.Contains("_lastDxgiBudgetRejected = dxgiBudgetRejected;", StringComparison.Ordinal)
+            && mipSrc.Contains("totalTexCur/Des=", StringComparison.Ordinal)
+            && Regex.IsMatch(mipSrc, @"private static void LogActiveBudgetStatus\b[\s\S]*?_loggedActiveOnce = true;"),
+            "MipStreamingFix.LogActiveBudgetStatus must mark _loggedActiveOnce, label totalTexCur/Des, and reflect rejected DXGI fallback");
     }
 
     private static void TestSortedCellSplit()
@@ -1896,6 +1909,7 @@ internal static class Program
         foreach (Match m in Regex.Matches(src, @"public const string Section\w+\s*=\s*""([^""]+)"";"))
         {
             string val = m.Groups[1].Value;
+            Assert(val == val.Trim(), $"Leading/trailing whitespace in section '{val}'");
             Assert(val.IndexOfAny(forbidden) < 0, $"Forbidden char in section '{val}'");
             sectionCount++;
         }
@@ -1910,10 +1924,25 @@ internal static class Program
             string sec = m.Groups[1].Value;
             string key = m.Groups[2].Value;
             string order = m.Groups[3].Value;
+            Assert(key == key.Trim(), $"Leading/trailing whitespace in key '{key}'");
             Assert(key.IndexOfAny(forbidden) < 0, $"Forbidden char in key '{key}'");
             Assert(seen.Add(sec + "|" + key), $"Duplicate config key '{sec} / {key}'");
             Assert(seenOrders.Add(sec + "|" + order), $"Duplicate Order {order} in {sec} (key '{key}')");
             keyCount++;
+        }
+        // Guard against ConfigurationManager Utils.ToProperCase splitting consecutive uppercase letters (e.g. "CPU" -> "C P U")
+        foreach (Match enumMatch in Regex.Matches(src, @"public enum (\w+)\s*\{([\s\S]*?)\}"))
+        {
+            string enumName = enumMatch.Groups[1].Value;
+            string body = enumMatch.Groups[2].Value;
+            foreach (Match member in Regex.Matches(body, @"(?:\[Description\(""([^""]+)""\)\]\s*)?(\b[A-Za-z_]\w*)\s*=\s*\d+"))
+            {
+                string desc = member.Groups[1].Value;
+                string memberName = member.Groups[2].Value;
+                bool hasConsecutiveUpper = Regex.IsMatch(memberName, @"[A-Z]{2,}");
+                Assert(!hasConsecutiveUpper || !string.IsNullOrEmpty(desc),
+                    $"Enum member {enumName}.{memberName} has consecutive uppercase letters and needs [Description(...)] for ConfigurationManager");
+            }
         }
         Console.WriteLine($"       Validated {sectionCount} sections and {keyCount} unique BepInEx config keys (0 forbidden chars, 0 duplicate Orders)");
         Assert(keyCount == totalBindCalls, $"Config regex missed Bind calls: matched={keyCount}, totalBindCalls={totalBindCalls}");

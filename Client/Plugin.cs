@@ -270,6 +270,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.FastUnityShaderProps, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+        RuntimeGate.MarkUnavailable(Settings.CullerWarmupMode, reason);
         RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
         RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);

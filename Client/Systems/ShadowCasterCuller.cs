@@ -95,6 +95,7 @@ internal static class ShadowCasterCuller
     private static IEnumerator<bool>? _build;
     private static bool _built;
     private static float _raidStartUnscaled = -1f;
+    private static float _buildScheduleAnchorUnscaled = -1f;
     private static float _buildAt = -1f;
     private static float _forceBuildAt = -1f;
     private static bool _initialDrainDone;
@@ -194,9 +195,13 @@ internal static class ShadowCasterCuller
     {
         Clear();
         _raidStartUnscaled = Time.unscaledTime;
-        CullerWarmupProfile profile = GetWarmupProfile();
-        _buildAt = _raidStartUnscaled + profile.BuildDelaySeconds;
-        _forceBuildAt = _raidStartUnscaled + profile.ShadowBuildForceCapSeconds;
+        if (IsCullEnabled())
+        {
+            _buildScheduleAnchorUnscaled = _raidStartUnscaled;
+            CullerWarmupProfile profile = GetWarmupProfile();
+            _buildAt = _buildScheduleAnchorUnscaled + profile.BuildDelaySeconds;
+            _forceBuildAt = _buildScheduleAnchorUnscaled + profile.ShadowBuildForceCapSeconds;
+        }
     }
 
     public static void OnRaidEnd()
@@ -217,6 +222,10 @@ internal static class ShadowCasterCuller
             {
                 _build.Dispose();
                 _build = null;
+            }
+            if (!_built)
+            {
+                _buildScheduleAnchorUnscaled = -1f;
                 _buildAt = -1f;
                 _forceBuildAt = -1f;
             }
@@ -232,18 +241,11 @@ internal static class ShadowCasterCuller
         }
         else if (RuntimeGate.InRaid && _build == null)
         {
-            float now = Time.unscaledTime;
+            if (_buildScheduleAnchorUnscaled < 0f)
+                _buildScheduleAnchorUnscaled = Time.unscaledTime;
             CullerWarmupProfile profile = GetWarmupProfile();
-            if (_buildAt < 0f)
-            {
-                _buildAt = now + profile.BuildDelaySeconds;
-                _forceBuildAt = now + profile.ShadowBuildForceCapSeconds;
-            }
-            else if (_raidStartUnscaled >= 0f && now < _buildAt)
-            {
-                _buildAt = _raidStartUnscaled + profile.BuildDelaySeconds;
-                _forceBuildAt = _raidStartUnscaled + profile.ShadowBuildForceCapSeconds;
-            }
+            _buildAt = _buildScheduleAnchorUnscaled + profile.BuildDelaySeconds;
+            _forceBuildAt = _buildScheduleAnchorUnscaled + profile.ShadowBuildForceCapSeconds;
         }
     }
 
@@ -284,9 +286,10 @@ internal static class ShadowCasterCuller
 
         if (_built) return;
         float nowUnscaled = Time.unscaledTime;
-        if (_buildAt < 0f)
+        if (_buildAt < 0f || _buildScheduleAnchorUnscaled < 0f)
         {
             if (_raidStartUnscaled < 0f) _raidStartUnscaled = nowUnscaled;
+            _buildScheduleAnchorUnscaled = nowUnscaled;
             CullerWarmupProfile profile = GetWarmupProfile();
             _buildAt = nowUnscaled + profile.BuildDelaySeconds;
             _forceBuildAt = nowUnscaled + profile.ShadowBuildForceCapSeconds;
@@ -487,7 +490,11 @@ internal static class ShadowCasterCuller
             float mdx = eye.x - _lastStepEye.x, mdy = eye.y - _lastStepEye.y, mdz = eye.z - _lastStepEye.z;
             if (mdx * mdx + mdy * mdy + mdz * mdz < CellRescanMoveSqr)
             {
-                if (!tinyPending) return;
+                if (!tinyPending)
+                {
+                    if (_initialDrainDone) return;
+                    goto CheckInitialDrain;
+                }
                 goto TinyPass;
             }
         }
@@ -681,6 +688,7 @@ internal static class ShadowCasterCuller
             if (_tinyCursor >= _renderers.Length) _tinyDirty = false;
         }
 
+        CheckInitialDrain:
         if (!_initialDrainDone)
         {
             bool allDeadDrained = _deadCursor >= _deadRenderers.Length
@@ -784,6 +792,7 @@ internal static class ShadowCasterCuller
         _cellLodProgress = Array.Empty<int>();
         _built = false;
         _raidStartUnscaled = -1f;
+        _buildScheduleAnchorUnscaled = -1f;
         _buildAt = -1f;
         _forceBuildAt = -1f;
         _initialDrainDone = false;

@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using BepInEx.Configuration;
 using EngineFixes.Systems;
 using Unity.Jobs.LowLevel.Unsafe;
@@ -7,7 +8,10 @@ namespace EngineFixes.Config;
 
 public enum OpaqueSortTarget
 {
+    [Description("CPU")]
     CPU = 0,
+
+    [Description("GPU")]
     GPU = 1,
 }
 

@@ -92,6 +92,7 @@ internal static class StaticLodCuller
     private static IEnumerator<bool>? _buildRoutine;
     private static bool _built;
     private static float _raidStartUnscaled = -1f;
+    private static float _buildScheduleAnchorUnscaled = -1f;
     private static float _buildAt = -1f;
     private static int _lastBuildStepFrame = -1;
 
@@ -227,7 +228,11 @@ internal static class StaticLodCuller
     {
         ClearData();
         _raidStartUnscaled = Time.unscaledTime;
-        _buildAt = _raidStartUnscaled + GetWarmupProfile().BuildDelaySeconds;
+        if (IsFeatureEnabled())
+        {
+            _buildScheduleAnchorUnscaled = _raidStartUnscaled;
+            _buildAt = _buildScheduleAnchorUnscaled + GetWarmupProfile().BuildDelaySeconds;
+        }
         SampleSettingsFromUpdate();
     }
 
@@ -244,6 +249,10 @@ internal static class StaticLodCuller
             {
                 _buildRoutine.Dispose();
                 _buildRoutine = null;
+            }
+            if (!_built)
+            {
+                _buildScheduleAnchorUnscaled = -1f;
                 _buildAt = -1f;
             }
             CullerBuildCache.Clear();
@@ -255,12 +264,9 @@ internal static class StaticLodCuller
         _lastMainPoseValid = false;
         if (RuntimeGate.InRaid && !_built && _buildRoutine == null)
         {
-            float now = Time.unscaledTime;
-            float delay = GetWarmupProfile().BuildDelaySeconds;
-            if (_buildAt < 0f)
-                _buildAt = now + delay;
-            else if (_raidStartUnscaled >= 0f && now < _buildAt)
-                _buildAt = _raidStartUnscaled + delay;
+            if (_buildScheduleAnchorUnscaled < 0f)
+                _buildScheduleAnchorUnscaled = Time.unscaledTime;
+            _buildAt = _buildScheduleAnchorUnscaled + GetWarmupProfile().BuildDelaySeconds;
         }
     }
 
@@ -286,9 +292,10 @@ internal static class StaticLodCuller
             return;
 
         float now = Time.unscaledTime;
-        if (_buildAt < 0f)
+        if (_buildAt < 0f || _buildScheduleAnchorUnscaled < 0f)
         {
             if (_raidStartUnscaled < 0f) _raidStartUnscaled = now;
+            _buildScheduleAnchorUnscaled = now;
             _buildAt = now + GetWarmupProfile().BuildDelaySeconds;
         }
 
@@ -861,6 +868,7 @@ internal static class StaticLodCuller
         _buildRoutine = null;
         _built = false;
         _raidStartUnscaled = -1f;
+        _buildScheduleAnchorUnscaled = -1f;
         _buildAt = -1f;
         _lastBuildStepFrame = -1;
 

@@ -219,6 +219,7 @@ internal static class MipStreamingFix
     private static bool _isLowHeadroom;
     private static bool _loggedLowHeadroomThisRaid;
     private static bool _loggedDxgiRejected;
+    private static bool _lastDxgiBudgetRejected;
 
     // Last applied camera streaming bias inputs (used by Tick to latch lazy upscaler init / mid-raid switches).
     private static bool _hasAppliedCameraBias;
@@ -279,6 +280,7 @@ internal static class MipStreamingFix
         _isLowHeadroom = false;
         _loggedLowHeadroomThisRaid = false;
         _loggedDxgiRejected = false;
+        _lastDxgiBudgetRejected = false;
         _hasAppliedCameraBias = false;
         _lastBiasMainOffset = 0f;
 
@@ -924,6 +926,7 @@ internal static class MipStreamingFix
         _loggedActiveOnce = false;
         _lastBudgetLogTime = -BudgetStatusLogIntervalSec;
         _loggedDxgiRejected = false;
+        _lastDxgiBudgetRejected = false;
         _lastMipChangedFrame = -1;
         _lastMipChangedState = false;
         _harmony = null;
@@ -985,6 +988,7 @@ internal static class MipStreamingFix
             _lastDxgiLocalUsageMb = 0f;
             _lastDxgiLocalBudgetMb = 0f;
             _lastDxgiNonLocalUsageMb = 0f;
+            _lastDxgiBudgetRejected = false;
         }
 
         float budgetMb = MipStreamingMath.ComputeMemoryBudgetMb(
@@ -1001,6 +1005,8 @@ internal static class MipStreamingFix
             dxgiNonLocalBudgetMb,
             out _,
             out bool dxgiBudgetRejected);
+
+        _lastDxgiBudgetRejected = dxgiBudgetRejected;
 
         if (dxgiBudgetRejected && !_loggedDxgiRejected)
         {
@@ -1106,6 +1112,7 @@ internal static class MipStreamingFix
     private static void LogActiveBudgetStatus(float now)
     {
         _lastBudgetLogTime = now;
+        _loggedActiveOnce = true;
         if (_log == null)
             return;
 
@@ -1113,14 +1120,16 @@ internal static class MipStreamingFix
         float currentMb = Texture.currentTextureMemory / 1048576f;
         float desiredMb = Texture.desiredTextureMemory / 1048576f;
         string dxgiInfo = Settings.MipStreamingUseDxgiBudget.Value && Settings.MipStreamingMemoryBudgetMb.Value <= 0
-            ? (_lastDxgiLocalBudgetMb > 0f
-                ? $"ON ({_lastDxgiLocalUsageMb:F0}/{_lastDxgiLocalBudgetMb:F0} MB)"
-                : "ON (unavailable)")
+            ? (_lastDxgiBudgetRejected
+                ? $"ON (rejected {_lastDxgiLocalUsageMb:F0}/{_lastDxgiLocalBudgetMb:F0} MB, fallback)"
+                : (_lastDxgiLocalBudgetMb > 0f
+                    ? $"ON ({_lastDxgiLocalUsageMb:F0}/{_lastDxgiLocalBudgetMb:F0} MB)"
+                    : "ON (unavailable)"))
             : "OFF";
 
         _log.LogInfo(
             $"[MipStreamingFix] Active: budget={QualitySettings.streamingMipmapsMemoryBudget:F0} MB (VRAM={SystemInfo.graphicsMemorySize} MB, " +
-            $"nonStream={nonStreamMb:F0} MB, cur/des={currentMb:F0}/{desiredMb:F0} MB, vanillaMap={_vanillaBudgetMb:F0} MB, dxgi={dxgiInfo}), " +
+            $"nonStream={nonStreamMb:F0} MB, totalTexCur/Des={currentMb:F0}/{desiredMb:F0} MB, vanillaMap={_vanillaBudgetMb:F0} MB, dxgi={dxgiInfo}), " +
             $"maxRed={QualitySettings.streamingMipmapsMaxLevelReduction}, discardUnused={Texture.streamingTextureDiscardUnusedMips}, rpf={QualitySettings.streamingMipmapsRenderersPerFrame}, " +
             $"uploadSlice={QualitySettings.asyncUploadTimeSlice} ms, uploadBuf={QualitySettings.asyncUploadBufferSize} MB, maxIO={QualitySettings.streamingMipmapsMaxFileIORequests}.");
     }
@@ -1148,6 +1157,7 @@ internal static class MipStreamingFix
         _loggedActiveOnce = false;
         _lastBudgetLogTime = -BudgetStatusLogIntervalSec;
         _loggedDxgiRejected = false;
+        _lastDxgiBudgetRejected = false;
         _hasAppliedCameraBias = false;
         _hasAppliedBudget = false;
         _lastAppliedBudgetMb = 0f;
