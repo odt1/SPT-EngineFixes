@@ -132,7 +132,7 @@ But, **Smoothie** shipped with **12 game-breaking bugs** (hard crashes, corrupte
 ## Disclaimer!
 
 > [!WARNING]
-> This is a highly experimental deep RE autopsy performed live on this running ~~mess of an~~ engine with extreme code modifications and some assembly sprinkled on top. And while I tried to make it safe, test and optimize it to the best of my ability and *my* specific configuration, **IT IS EXPECTED** that some things might break for one reason or the other. Hit that issue button if it happens.
+> This is a highly experimental deep RE autopsy performed live on this running ~~mess of an~~ engine with extreme code modifications, in-memory binary patching and some assembly sprinkled on top. And while I tried to make it safe, test and optimize it to the best of my ability and *my* specific configuration, **IT IS EXPECTED** that some things might break for one reason or the other. Hit that issue button if it happens.
 >
 > Treat it as early **beta**.
 >
