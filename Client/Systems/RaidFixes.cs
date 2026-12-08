@@ -159,7 +159,10 @@ internal static class RaidFixes
             }
         }
 
-        if (RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.SortOpaqueByMaterial))
+        if (RuntimeGate.IsRaidFeatureOn(
+            Settings.EnableRenderingAndRaidFixes,
+            Settings.SortOpaqueByMaterial,
+            Settings.SortOpaqueByMaterial.Value == OpaqueSortTarget.CPU))
         {
             EnsureOpaqueSortApplied();
         }
@@ -1141,7 +1144,10 @@ internal static class RaidFixes
     {
         if (RuntimeGate.InRaid
             && !RuntimeGate.InHideout
-            && RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.SortOpaqueByMaterial))
+            && RuntimeGate.IsRaidFeatureOn(
+                Settings.EnableRenderingAndRaidFixes,
+                Settings.SortOpaqueByMaterial,
+                Settings.SortOpaqueByMaterial.Value == OpaqueSortTarget.CPU))
         {
             EnsureOpaqueSortApplied();
         }

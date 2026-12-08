@@ -9,7 +9,7 @@ namespace EngineFixes.Systems;
 /// </summary>
 public enum CullerWarmupMode
 {
-    Fast = 0,
+    Aggressive = 0,
     Balanced = 1,
     Smooth = 2,
 }
@@ -62,7 +62,7 @@ public static class CullerBuildPolicy
 
     /// <summary>
     /// Returns the timing and hybrid disable-budget profile for <paramref name="mode"/>.
-    /// Unknown enum values fall back safely to <see cref="CullerWarmupMode.Fast"/>.
+    /// Unknown enum values fall back safely to <see cref="CullerWarmupMode.Aggressive"/>.
     /// Every profile enforces a 15 s force-cap deferral window (5 s below <see cref="SharedCacheTtlSeconds"/>).
     /// </summary>
     public static CullerWarmupProfile GetWarmupProfile(CullerWarmupMode mode)

@@ -187,7 +187,7 @@ internal static class StaticLodCuller
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static CullerWarmupMode GetWarmupMode()
     {
-        return Settings.CullerWarmupMode != null ? Settings.CullerWarmupMode.Value : CullerWarmupMode.Fast;
+        return Settings.CullerWarmupMode != null ? Settings.CullerWarmupMode.Value : CullerWarmupMode.Aggressive;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

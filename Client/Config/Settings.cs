@@ -5,6 +5,12 @@ using Unity.Jobs.LowLevel.Unsafe;
 
 namespace EngineFixes.Config;
 
+public enum OpaqueSortTarget
+{
+    CPU = 0,
+    GPU = 1,
+}
+
 internal static class Settings
 {
     public const string SectionNative = "1. Engine Core Optimizations";
@@ -60,7 +66,7 @@ internal static class Settings
     public static ConfigEntry<bool> FixGpuDrivenMipStreaming = null!;
     public static ConfigEntry<float> MainCameraMipBiasOffset = null!;
     public static ConfigEntry<float> OpticCameraMipBiasOffset = null!;
-    public static ConfigEntry<bool> SortOpaqueByMaterial = null!;
+    public static ConfigEntry<OpaqueSortTarget> SortOpaqueByMaterial = null!;
     public static ConfigEntry<bool> DisableOtherMuzzleShadows = null!;
     public static ConfigEntry<bool> CacheCloudCommandBuffers = null!;
 
@@ -125,7 +131,7 @@ internal static class Settings
             100);
 
         JobWorkerThreads = BindStandard(config, SectionNative,
-            "Job worker threads (0 for game default)", 0,
+            "Background CPU worker threads (0 for auto, best for most PCs)", 0,
             "Sets how many background CPU threads Unity uses for parallel work like visibility checks, lighting, and preparing objects to draw. By default (0), Unity chooses automatically (usually logical threads minus 1, capped internally).\n"
             + "Impact: CPU (affects raid FPS and frame pacing).\n"
             + "What to know: Too few threads starves background work; too many can cause contention on dual-CCD X3D CPUs, Intel hybrid P+E CPUs, or when running bots locally. Good starting points if tuning: 6-7 on 8C/16T, 6-8 on 16C dual-CCD X3D (keeps workers on CCD0), or P-cores minus 1-2 (e.g. 6-7) on Intel hybrid CPUs; 0 is already close to optimal on most PCs.\n"
@@ -225,13 +231,13 @@ internal static class Settings
             100);
 
         CullerWarmupMode = BindStandard(config, SectionCulling,
-            "Raid-start culler warmup", Systems.CullerWarmupMode.Fast,
-            "Controls how aggressively EngineFixes builds its one-time raid-start LOD and shadow indexes right after spawning.\n"
-            + "Fast (default): Front-loads warmup into the first ~5-8 seconds of the raid (2 s delay, 5 ms build slices, denser initial shadow drain) so full FPS kicks in before you leave spawn; automatically drops to smooth pacing for the rest of the raid.\n"
-            + "Balanced: Spreads warmup over ~9-14 seconds (5 s delay, 2.5 ms slices) for gentler spawn frames.\n"
-            + "Smooth: Delays warmup to 8 s with very light 1.5 ms slices (~15-24 s settle) if you want the smoothest possible first few seconds on maps like Factory.\n"
-            + "Impact: Only affects the one-time raid-start warmup; steady-state raid FPS is identical across all modes.\n"
-            + "Safety: Lossless. Default: Fast. Recommended: Fast (or Smooth for instant-spawn Factory runs).",
+            "Raid-start optimization aggressiveness (initial deliberate lags)", Systems.CullerWarmupMode.Aggressive,
+            "Controls how aggressively EngineFixes pre-caches its one-time distant detail and shadow optimizations right after spawning into a raid.\n"
+            + "Aggressive (default): Front-loads pre-caching into the first ~5-8 seconds of the raid (2 s delay, 5 ms build slices, denser initial shadow pass) so full FPS kicks in before you leave spawn; automatically drops to smooth pacing for the rest of the raid.\n"
+            + "Balanced: Spreads pre-caching over ~9-14 seconds (5 s delay, 2.5 ms slices) for gentler spawn frames.\n"
+            + "Smooth: Delays pre-caching to 8 s with very light 1.5 ms slices (~15-24 s settle) if you want the smoothest possible first few seconds on maps like Factory.\n"
+            + "Impact: Only affects the one-time raid-start pre-cache; steady-state raid FPS is identical across all modes.\n"
+            + "Safety: Lossless. Default: Aggressive. Recommended: Aggressive (or Smooth for instant-spawn Factory runs).",
             95);
 
         StaticLodCull = BindAdvanced(config, SectionCulling,
@@ -347,11 +353,11 @@ internal static class Settings
             64);
 
         MipStreamingUseDxgiBudget = BindAdvanced(config, SectionRendering,
-            "MipStreaming use live DXGI VRAM budget", true,
-            "Queries Windows DXGI 1.4 once per second for live OS VRAM budget so auto-sizing adapts when other apps (browser, OBS, Discord) use VRAM and scales properly on integrated/UMA handhelds.\n"
-            + "What to know: Automatically skipped whenever Manual GPU memory budget is > 0. Turn OFF if running under Linux/Wine/Proton/DXVK or an overlay hook (ReShade/RTSS/Special K) that reports unusual DXGI VRAM values - EngineFixes will cleanly use an 80% physical VRAM ceiling instead.\n"
+            "Automatic live MipStreaming VRAM budget (turn OFF if having Linux/overlay issues)", true,
+            "Queries Windows DXGI 1.4 once per second for your live OS VRAM budget so auto-sizing adapts when other apps (browser, OBS, Discord) use VRAM and scales properly on integrated/UMA handhelds.\n"
+            + "What to know: Automatically skipped whenever Manual GPU memory budget is > 0. Turn OFF if textures stay blurry or pop in on Linux/Wine/Proton/DXVK or with overlays (ReShade/RTSS/Special K) - EngineFixes will cleanly use an 80% physical VRAM ceiling instead. Live budget numbers are logged to BepInEx/LogOutput.log on activation and every 5 minutes.\n"
             + "Impact: Prevents VRAM oversubscription on Windows; zero polling overhead when OFF.\n"
-            + "Safety: High (live-switchable). Default: ON. Recommended: Keep ON (turn OFF only if DXGI misreports VRAM).",
+            + "Safety: High (live-switchable). Default: ON. Recommended: Keep ON (turn OFF if Linux/overlay misreports VRAM).",
             63);
 
         MipStreamingVramBudgetPercent = BindAdvanced(config, SectionRendering,
@@ -441,10 +447,12 @@ internal static class Settings
             52, new AcceptableValueRange<float>(-1.0f, 2.0f));
 
         SortOpaqueByMaterial = BindStandard(config, SectionRendering,
-            "Group solid world geometry by material", true,
-            "Changes how the main raid camera orders solid objects before drawing: instead of sorting strictly front-to-back (vanilla), Unity groups objects that share the same material/shader together.\n"
-            + "Impact: CPU vs GPU trade-off. Cuts CPU render-state overhead on modern GPUs, but on GPU/fill-rate-bound cards (low-end laptops, 6-8 GB GPUs, Steam Deck/ROG Ally APUs), turning this OFF restores front-to-back early-Z rejection and can improve GPU FPS.\n"
-            + "Safety: Lossless (identical visuals; live-switchable). Default: ON. Recommended: Keep ON on modern GPUs; try OFF if GPU-bound.",
+            "Optimize 3D object sorting for", OpaqueSortTarget.CPU,
+            "Chooses whether the main raid camera sorts solid 3D world objects to save CPU work or GPU work.\n"
+            + "CPU (default): Groups objects by material/shader to cut CPU render-state overhead on modern desktop GPUs.\n"
+            + "GPU: Restores vanilla front-to-back depth sorting (early-Z rejection), which can improve FPS on weaker or fill-rate-bound GPUs (laptops, 6-8 GB cards, Steam Deck/ROG Ally APUs).\n"
+            + "Impact: CPU vs GPU trade-off (live-switchable in raid).\n"
+            + "Safety: Lossless (identical visuals). Default: CPU. Recommended: CPU on modern desktop GPUs; try GPU if GPU-bound.",
             51);
 
         DisableOtherMuzzleShadows = BindAdvanced(config, SectionRendering,
@@ -468,15 +476,15 @@ internal static class Settings
 
         EnablePhysicsAndMovement = BindStandard(config, SectionPhysics,
             "Enable physics and movement fixes", true,
-            "Master switch for collision grid improvements, dead bot collider cleanup, vaulting scan fixes, and distant shell physics culling (Cap raid physics simulation at 60 Hz below is an independent opt-in toggle).\n"
+            "Master switch for collision grid improvements, dead bot collider cleanup, vaulting scan fixes, and distant shell physics culling (Limit raid physics simulation to 60 Hz below is an independent opt-in toggle).\n"
             + "Impact: CPU (noticeable savings in heavy bot raids and high-FPS movement).\n"
             + "Safety: High (strictly preserves gameplay feel; auto-disables individual sub-fixes if incompatible mods are detected).\n"
             + "Default: ON. Recommended: Keep ON.",
             100);
 
         CapRaidPhysics60Hz = BindStandard(config, SectionPhysics,
-            "Cap raid physics simulation at 60 Hz", false,
-            "Opt-in: Vanilla runs raid movement and physics steps on every single rendered frame (so at 150 FPS, physics steps 150 times per second instead of 60). Turning this ON caps raid physics to a steady 60 steps per second whenever FPS is above 60, and passes straight through below 60 FPS.\n"
+            "Limit raid physics simulation to 60 Hz", false,
+            "Opt-in: Does NOT cap your FPS. Vanilla runs raid movement and physics steps on every single rendered frame (so at 150 FPS, physics steps 150 times per second instead of 60). Turning this ON limits raid physics to a steady 60 steps per second whenever FPS is above 60, and passes straight through below 60 FPS.\n"
             + "Impact: CPU (meaningful FPS boost if you play above 90-100+ FPS).\n"
             + "What to know: Left OFF by default because players on high-refresh monitors can sometimes perceive subtle differences in physics feel when stepping at 60 Hz vs frame rate.\n"
             + "Safety: Medium-High (live-switchable, no slow-motion or hitch exploits). Default: OFF. Recommended: Try ON if you play above 90 FPS and want extra CPU headroom.",
@@ -541,7 +549,7 @@ internal static class Settings
             100);
 
         PauseRaidGc = BindStandard(config, SectionMemory,
-            "Keep GC paused during raids (high-RAM PCs)", false,
+            "Pause memory GC cleanups in raids (stops stutters, high-RAM PCs, >32GB, 64GB if modded)", false,
             "Opt-in: Normally the engine pauses the game briefly every so often to clean up temporary script memory (garbage collection / GC), which can cause sharp mid-firefight stutters. Turning this ON keeps automatic GC paused during raids and instead relies on a RAM-growth safety limit plus optional incremental cleanups while in inventory.\n"
             + "Impact: Eliminates mid-fight GC stutters at the cost of higher RAM usage during raids (always cleans up on raid exit).\n"
             + "What to know: Requires at least the game's 25 GB usable RAM threshold (blocks 16 GB PCs and 24 GB UMA handhelds with a 4 GB GPU carveout, logging a clear warning if enabled). Keep OFF on heavily modded 32 GB installs where RAM already nears 32 GB (which can push Windows into pagefile swaps) or alongside other GC/RAM-cleaner mods.\n"
@@ -550,7 +558,7 @@ internal static class Settings
 
         RaidGcHeadroomGb = BindAdvanced(config, SectionMemory,
             "Force raid memory cleanup after RAM growth (GB)", 4,
-            "Safety valve for Keep GC paused during raids: if script memory grows by this many GB during a raid, EngineFixes forces a cleanup automatically so your PC never runs out of RAM.\n"
+            "Safety valve for Pause memory GC cleanups in raids: if script memory grows by this many GB during a raid, EngineFixes forces a cleanup automatically so your PC never runs out of RAM.\n"
             + "Impact: RAM headroom vs frequency of mid-raid safety cleanups.\n"
             + "What to know: Lower (2-3 GB) is safer on 32 GB PCs; 4-8 GB lets most raids finish with zero forced cleanups on 64 GB PCs. Avoid raising above 8 GB without inventory cleanup enabled, or a single forced cleanup on a huge heap can cause a multi-second mid-fight freeze.\n"
             + "Safety: High. Default: 4 GB. Recommended: 2-3 GB on 32 GB RAM, 4-8 GB on 64 GB RAM.",
@@ -558,7 +566,7 @@ internal static class Settings
 
         CoordinateInventoryGc = BindAdvanced(config, SectionMemory,
             "Run small memory cleanups when opening inventory", true,
-            "Only used when Keep GC paused during raids is ON. When you open your inventory after enough RAM has grown, instead of letting SPT trigger a long full-pause cleanup, this starts a capped 20 ms incremental cleanup slice and finishes any remaining work in tiny 8 ms slices while you stay in your inventory (pausing immediately when you close it).\n"
+            "Only used when Pause memory GC cleanups in raids is ON. When you open your inventory after enough RAM has grown, instead of letting SPT trigger a long full-pause cleanup, this starts a capped 20 ms incremental cleanup slice and finishes any remaining work in tiny 8 ms slices while you stay in your inventory (pausing immediately when you close it).\n"
             + "Impact: Completes memory cleanups even on large modded heaps while looting so RAM stays below the safety valve without mid-fight stutters or long inventory freezes.\n"
             + "Safety: High. Default: ON. Recommended: Keep ON whenever Raid GC Pause is enabled.",
             75);

@@ -101,6 +101,15 @@ internal static class RuntimeGate
         return !IsBlocked(master) && !IsBlocked(sub);
     }
 
+    public static bool IsRaidFeatureOn(ConfigEntry<bool> master, ConfigEntryBase sub, bool subEnabled)
+    {
+        if (_disabledAll || _inHideout)
+            return false;
+        if (!master.Value || !subEnabled)
+            return false;
+        return !IsBlocked(master) && !IsBlocked(sub);
+    }
+
     /// <summary>
     /// True when a global/native/alloc/UI feature should run (active in menu, hideout, and raid; suppressed under A/B pause).
     /// </summary>

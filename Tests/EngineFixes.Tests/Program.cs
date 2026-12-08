@@ -1077,16 +1077,16 @@ internal static class Program
         Assert(CullerBuildPolicy.ShouldExpandSceneNode(3, CullerBuildPolicy.Depth3ExpandChildThreshold + 1), "depth 3 above threshold expands");
         Assert(!CullerBuildPolicy.ShouldExpandSceneNode(4, 10000), "depth 4+ never expands");
 
-        // Warmup preset invariants (Fast / Balanced / Smooth + invalid fallback; TTL > 15 s deferral window)
-        CullerWarmupProfile fast = CullerBuildPolicy.GetWarmupProfile(CullerWarmupMode.Fast);
+        // Warmup preset invariants (Aggressive / Balanced / Smooth + invalid fallback; TTL > 15 s deferral window)
+        CullerWarmupProfile aggressive = CullerBuildPolicy.GetWarmupProfile(CullerWarmupMode.Aggressive);
         CullerWarmupProfile balanced = CullerBuildPolicy.GetWarmupProfile(CullerWarmupMode.Balanced);
         CullerWarmupProfile smooth = CullerBuildPolicy.GetWarmupProfile(CullerWarmupMode.Smooth);
         CullerWarmupProfile fallback = CullerBuildPolicy.GetWarmupProfile((CullerWarmupMode)99);
 
-        Assert(fast.BuildDelaySeconds == 2f && fast.ShadowBuildForceCapSeconds == 17f && fast.BuildSliceMs == 5.0
-            && fast.InitialDisableBudget == 750 && fast.InitialDisableBudgetMs == 3.0
-            && fast.SteadyDisableBudget == 350 && fast.SteadyDisableBudgetMs == 1.5,
-            "Fast warmup profile matches 2 s / 17 s / 5 ms / 750@3ms -> 350@1.5ms");
+        Assert(aggressive.BuildDelaySeconds == 2f && aggressive.ShadowBuildForceCapSeconds == 17f && aggressive.BuildSliceMs == 5.0
+            && aggressive.InitialDisableBudget == 750 && aggressive.InitialDisableBudgetMs == 3.0
+            && aggressive.SteadyDisableBudget == 350 && aggressive.SteadyDisableBudgetMs == 1.5,
+            "Aggressive warmup profile matches 2 s / 17 s / 5 ms / 750@3ms -> 350@1.5ms");
         Assert(balanced.BuildDelaySeconds == 5f && balanced.ShadowBuildForceCapSeconds == 20f && balanced.BuildSliceMs == 2.5
             && balanced.InitialDisableBudget == 350 && balanced.InitialDisableBudgetMs == 1.5
             && balanced.SteadyDisableBudget == 350 && balanced.SteadyDisableBudgetMs == 1.5,
@@ -1095,18 +1095,18 @@ internal static class Program
             && smooth.InitialDisableBudget == 200 && smooth.InitialDisableBudgetMs == 1.0
             && smooth.SteadyDisableBudget == 200 && smooth.SteadyDisableBudgetMs == 1.0,
             "Smooth warmup profile matches 8 s / 23 s / 1.5 ms / 200@1.0ms");
-        Assert(fallback.BuildDelaySeconds == fast.BuildDelaySeconds && fallback.BuildSliceMs == fast.BuildSliceMs
-            && fallback.InitialDisableBudget == fast.InitialDisableBudget && fallback.SteadyDisableBudget == fast.SteadyDisableBudget,
-            "unknown CullerWarmupMode falls back safely to Fast");
+        Assert(fallback.BuildDelaySeconds == aggressive.BuildDelaySeconds && fallback.BuildSliceMs == aggressive.BuildSliceMs
+            && fallback.InitialDisableBudget == aggressive.InitialDisableBudget && fallback.SteadyDisableBudget == aggressive.SteadyDisableBudget,
+            "unknown CullerWarmupMode falls back safely to Aggressive");
 
-        Assert(fast.BuildDelaySeconds < balanced.BuildDelaySeconds && balanced.BuildDelaySeconds < smooth.BuildDelaySeconds,
-            "warmup delays increase monotonically Fast < Balanced < Smooth");
-        Assert(fast.BuildSliceMs > balanced.BuildSliceMs && balanced.BuildSliceMs > smooth.BuildSliceMs,
-            "warmup build slices decrease monotonically Fast > Balanced > Smooth");
-        Assert(fast.InitialDisableBudget > balanced.InitialDisableBudget && balanced.InitialDisableBudget > smooth.InitialDisableBudget,
-            "warmup initial disable budgets decrease monotonically Fast > Balanced > Smooth");
+        Assert(aggressive.BuildDelaySeconds < balanced.BuildDelaySeconds && balanced.BuildDelaySeconds < smooth.BuildDelaySeconds,
+            "warmup delays increase monotonically Aggressive < Balanced < Smooth");
+        Assert(aggressive.BuildSliceMs > balanced.BuildSliceMs && balanced.BuildSliceMs > smooth.BuildSliceMs,
+            "warmup build slices decrease monotonically Aggressive > Balanced > Smooth");
+        Assert(aggressive.InitialDisableBudget > balanced.InitialDisableBudget && balanced.InitialDisableBudget > smooth.InitialDisableBudget,
+            "warmup initial disable budgets decrease monotonically Aggressive > Balanced > Smooth");
 
-        foreach (CullerWarmupProfile p in new[] { fast, balanced, smooth })
+        foreach (CullerWarmupProfile p in new[] { aggressive, balanced, smooth })
         {
             float deferralWindow = p.ShadowBuildForceCapSeconds - p.BuildDelaySeconds;
             Assert(Math.Abs(deferralWindow - CullerBuildPolicy.ShadowBuildDeferralWindowSeconds) < 1e-4f,
@@ -1130,8 +1130,8 @@ internal static class Program
         Assert(!CullerBuildPolicy.ShouldStopDisableBudget(100, 16, 20000, 0), "non-positive maxTicks disables time cap safely");
 
         // Raid-start build serialization between StaticLodCuller and ShadowCasterCuller
-        float delay = fast.BuildDelaySeconds;
-        float cap = fast.ShadowBuildForceCapSeconds;
+        float delay = aggressive.BuildDelaySeconds;
+        float cap = aggressive.ShadowBuildForceCapSeconds;
         Assert(CullerBuildPolicy.ShouldDeferShadowBuild(true, false, 100f, cap), "active StaticLod build always defers Shadow build");
         Assert(CullerBuildPolicy.ShouldDeferShadowBuild(false, true, delay, cap), "pending StaticLod defers Shadow before force cap");
         Assert(!CullerBuildPolicy.ShouldDeferShadowBuild(false, true, cap, cap), "force cap releases pending deferral");
