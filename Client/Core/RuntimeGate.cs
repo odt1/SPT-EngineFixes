@@ -44,6 +44,11 @@ internal static class RuntimeGate
     public static volatile bool GateTrimTradingItemViewRebuilds;
     public static volatile bool GateFastCompoundExtraSize;
     public static volatile bool GateFastUiBindableEvents;
+    public static volatile bool GateReleaseParkedBtrPhysics;
+    public static volatile bool GateSkipBtrSuspension;
+    public static volatile bool GateReleaseIdleTripwires;
+    public static volatile bool GateKeepTransformSyncAfterDeath;
+    public static volatile bool GateSmoothViewmodelSway;
 
     public static bool IsMainThread => Thread.CurrentThread.ManagedThreadId == _mainThreadId;
     public static bool DisabledAll => _disabledAll;
@@ -158,6 +163,12 @@ internal static class RuntimeGate
             GateTrimTradingItemViewRebuilds = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.TrimTradingItemViewRebuilds);
             GateFastCompoundExtraSize = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastCompoundExtraSize);
             GateFastUiBindableEvents = IsGlobalFeatureOn(Settings.EnableMenuAndUiOpt, Settings.FastUiBindableEvents);
+
+            GateReleaseParkedBtrPhysics = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.ReleaseParkedBtrPhysics);
+            GateSkipBtrSuspension = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.SkipBtrSuspension);
+            GateReleaseIdleTripwires = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.ReleaseIdleTripwires);
+            GateKeepTransformSyncAfterDeath = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.KeepTransformSyncAfterDeath);
+            GateSmoothViewmodelSway = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.SmoothViewmodelSway);
         }
     }
 
@@ -275,6 +286,11 @@ internal static class RuntimeGate
             GateTrimTradingItemViewRebuilds = false;
             GateFastCompoundExtraSize = false;
             GateFastUiBindableEvents = false;
+            GateReleaseParkedBtrPhysics = false;
+            GateSkipBtrSuspension = false;
+            GateReleaseIdleTripwires = false;
+            GateKeepTransformSyncAfterDeath = false;
+            GateSmoothViewmodelSway = false;
         }
     }
 }

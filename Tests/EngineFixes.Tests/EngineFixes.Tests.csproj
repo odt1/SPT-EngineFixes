@@ -15,6 +15,8 @@
     <Compile Include="..\..\Client\Systems\CullerBuildPolicy.cs" Link="Shared\CullerBuildPolicy.cs" />
     <Compile Include="..\..\Client\Systems\ShadowCullMath.cs" Link="Shared\ShadowCullMath.cs" />
     <Compile Include="..\..\Client\Systems\PhysicsRateMath.cs" Link="Shared\PhysicsRateMath.cs" />
+    <Compile Include="..\..\Client\Systems\TripwireMath.cs" Link="Shared\TripwireMath.cs" />
+    <Compile Include="..\..\Client\Systems\ViewmodelBlendMath.cs" Link="Shared\ViewmodelBlendMath.cs" />
     <Compile Include="..\..\Client\Systems\PhysicsTriggerPolicy.cs" Link="Shared\PhysicsTriggerPolicy.cs" />
     <Compile Include="..\..\Client\Systems\RaidGcMath.cs" Link="Shared\RaidGcMath.cs" />
     <Compile Include="..\..\Client\Systems\VolumetricLightMath.cs" Link="Shared\VolumetricLightMath.cs" />
