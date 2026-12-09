@@ -114,6 +114,16 @@ internal static class Program
         Run("CameraCullPolicy active/external/multi-camera classification", TestCameraCullPolicy);
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("PhysicsTriggerPolicy declared MonoBehaviour trigger classification", TestPhysicsTriggerPolicy);
+        Run("TripwireMath segment distance (parallel, skew, degenerate)", TripwireMathTests.TestTripwireSegmentDistance);
+        Run("TripwireMath enter edge & exit hysteresis", TripwireMathTests.TestTripwireEnterExitHysteresis);
+        Run("TripwireMath sweep catches fast crossings", TripwireMathTests.TestTripwireSweepCatchesFastCrossing);
+        Run("TripwireMath teleports are not swept", TripwireMathTests.TestTripwireTeleportNotSwept);
+        Run("TripwireMath capsule scaling", TripwireMathTests.TestTripwireCapsuleScaling);
+        Run("ViewmodelBlendMath alpha clamp & invalid fixed step", ViewmodelBlendMathTests.TestViewmodelBlendAlphaClampedAndSafe);
+        Run("ViewmodelBlendMath exact lerp endpoints", ViewmodelBlendMathTests.TestViewmodelBlendLerpEndpointsExact);
+        Run("ViewmodelBlendMath restore keeps later writes", ViewmodelBlendMathTests.TestViewmodelBlendRestoreKeepsLaterWrites);
+        Run("ViewmodelBlendMath history seeding & teleport reset", ViewmodelBlendMathTests.TestViewmodelBlendHistoryNeedsTwoTicksAndResets);
+        Run("ViewmodelBlendMath history restart on step/identity change", ViewmodelBlendMathTests.TestViewmodelBlendRestartsHistoryOnStepOrIdentityChange);
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("AssetPoolPolicy AddToken, UnloadPools zombies, retention & safe dispose", TestAssetPoolPolicy);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
@@ -2435,6 +2445,38 @@ internal static class Program
         CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "Components");
         CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "RegisteredComponentsToClean");
         CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "RegisteredCollidersToDisable");
+
+        // PhysicsGateOpt (BTR suspension, tripwires, post-death transform sync)
+        CheckM(asmCSharp, "VehicleSuspension", "SuspensionOff", 0);
+        CheckM(asmCSharp, "VehicleSuspension", "SuspensionOn", 0);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "Init", 3);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "ReturnToPool", 0);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "CollisionEnter", 1);
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "_tripwireSyncObject");
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.TripwireSynchronizableObject", "_collisionCollider");
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.SyncObjectCollisionChecker", "OnTriggerEnter", 1);
+        CheckM(asmCSharp, "PhysicsExtensions+Simulation", "Update", 0);
+        CheckM(asmCSharp, "PhysicsExtensions+Simulation", "SyncTransforms", 0);
+        CheckM(asmCSharp, "PhysicsExtensions+UpdateController", "SupportRigidbody", 3);
+        CheckM(asmCSharp, "EFT.GameWorld", "GetPlayerByCollider", 1);
+        CheckF(asmCSharp, "EFT.GameWorld", "AllAlivePlayersList");
+        CheckM(asmCSharp, "EFT.Player", "ArmsLateUpdate", 1);
+        CheckF(asmCSharp, "EFT.Player", "_handsController");
+
+        // ViewmodelInterpolation
+        CheckM(asmCSharp, "FirstPersonStrategy", "ProcessEffectors", 3);
+        CheckM(asmCSharp, "MountingStrategy", "ProcessEffectors", 3);
+        CheckM(asmCSharp, "StationaryStrategy", "ProcessEffectors", 3);
+        CheckM(asmCSharp, "EFT.Animations.Spring", "FixedUpdate", 2);
+        CheckM(asmCSharp, "EFT.Animations.ProceduralWeaponAnimation", "LateTransformations", 1);
+        CheckM(asmCSharp, "EFT.Player", "Teleport", 2);
+        CheckF(asmCSharp, "BetterSpring", "_pPos");
+        CheckF(asmCSharp, "TurnAwayEffector", "_position");
+        CheckF(asmCSharp, "TurnAwayEffector", "_rotation");
+        CheckF(asmCSharp, "TurnAwayEffector", "_cameraShift");
+        CheckF(asmCSharp, "TurnAwayEffector", "_lElbowShift");
+        CheckF(asmCSharp, "TurnAwayEffector", "_rElbowShift");
+        CheckF(asmCSharp, "WeaponRecoilProcessBase", "_current");
 
         // FrameAllocOpt
         CheckM(sysDll, "Mono.Net.Security.BufferOffsetSize2", "Reset", 0);

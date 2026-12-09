@@ -78,6 +78,12 @@ Patching a live multi-threaded Unity + Mono game engine without causing mystery 
   - **Opt-in steady 60 Hz raid physics accumulator (`CapRaidPhysics60Hz`, default `false`)**: Clean-room fixed-step accumulator (`PhysicsRateMath`) on `PhysicsExtensions.Simulation.SmoothSimulate` holding exact `60.0 Hz` from `61–240 fps`, draining pending `_owed` cleanly across 60 fps oscillations (`58/62 fps` ratio ~`1.00`, strictly clamped to `MaxSmoothPhysicsDeltaTime`), and dropping residual debt only on true hitches.
 - **`VaultingPerfOpt`** (auto-yields to `BetterClimbing`): Fixes all 4 vanilla vaulting bugs: `MoveInputTranslator` `VaultingEnd` hold desync (plus Alt-Tab focus release), `MovementContext.AutoVaultingSettingEnabled` leaking onto non-local/observed players, idle/airborne/prone/non-local `DoVaultingTick` raycast spam, and `ObstacleCalculatorModel.CalculateMainObstacle`'s ~41 wasted flat-ground raycasts (calling `Clear()` cleanly on null-collider early exit) + duplicate plateau checks (`AutoVaultScanHz = 20`).
 - **`CombatPhysicsOpt`**: Lossless `ColliderExtrusion.Calculate` disabled-collider guard (stops disabled AI `PlayerOverlapManager` colliders at `(0, 0, 0)` from saturating `OverlapSphereNonAlloc`/`ComputePenetration`), distant `Shell` casing physics cull (`25 m` default, `0` disables), `LaserBeam.LateUpdate` shader-ID/layer cache + distant steady non-local raycast throttle, and distant/behind-camera `VehicleBase.SnapToSurface` slope-aware BTR throttle (`25 Hz` on flat terrain, automatic `50 Hz` on slopes/elevation changes/respawns), all resolving the active enabled reference camera (`CameraManager.Instance.Camera`, falling back to `Camera.main` or vanilla pass-through if inactive or during multi-camera suspension).
+- **`PhysicsGateOpt` + `TripwireMath`** (all machines including FIKA clients; each sub-fix reads its `RuntimeGate.Gate*` flag, so it is off in hideout, under `Disable all fixes`, and after a `RuntimeGate.Fail`):
+  - **Parked BTR**: `VehicleSuspension.SuspensionOff` unregisters the suspension body on each stop. Vanilla registers it when the BTR starts driving and never removes it, which keeps `Physics.Simulate` running while parked.
+  - **Woods suspension skip**: `VehicleSuspension.SuspensionOn` does not switch the body on. Measured in one Woods raid: physics step active on `9%` of frames (vanilla `35%`), `Physics.Simulate` `~1.1 → ~0.25 ms` per frame.
+  - **Idle tripwires**: `BaseTripwire.Init` / `ReturnToPool` keep armed wires out of physics registration; `TripwireMath` decides player and bot walk-ins each frame and hands the result to the game's trigger handling. Measured on Customs: `26` `tripwire(Clone)` entries, `Physics.Simulate` on `69.9%` of frames before the change.
+  - **Post-death transform sync**: prefix on `EFT.Player.ArmsLateUpdate(float)` keeps the per-frame `PhysicsExtensions.SyncTransforms` running after a corpse is looted (`~0.47 ms` with `~33` bots, same cost as while alive).
+- **`ViewmodelInterpolation` + `ViewmodelBlendMath`** (`RuntimeGate.GateSmoothViewmodelSway`, skipped on FIKA Headless): blends first-person sway, recoil, breathing, bob and wall pullback between the 50 Hz ticks for the local player's own view. Hooks the first-person, mounted and stationary strategies' `ProcessEffectors`, `Spring.FixedUpdate`, `ProceduralWeaponAnimation.LateTransformations`, and `Player.Teleport`. Simulation is unchanged; adds up to `~20 ms` of latency to those effects.
 
 ### 2.5 Memory, GC & Frame Allocations (`Client/Systems/`)
 
@@ -231,13 +237,14 @@ The loading features have no measured loading-time gain. They remove waiting and
 
 ## 5. Configuration Schema (F12)
 
-EngineFixes exposes **8 sections** (`86` config entries, zero forbidden BepInEx key characters):
+EngineFixes exposes **8 sections** (`91` config entries, zero forbidden BepInEx key characters):
 
 - **Standard (visible by default)**:
   - `1. Engine Core Optimizations`: `Enable core engine speedups` (`true`), `Background CPU worker threads (0 for auto, best for most PCs)` (`0`).
   - `2. Visibility, Lighting, and Shadows`: `Enable visibility, lighting, and shadow optimizations` (`true`), `Raid-start optimization aggressiveness (initial deliberate lags)` (`Aggressive`).
   - `3. Graphics, Textures, and Raid Fixes`: `Enable graphics and raid bug fixes` (`true`), `Fix and modernize Texture MipStreaming` (`true`), `Optimize 3D object sorting for` (`CPU`).
   - `4. Physics and Movement`: `Enable physics and movement fixes` (`true`), `Limit raid physics simulation to 60 Hz` (`false`).
+    - Advanced: `Release the parked BTR from physics`, `Skip BTR suspension bobbing (Streets behaviour on every map)`, `Stop planted tripwires from running physics`, `Fix bots falling through the map after your corpse is looted`, and `Smooth first-person weapon sway between 50 Hz ticks` (all `true`).
   - `5. Memory and Stutter Reduction`: `Enable memory and stutter reductions` (`true`), `Pause memory GC cleanups in raids (stops stutters, high-RAM PCs, >32GB, 64GB if modded)` (`false`).
   - `6. Menu and UI Performance`: `Enable menu, stash, and trader speedups` (`true`).
   - `7. Troubleshooting and Benchmarks`: `Disable all fixes (A/B test)` (`false`, always resets to `false` on launch).
@@ -261,12 +268,13 @@ Requirements: `.NET 10 SDK`, MSYS2 UCRT64 (`gcc`, `as`, `objcopy`, `strip`), and
 # 3. Build Release plugin (stages BepInEx/plugins/ODT-EngineFixes/)
 dotnet build Client/EngineFixes.Client.csproj -c Release -p:SptPath="C:\Games\SPT"
 
-# 4. Run automated offline test suite (73/73 tests: PatchBytesSafe 250-cycle + concurrent multi-patcher/churn stress,
+# 4. Run automated offline test suite (83/83 tests: PatchBytesSafe 250-cycle + concurrent multi-patcher/churn stress,
 #    DXGI 1.4 QueryVramInfoForAdapter, SIMD cell classifier & CombineMipBatches AVX2/SSE2 parity, CameraCullPolicy,
 #    CullerBuildPolicy + sorted cell split O(1)/O(delta) fuzz, PhysicsTriggerPolicy, MipStreamingIlPatcher + live
-#    Assembly-CSharp IL, MipStreamingMath, AssetPoolPolicy, VolumetricLightMath, PhysicsRateMath, ShadowCullMath, RaidGcMath,
-#    HexParse, FastDelegateList, 86-key config audit, BuildVerifier PE header/RSDS parity, 341 live PE metadata targets,
-#    and the loading, job-budget, bot/audio, mip-fix, and streamable-bundle tests (LoadingTests, JobBudgetTests, BotAndAudioTests, MipFixesTests, StreamableBundleTests))
+#    Assembly-CSharp IL, MipStreamingMath, AssetPoolPolicy, VolumetricLightMath, PhysicsRateMath, TripwireMath,
+#    ViewmodelBlendMath, ShadowCullMath, RaidGcMath, HexParse, FastDelegateList, 91-key config audit,
+#    BuildVerifier PE header/RSDS parity, 369 live PE metadata targets, and the loading, job-budget, bot/audio,
+#    mip-fix, and streamable-bundle tests (LoadingTests, JobBudgetTests, BotAndAudioTests, MipFixesTests, StreamableBundleTests))
 dotnet run --project Tests/EngineFixes.Tests/EngineFixes.Tests.csproj -c Release
 
 # 5. Build a release ZIP into dist/ODT-EngineFixes-<version>.zip

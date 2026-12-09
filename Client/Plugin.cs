@@ -149,6 +149,9 @@ public sealed class Plugin : BaseUnityPlugin
             PhysicsFixes.Init(_harmony, Logger);
             VaultingPerfOpt.Init(_harmony, Logger);
             CombatPhysicsOpt.Init(_harmony, Logger);
+            PhysicsGateOpt.Init(_harmony, Logger);
+            if (!isHeadless)
+                ViewmodelInterpolation.Init(_harmony, Logger);
             if (!isHeadless)
                 RaidGcController.Init(_harmony, Logger);
             AssetPoolFixes.Init(_harmony, Logger);
@@ -207,6 +210,9 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(AssetPoolFixes.Shutdown);
         if (!RuntimeGate.IsHeadless)
             SafeCleanup(RaidGcController.Shutdown);
+        if (!RuntimeGate.IsHeadless)
+            SafeCleanup(ViewmodelInterpolation.Shutdown);
+        SafeCleanup(PhysicsGateOpt.Shutdown);
         SafeCleanup(CombatPhysicsOpt.Shutdown);
         SafeCleanup(VaultingPerfOpt.Shutdown);
         SafeCleanup(PhysicsFixes.Shutdown);
@@ -334,6 +340,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.SortOpaqueByMaterial, reason);
         RuntimeGate.MarkUnavailable(Settings.DisableOtherMuzzleShadows, reason);
         RuntimeGate.MarkUnavailable(Settings.CacheCloudCommandBuffers, reason);
+        RuntimeGate.MarkUnavailable(Settings.SmoothViewmodelSway, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseRaidGc, reason);
         RuntimeGate.MarkUnavailable(Settings.CoordinateInventoryGc, reason);
         RuntimeGate.MarkUnavailable(Settings.ReuseEmptyGuiLayout, reason);
@@ -479,6 +486,9 @@ public sealed class Plugin : BaseUnityPlugin
         PhysicsFixes.OnRaidStart();
         VaultingPerfOpt.OnRaidStart();
         CombatPhysicsOpt.OnRaidStart();
+        PhysicsGateOpt.OnRaidStart();
+        if (!RuntimeGate.IsHeadless)
+            ViewmodelInterpolation.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
             RaidGcController.OnRaidStart();
     }
@@ -508,6 +518,9 @@ public sealed class Plugin : BaseUnityPlugin
         PhysicsFixes.OnRaidEnd(preserveActiveSceneConfig);
         VaultingPerfOpt.OnRaidEnd();
         CombatPhysicsOpt.OnRaidEnd();
+        PhysicsGateOpt.OnRaidEnd();
+        if (!RuntimeGate.IsHeadless)
+            ViewmodelInterpolation.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
             RaidGcController.OnRaidEnd();
         AssetPoolFixes.OnRaidEnd();
@@ -555,6 +568,9 @@ public sealed class Plugin : BaseUnityPlugin
             MipStreamingFix.Apply();
         }
         PhysicsFixes.Apply();
+        PhysicsGateOpt.Apply();
+        if (!RuntimeGate.IsHeadless)
+            ViewmodelInterpolation.Apply();
         if (!RuntimeGate.IsHeadless)
             RaidGcController.Apply();
         LoadingFixes.Apply();
@@ -674,6 +690,9 @@ public sealed class Plugin : BaseUnityPlugin
             AssetPoolFixes.Shutdown();
             if (!RuntimeGate.IsHeadless)
                 RaidGcController.Shutdown();
+            if (!RuntimeGate.IsHeadless)
+                ViewmodelInterpolation.Shutdown();
+            PhysicsGateOpt.Shutdown();
             CombatPhysicsOpt.Shutdown();
             VaultingPerfOpt.Shutdown();
             PhysicsFixes.Shutdown();

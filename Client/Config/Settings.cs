@@ -117,6 +117,11 @@ internal static class Settings
     public static ConfigEntry<int> AutoVaultScanHz = null!;
     public static ConfigEntry<bool> OptimizeCombatPhysics = null!;
     public static ConfigEntry<float> ShellPhysicsMaxDistance = null!;
+    public static ConfigEntry<bool> ReleaseParkedBtrPhysics = null!;
+    public static ConfigEntry<bool> SkipBtrSuspension = null!;
+    public static ConfigEntry<bool> ReleaseIdleTripwires = null!;
+    public static ConfigEntry<bool> KeepTransformSyncAfterDeath = null!;
+    public static ConfigEntry<bool> SmoothViewmodelSway = null!;
 
     // Section 5: Memory and Stutter Reduction
     public static ConfigEntry<bool> EnableMemoryAndAllocOpt = null!;
@@ -554,7 +559,7 @@ internal static class Settings
 
         EnablePhysicsAndMovement = BindStandard(config, SectionPhysics,
             "Enable physics and movement fixes", true,
-            "Master switch for collision grid improvements, dead bot collider cleanup, vaulting scan fixes, and distant shell physics culling (Limit raid physics simulation to 60 Hz below is an independent opt-in toggle).\n"
+            "Master switch for collision grid improvements, dead bot collider cleanup, vaulting scan fixes, distant shell physics culling, BTR and tripwire physics releases, the post-death bot floor-sink fix, and first-person sway smoothing (Limit raid physics simulation to 60 Hz below is an independent opt-in toggle).\n"
             + "Impact: CPU (noticeable savings in heavy bot raids and high-FPS movement).\n"
             + "Safety: High (strictly preserves gameplay feel; auto-disables individual sub-fixes if incompatible mods are detected).\n"
             + "Default: ON. Recommended: Keep ON.",
@@ -613,6 +618,50 @@ internal static class Settings
             + "What to know: Shells within 25 m (including all of your own and nearby enemies) still bounce and clink normally; distant ones simply skip ground-bounce physics.\n"
             + "Safety: High. Default: 25 m. Recommended: Leave at 25 m.",
             45, new AcceptableValueRange<float>(0f, 200f));
+
+        ReleaseParkedBtrPhysics = BindAdvanced(config, SectionPhysics,
+            "Release the parked BTR from physics", true,
+            "Vanilla registers the BTR's suspension body with the game's physics step every time the BTR starts driving and never unregisters it when the BTR stops, so a parked BTR keeps Physics.Simulate running every frame for the rest of the raid.\n"
+            + "What it changes: Unregisters the suspension body each time the BTR stops (the game re-registers it on the next departure).\n"
+            + "Impact: CPU (the physics step can switch off again while the BTR is parked; Woods only, Streets never enables the suspension).\n"
+            + "What to know: Runs on every machine including FIKA clients, since each machine simulates its own BTR suspension.\n"
+            + "Safety: Lossless (the parked BTR body is not simulated anyway). Default: ON. Recommended: Keep ON.",
+            40);
+
+        SkipBtrSuspension = BindAdvanced(config, SectionPhysics,
+            "Skip BTR suspension bobbing (Streets behaviour on every map)", true,
+            "Vanilla switches on a sprung suspension body while the BTR drives on Woods, which keeps Physics.Simulate running every frame for the whole drive. Streets never switches it on.\n"
+            + "What it changes: Never switches the BTR suspension on, so every map behaves like Streets.\n"
+            + "Impact: CPU (measured in a Woods raid: physics step active on 9% of frames instead of 35%, Physics.Simulate ~1.1 -> ~0.25 ms per frame).\n"
+            + "What to know: The BTR body no longer bobs or settles over bumps. Driving, passengers, turret and hits are unchanged. Applies from the BTR's next departure. Runs on every machine including FIKA clients.\n"
+            + "Safety: Medium (visual only). Default: ON. Recommended: Keep ON.",
+            35);
+
+        ReleaseIdleTripwires = BindAdvanced(config, SectionPhysics,
+            "Stop planted tripwires from running physics", true,
+            "Vanilla registers every planted tripwire (the Partisan boss plants up to ~30) with the game's physics step for the rest of the raid, only so its trigger can notice walk-ins, which keeps Physics.Simulate running on most frames.\n"
+            + "What it changes: Unregisters armed wires and checks player and bot walk-ins itself every frame, then calls the game's own tripwire trigger handling (bot ignore chance and FIKA authority stay vanilla).\n"
+            + "Impact: CPU (the physics step can switch off again on maps with planted wires).\n"
+            + "What to know: Doors and other animated non-player objects no longer set off a wire unless something else is running the physics step at that moment. Loot, grenades and ragdolls still trigger wires as in vanilla.\n"
+            + "Safety: High. Default: ON. Recommended: Keep ON.",
+            30);
+
+        KeepTransformSyncAfterDeath = BindAdvanced(config, SectionPhysics,
+            "Fix bots falling through the map after your corpse is looted", true,
+            "Vanilla bug: when you die holding an item and someone loots that item from your corpse, the game stops syncing object positions to the physics engine for the rest of the raid, and bots sink into the ground and fall through the map.\n"
+            + "What it changes: Keeps the game's own per-frame transform sync running after that point, exactly as it ran while you were alive.\n"
+            + "Impact: Bugfix (same per-frame cost as while you were alive).\n"
+            + "Safety: Lossless. Default: ON. Recommended: Keep ON.",
+            25);
+
+        SmoothViewmodelSway = BindAdvanced(config, SectionPhysics,
+            "Smooth first-person weapon sway between 50 Hz ticks", true,
+            "Vanilla computes first-person weapon sway, recoil, breathing, bob and wall pullback at a fixed 50 Hz, so above 50 FPS your weapon, hands and camera move in visible steps.\n"
+            + "What it changes: Blends those effects between the 50 Hz ticks for your own first-person view (normal, mounted and stationary weapons). The simulation itself is unchanged.\n"
+            + "Impact: Visual smoothness (no measurable CPU cost).\n"
+            + "What to know: Adds up to ~20 ms of latency to those effects; shots follow the weapon pose on screen. Disabled on FIKA Headless.\n"
+            + "Safety: High. Default: ON. Recommended: Keep ON.",
+            20);
 
         // =====================================================================
         // Section 5: Memory and Stutter Reduction
