@@ -9,7 +9,7 @@ internal enum LeaseStep
     /// <summary>Write <see cref="IntLease.Applied"/> to the target setting.</summary>
     Write = 1,
 
-    /// <summary>Write <see cref="IntLease.Prior"/> back: the lease ended and the setting still holds the applied value.</summary>
+    /// <summary>Write <see cref="IntLease.Prior"/> back: the lease ended and the setting still holds a different applied value.</summary>
     Restore = 2,
 
     /// <summary>The lease ended but somebody else changed the setting meanwhile, so it is left alone.</summary>
@@ -65,7 +65,11 @@ internal struct IntLease
         }
 
         Active = false;
-        return current == Applied ? LeaseStep.Restore : LeaseStep.Preserved;
+        if (current != Applied)
+            return LeaseStep.Preserved;
+
+        // The setting already holds the value to restore, so there is nothing to write back.
+        return Applied == Prior ? LeaseStep.None : LeaseStep.Restore;
     }
 }
 

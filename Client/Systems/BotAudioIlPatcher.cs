@@ -89,21 +89,25 @@ internal static class BotAudioIlPatcher
     /// <returns>The number of calls inserted (0 or 1).</returns>
     public static int InsertHookBeforeDelay(ILContext il, int constantMs, MethodInfo hook)
     {
+        // Every reference counts, whatever the opcode: a second (even indirect) use of Task.Delay(int) fails closed.
         int slot = -1;
-        int calls = 0;
+        int references = 0;
         for (int i = 0; i < il.Instrs.Count; i++)
         {
             if (il.Instrs[i].Operand is MethodReference mr && IsTaskDelayInt(mr))
             {
                 slot = i;
-                calls++;
+                references++;
             }
         }
 
-        if (calls != 1 || slot == 0)
+        if (references != 1 || slot == 0)
             return 0;
 
         Instruction call = il.Instrs[slot];
+        if (call.OpCode != OpCodes.Call)
+            return 0;
+
         Instruction constant = il.Instrs[slot - 1];
         if (constant.OpCode != OpCodes.Ldc_I4 || constant.Operand is not int value || value != constantMs)
             return 0;
@@ -116,6 +120,7 @@ internal static class BotAudioIlPatcher
 
     private static bool IsTaskDelayInt(MethodReference mr)
         => mr.Name == "Delay"
+            && !mr.HasThis
             && mr.DeclaringType != null
             && mr.DeclaringType.FullName == "System.Threading.Tasks.Task"
             && mr.Parameters.Count == 1

@@ -53,6 +53,8 @@ internal static class UnityBundleReader
     private const int CompressionMask = 0x3F;
     private const uint BlocksInfoAtEndFlag = 0x80;
     private const uint BlocksAndDirectoryCombinedFlag = 0x40;
+    private const uint OldWebPluginCompatibilityFlag = 0x100;
+    private const uint BlockInfoPaddingAtStartFlag = 0x200;
 
     /// <summary>
     /// Unity's type-tree common string table: type-tree string offsets with the top bit set index into this
@@ -77,8 +79,9 @@ internal static class UnityBundleReader
 
     /// <summary>
     /// Absolute file offsets (ascending) of <c>m_StreamingMipmaps</c> for eligible textures: 2D, more than one mip level,
-    /// pixels in an external stream, not CPU-readable, not exempt from the mipmap limit, and not yet streamable.
-    /// Bundles whose data blocks are compressed have none.
+    /// pixels in an external stream (non-empty path, size above 0), not CPU-readable, not exempt from the mipmap limit, not
+    /// Crunch-compressed, a single image, and not yet streamable. Bundles whose data blocks are compressed, and serialized
+    /// files stored without type trees, have none.
     /// </summary>
     /// <exception cref="InvalidDataException">The stream is not a bundle this reader understands.</exception>
     internal static long[] FindStreamableFlagOffsets(Stream stream)
@@ -216,11 +219,15 @@ internal static class UnityBundleReader
         uint flags = header.ReadUInt32();
         if (totalSize != length)
             throw new InvalidDataException("Bundle size does not match its header.");
+        if ((flags & OldWebPluginCompatibilityFlag) != 0)
+            throw new NotSupportedException("Bundle uses the old web plugin header layout.");
         if ((flags & BlocksAndDirectoryCombinedFlag) == 0)
             throw new NotSupportedException("Bundle stores block and directory info separately.");
         if (compressedInfoSize > MaxMetadataBytes || uncompressedInfoSize > MaxMetadataBytes)
             throw new InvalidDataException("Bundle block info is implausibly large.");
 
+        // The data section starts right after the block info (or at the aligned header when the info is at the end);
+        // UnityFS 7+ aligns the header to 16, and the padding flag aligns the data start to 16 as well.
         long headerEnd = header.Position;
         long aligned = version >= 7 ? (headerEnd + 15) & ~15L : headerEnd;
         long infoOffset;
@@ -233,11 +240,11 @@ internal static class UnityBundleReader
         else
         {
             infoOffset = aligned;
-
-            // Data blocks start 16-byte aligned after the block info (UnityFS 7+).
-            long infoEnd = infoOffset + compressedInfoSize;
-            dataStart = version >= 7 ? (infoEnd + 15) & ~15L : infoEnd;
+            dataStart = infoOffset + compressedInfoSize;
         }
+
+        if ((flags & BlockInfoPaddingAtStartFlag) != 0)
+            dataStart = (dataStart + 15) & ~15L;
 
         if (infoOffset < headerEnd || infoOffset + compressedInfoSize > length)
             throw new InvalidDataException("Bundle block info lies outside the file.");
@@ -268,15 +275,25 @@ internal static class UnityBundleReader
         if (blockCount < 0 || blockCount > reader.Remaining / 10)
             throw new InvalidDataException("Bundle block count is invalid.");
         bool compressedData = false;
+        long dataSize = 0;
         for (int i = 0; i < blockCount; i++)
         {
-            reader.Skip(8); // uncompressed + compressed size
+            uint uncompressedSize = reader.ReadUInt32();
+            uint compressedSize = reader.ReadUInt32();
             if ((reader.ReadUInt16() & CompressionMask) != 0)
                 compressedData = true;
+            else if (uncompressedSize != compressedSize)
+                throw new InvalidDataException("Raw data block sizes differ.");
+            dataSize += uncompressedSize;
         }
 
         if (compressedData)
             return null;
+
+        // The blocks are raw, so directory offsets map straight to file offsets; they must fit the file.
+        long dataLimit = (flags & BlocksInfoAtEndFlag) != 0 ? infoOffset : length;
+        if (dataStart > dataLimit || dataSize > dataLimit - dataStart)
+            throw new InvalidDataException("Bundle data blocks lie outside the file.");
 
         int entryCount = reader.ReadInt32();
         if (entryCount < 0 || entryCount > reader.Remaining / 21)
@@ -291,8 +308,8 @@ internal static class UnityBundleReader
                 Flags = reader.ReadUInt32(),
             };
             reader.ReadCString(); // entry name
-            if (entry.Offset < 0 || entry.Size < 0 || dataStart + entry.Offset + entry.Size > length)
-                throw new InvalidDataException("Bundle directory entry lies outside the file.");
+            if (entry.Offset < 0 || entry.Size < 0 || entry.Offset > dataSize || entry.Size > dataSize - entry.Offset)
+                throw new InvalidDataException("Bundle directory entry lies outside the data blocks.");
             layout.Entries.Add(entry);
         }
 
@@ -364,17 +381,24 @@ internal static class UnityBundleReader
         {
             int classId = reader.ReadInt32();
             reader.Skip(1); // is stripped
-            reader.Skip(2); // script type index
-            if (classId == MonoBehaviourClassId)
-                reader.Skip(16); // script id hash
+            short scriptTypeIndex = unchecked((short)reader.ReadUInt16());
+
+            // A script id hash precedes the type hash for MonoBehaviour, for an unknown class id and for any script-backed type.
+            if (classId == MonoBehaviourClassId || classId == -1 || scriptTypeIndex >= 0)
+                reader.Skip(16);
             reader.Skip(16); // type hash
             classIds[i] = classId;
+
+            // The type tree and the dependency list that follows it exist only together: a file stored without type
+            // trees has neither, and reading a dependency count there would shift every later field.
             if (hasTypeTree)
+            {
                 trees[i] = ReadTypeTree(reader, keep: classId == Texture2DClassId);
-            int dependencies = reader.ReadInt32();
-            if (dependencies < 0 || dependencies > reader.Remaining / 4)
-                throw new InvalidDataException("Serialized type dependency count is invalid.");
-            reader.Skip(dependencies * 4);
+                int dependencies = reader.ReadInt32();
+                if (dependencies < 0 || dependencies > reader.Remaining / 4)
+                    throw new InvalidDataException("Serialized type dependency count is invalid.");
+                reader.Skip(dependencies * 4);
+            }
         }
 
         int objectCount = reader.ReadInt32();
@@ -396,10 +420,13 @@ internal static class UnityBundleReader
             if (classIds[typeIndex] != Texture2DClassId || tree == null)
                 continue;
 
+            // byteStart comes from the file: compare against the remaining size instead of adding, so it cannot overflow.
+            long dataSize = entrySize - dataOffset;
+            if (byteStart < 0 || byteStart > dataSize || byteSize > dataSize - byteStart)
+                throw new InvalidDataException("Serialized object lies outside the file.");
+
             long start = dataOffset + byteStart;
             long end = start + byteSize;
-            if (byteStart < 0 || end > entrySize)
-                throw new InvalidDataException("Serialized object lies outside the file.");
 
             objectReader ??= new ObjectReader(stream, entryStart);
             objectReader.Begin(start, end);
@@ -497,6 +524,9 @@ internal static class UnityBundleReader
         long mips = 0;
         long dimension = 0;
         long external = 0;
+        long format = 0;
+        long imageCount = 1;
+        long pathLength = 0;
 
         int count = tree.Nodes.Length;
         int index = 1;
@@ -514,8 +544,12 @@ internal static class UnityBundleReader
                 {
                     string childName = tree.Names[child];
                     child = Walk(reader, tree, child);
+
+                    // After a string or array the last scalar is its length.
                     if (childName == "size")
                         external = reader.LastScalar;
+                    else if (childName == "path")
+                        pathLength = reader.LastScalar;
                 }
 
                 break;
@@ -539,12 +573,25 @@ internal static class UnityBundleReader
                 case "m_TextureDimension":
                     dimension = reader.LastScalar;
                     break;
+                case "m_TextureFormat":
+                    format = reader.LastScalar;
+                    break;
+                case "m_ImageCount":
+                    imageCount = reader.LastScalar;
+                    break;
             }
         }
 
         flagPosition = flag;
-        return !(flag < 0 || streaming || readable || ignoreLimit || mips <= 1 || dimension != 2 || external <= 0);
+
+        // Crunch-compressed textures, several images per texture and a stream without a file are never marked: the
+        // streaming system cannot serve them from a .resS stream (conservative; none of EFT's item and weapon bundles has any).
+        return !(flag < 0 || streaming || readable || ignoreLimit || mips <= 1 || dimension != 2 || external <= 0
+            || IsCrunchFormat(format) || imageCount > 1 || pathLength <= 0);
     }
+
+    /// <summary>TextureFormat DXT1Crunched, DXT5Crunched, ETC_RGB4Crunched and ETC2_RGBA8Crunched.</summary>
+    private static bool IsCrunchFormat(long format) => format is 28 or 29 or 64 or 65;
 
     /// <summary>Reads (skips) the value of the node at <paramref name="index"/> and returns the index after its subtree.</summary>
     private static int Walk(ObjectReader reader, TypeTree tree, int index)

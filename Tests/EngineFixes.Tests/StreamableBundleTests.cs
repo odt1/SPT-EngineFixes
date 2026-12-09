@@ -51,6 +51,25 @@ internal static class StreamableBundleTests
         throw new Exception("ASSERT FAILED: expected an exception: " + message);
     }
 
+    private static void AssertThrows<T>(Action action, string message)
+        where T : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex) when (ex is T)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            throw new Exception($"ASSERT FAILED: expected {typeof(T).Name} but got {ex.GetType().Name} ({ex.Message}): {message}");
+        }
+
+        throw new Exception($"ASSERT FAILED: expected {typeof(T).Name}: {message}");
+    }
+
     // -------------------------------------------------------------------------
     // Byte builders
     // -------------------------------------------------------------------------
@@ -154,10 +173,12 @@ internal static class StreamableBundleTests
             .Node(2, CommonArray, CommonArray, -1, 0x4000, isArray: true)
             .Node(3, CommonInt, CommonSize, 4)
             .Node(3, CommonChar, asString("data"), 1)
+            .Node(1, CommonInt, asString("m_TextureFormat"), 4)
             .Node(1, CommonInt, asString("m_MipCount"), 4)
             .Node(1, CommonBool, asString("m_IsReadable"), 1, 0x4000)
             .Node(1, CommonBool, asString("m_IgnoreMipmapLimit"), 1, 0x4000)
             .Node(1, CommonBool, asString("m_StreamingMipmaps"), 1, 0x4000)
+            .Node(1, CommonInt, asString("m_ImageCount"), 4)
             .Node(1, CommonInt, asString("m_TextureDimension"), 4)
             .Node(1, CommonTypelessData, asString("image data"), -1, 0x4000)
             .Node(2, CommonInt, CommonSize, 4)
@@ -182,6 +203,9 @@ internal static class StreamableBundleTests
         internal int Dimension = 2;
         internal uint ExternalSize = 4096;
         internal int InlineImageBytes;
+        internal int Format = 10;
+        internal int ImageCount = 1;
+        internal string StreamPath = "archive:/CAB-test/CAB-test.resS";
     }
 
     /// <summary>Serializes a Texture2D in type-tree order; returns the offset of its m_StreamingMipmaps byte inside the object.</summary>
@@ -190,14 +214,17 @@ internal static class StreamableBundleTests
         var w = new Bytes();
         byte[] name = Encoding.UTF8.GetBytes(spec.Name);
         w.I32Le(name.Length).Raw(name).Align(4);
+        w.I32Le(spec.Format);
         w.I32Le(spec.Mips);
         w.U8(spec.Readable ? 1 : 0).Align(4);
         w.U8(spec.IgnoreLimit ? 1 : 0).Align(4);
         flagOffset = w.Length;
         w.U8(spec.Streaming ? 1 : 0).Align(4);
+        w.I32Le(spec.ImageCount);
         w.I32Le(spec.Dimension);
         w.I32Le(spec.InlineImageBytes).Zeros(spec.InlineImageBytes).Align(4);
-        w.I64Le(0).U32Le(spec.ExternalSize).I32Le(0).Align(4);
+        byte[] path = Encoding.UTF8.GetBytes(spec.StreamPath);
+        w.I64Le(0).U32Le(spec.ExternalSize).I32Le(path.Length).Raw(path).Align(4);
         w.Zeros(8);
         return w.ToArray();
     }
@@ -210,15 +237,36 @@ internal static class StreamableBundleTests
         internal List<long> FlagPositions = new();
     }
 
-    /// <summary>One object: texture (type 0), Material-like (type 1, empty tree) or MonoBehaviour-like (type 2).</summary>
-    private static BuiltSerialized BuildSerializedFile(IReadOnlyList<(int TypeIndex, TextureSpec? Texture)> objects, uint version = 22)
+    /// <summary>
+    /// One object: texture (type 0), Material-like (type 1, empty tree) or MonoBehaviour-like (type 2).
+    /// <paramref name="hasTypeTree"/> false stores the file without type trees (and so without dependency lists);
+    /// <paramref name="materialScriptIndex"/> other than -1 (0xFFFF) makes type 1 script-backed, which adds a script id hash;
+    /// <paramref name="corruptByteStart"/> replaces the first object's byte start in the object table.
+    /// </summary>
+    private static BuiltSerialized BuildSerializedFile(
+        IReadOnlyList<(int TypeIndex, TextureSpec? Texture)> objects,
+        uint version = 22,
+        bool hasTypeTree = true,
+        int materialScriptIndex = 0xFFFF,
+        long? corruptByteStart = null)
     {
         var meta = new Bytes();
-        meta.CString("5.x.x").I32Le(19).U8(1).I32Le(3);
+        meta.CString("5.x.x").I32Le(19).U8(hasTypeTree ? 1 : 0).I32Le(3);
 
-        meta.I32Le(28).U8(0).U16Le(0xFFFF).Zeros(16).Raw(BuildTextureTree().Serialize()).I32Le(0);
-        meta.I32Le(21).U8(0).U16Le(0xFFFF).Zeros(16).I32Le(0).I32Le(0).I32Le(0);
-        meta.I32Le(114).U8(0).U16Le(0).Zeros(16).Zeros(16).I32Le(0).I32Le(0).I32Le(0);
+        void WriteType(int classId, int scriptIndex, byte[] tree)
+        {
+            meta.I32Le(classId).U8(0).U16Le(scriptIndex);
+            if (classId == 114 || scriptIndex != 0xFFFF)
+                meta.Zeros(16); // script id hash
+            meta.Zeros(16); // type hash
+            if (hasTypeTree)
+                meta.Raw(tree).I32Le(0); // type tree + empty dependency list
+        }
+
+        byte[] emptyTree = new Bytes().I32Le(0).I32Le(0).ToArray();
+        WriteType(28, 0xFFFF, BuildTextureTree().Serialize());
+        WriteType(21, materialScriptIndex, emptyTree);
+        WriteType(114, 0, emptyTree);
 
         var datas = new List<byte[]>();
         var flagOffsets = new List<int>();
@@ -246,7 +294,7 @@ internal static class StreamableBundleTests
             meta.Align(4, headerSize);
             byteStart = (byteStart + 7) & ~7L;
             starts.Add(byteStart);
-            meta.I64Le(i + 1).I64Le(byteStart).U32Le((uint)datas[i].Length).I32Le(objects[i].TypeIndex);
+            meta.I64Le(i + 1).I64Le(i == 0 && corruptByteStart.HasValue ? corruptByteStart.Value : byteStart).U32Le((uint)datas[i].Length).I32Le(objects[i].TypeIndex);
             byteStart += datas[i].Length;
         }
 
@@ -305,11 +353,23 @@ internal static class StreamableBundleTests
         return block.Raw(data).ToArray();
     }
 
+    /// <summary>
+    /// Builds an uncompressed (or LZ4 block info) UnityFS 8 bundle. <paramref name="blockInfoPadding"/> sets flag 0x200
+    /// (data start aligned to 16 after the block info); <paramref name="extraFlags"/> are or-ed into the header flags;
+    /// <paramref name="rawSizeSkew"/> makes the raw block's compressed size differ from its uncompressed size;
+    /// <paramref name="blockSizeInflate"/> makes the blocks claim more data than the file holds;
+    /// <paramref name="corruptEntryOffset"/> replaces the first directory entry's offset.
+    /// </summary>
     private static BuiltBundle BuildBundle(
         IReadOnlyList<(string Name, uint Flags, byte[] Data)> entries,
         bool lz4Info = false,
         bool compressedBlocks = false,
-        bool infoAtEnd = false)
+        bool infoAtEnd = false,
+        bool blockInfoPadding = true,
+        uint extraFlags = 0,
+        int rawSizeSkew = 0,
+        int blockSizeInflate = 0,
+        long? corruptEntryOffset = null)
     {
         var data = new Bytes();
         var offsets = new long[entries.Count];
@@ -320,14 +380,16 @@ internal static class StreamableBundleTests
             data.Raw(entries[i].Data);
         }
 
-        var info = new Bytes().Zeros(16).U32Be(1).U32Be((uint)data.Length).U32Be((uint)data.Length).U16Be(compressedBlocks ? 3 : 0x40);
+        var info = new Bytes().Zeros(16).U32Be(1)
+            .U32Be((uint)(data.Length + blockSizeInflate)).U32Be((uint)(data.Length + blockSizeInflate + rawSizeSkew))
+            .U16Be(compressedBlocks ? 3 : 0x40);
         info.U32Be((uint)entries.Count);
         for (int i = 0; i < entries.Count; i++)
-            info.I64Be(offsets[i]).I64Be(entries[i].Data.Length).U32Be(entries[i].Flags).CString(entries[i].Name);
+            info.I64Be(i == 0 && corruptEntryOffset.HasValue ? corruptEntryOffset.Value : offsets[i]).I64Be(entries[i].Data.Length).U32Be(entries[i].Flags).CString(entries[i].Name);
 
         byte[] rawInfo = info.ToArray();
         byte[] storedInfo = lz4Info ? Lz4LiteralOnly(rawInfo) : rawInfo;
-        uint flags = 0x40 | 0x200 | (lz4Info ? 3u : 0u) | (infoAtEnd ? 0x80u : 0u);
+        uint flags = 0x40 | (blockInfoPadding ? 0x200u : 0u) | extraFlags | (lz4Info ? 3u : 0u) | (infoAtEnd ? 0x80u : 0u);
 
         Bytes Header(long totalSize) => new Bytes()
             .CString("UnityFS").U32Be(8).CString("5.x.x").CString("2022.3.43f1")
@@ -345,7 +407,9 @@ internal static class StreamableBundleTests
         }
         else
         {
-            file.Raw(storedInfo).Align(16);
+            file.Raw(storedInfo);
+            if (blockInfoPadding)
+                file.Align(16);
             dataStart = file.Length;
             file.Raw(data.ToArray());
         }
@@ -420,7 +484,7 @@ internal static class StreamableBundleTests
     internal static void TestBundleReaderFindsFlagOffsets()
     {
         // Name lengths exercise string padding; the flag position inside the object is
-        // align4(4 + length) + mip count (4) + readable (4) + ignore limit (4), independent of the builder.
+        // align4(4 + length) + format (4) + mip count (4) + readable (4) + ignore limit (4), independent of the builder.
         for (int length = 0; length <= 9; length++)
         {
             var spec = new TextureSpec { Name = new string('x', length) };
@@ -429,7 +493,7 @@ internal static class StreamableBundleTests
 
             long[] found = Scan(bundle.Bytes);
 
-            long objectStart = file.FlagPositions[0] - (((4 + length + 3) & ~3) + 12);
+            long objectStart = file.FlagPositions[0] - (((4 + length + 3) & ~3) + 16);
             long expected = bundle.DataStart + bundle.EntryOffsets[0] + file.FlagPositions[0];
             Assert(found.Length == 1 && found[0] == expected, $"name length {length}: expected {expected}, got [{string.Join(",", found)}]");
             Assert(bundle.Bytes[found[0]] == 0, $"flag byte at {found[0]} must hold 0");
@@ -494,6 +558,12 @@ internal static class StreamableBundleTests
         Expect("3D texture", new TextureSpec { Dimension = 3 }, false);
         Expect("no external stream", new TextureSpec { ExternalSize = 0 }, false);
         Expect("1-byte external stream", new TextureSpec { ExternalSize = 1 }, true);
+        Expect("stream without a file", new TextureSpec { StreamPath = string.Empty }, false);
+        Expect("single image", new TextureSpec { ImageCount = 1 }, true);
+        Expect("several images", new TextureSpec { ImageCount = 6 }, false);
+        Expect("BC7", new TextureSpec { Format = 25 }, true);
+        foreach (int crunch in new[] { 28, 29, 64, 65 })
+            Expect($"crunch format {crunch}", new TextureSpec { Format = crunch }, false);
     }
 
     internal static void TestBundleReaderBlockInfoLayouts()
@@ -505,12 +575,54 @@ internal static class StreamableBundleTests
         {
             foreach (bool atEnd in new[] { false, true })
             {
-                BuiltBundle bundle = BuildBundle(entries, lz4Info: lz4, infoAtEnd: atEnd);
-                long[] found = Scan(bundle.Bytes);
-                long[] want = file.FlagPositions.Select(p => bundle.DataStart + bundle.EntryOffsets[0] + p).ToArray();
-                Assert(found.SequenceEqual(want), $"lz4={lz4} infoAtEnd={atEnd}: [{string.Join(",", found)}] != [{string.Join(",", want)}]");
+                // Flag 0x200 (padding after the block info) on, as EFT ships, and off: then the data starts right after the info.
+                foreach (bool padding in new[] { true, false })
+                {
+                    BuiltBundle bundle = BuildBundle(entries, lz4Info: lz4, infoAtEnd: atEnd, blockInfoPadding: padding);
+                    if (!padding && !atEnd)
+                        Assert(bundle.DataStart % 16 != 0, "precondition: without the flag the data start is unaligned");
+                    long[] found = Scan(bundle.Bytes);
+                    long[] want = file.FlagPositions.Select(p => bundle.DataStart + bundle.EntryOffsets[0] + p).ToArray();
+                    Assert(found.SequenceEqual(want), $"lz4={lz4} infoAtEnd={atEnd} padding={padding}: [{string.Join(",", found)}] != [{string.Join(",", want)}]");
+                    Assert(found.All(o => bundle.Bytes[o] == 0), $"lz4={lz4} infoAtEnd={atEnd} padding={padding}: every reported byte holds 0");
+                }
             }
         }
+    }
+
+    internal static void TestBundleReaderStoredTypeTreesAndScriptTypes()
+    {
+        var objects = new (int, TextureSpec?)[]
+        {
+            (1, null),
+            (0, new TextureSpec { Name = "a" }),
+            (2, null),
+            (0, new TextureSpec { Name = "bb" }),
+        };
+
+        BuiltSerialized withTrees = BuildSerializedFile(objects);
+        BuiltBundle control = BuildBundle(new[] { ("CAB-x", DirectorySerialized, withTrees.Bytes) });
+        Assert(Scan(control.Bytes).Length == 2, "control: both textures found");
+
+        // A file stored without type trees has no dependency lists either; it still parses (to nothing: no tree, no offsets),
+        // and a second file in the same bundle is unaffected.
+        BuiltSerialized withoutTrees = BuildSerializedFile(objects, hasTypeTree: false);
+        BuiltBundle mixed = BuildBundle(new[]
+        {
+            ("stripped.assets", DirectorySerialized, withoutTrees.Bytes),
+            ("full.assets", DirectorySerialized, withTrees.Bytes),
+        });
+        long[] found = Scan(mixed.Bytes);
+        long[] want = withTrees.FlagPositions.Select(p => mixed.DataStart + mixed.EntryOffsets[1] + p).ToArray();
+        Assert(found.SequenceEqual(want), $"stripped file yields nothing, the full one is found: [{string.Join(",", found)}] != [{string.Join(",", want)}]");
+        Assert(Scan(BuildBundle(new[] { ("CAB-x", DirectorySerialized, withoutTrees.Bytes) }).Bytes).Length == 0, "a file without type trees yields nothing and does not throw");
+
+        // A script-backed type that is not MonoBehaviour carries a script id hash as well.
+        BuiltSerialized scripted = BuildSerializedFile(objects, materialScriptIndex: 0);
+        BuiltBundle scriptedBundle = BuildBundle(new[] { ("CAB-x", DirectorySerialized, scripted.Bytes) });
+        long[] scriptedFound = Scan(scriptedBundle.Bytes);
+        Assert(scriptedFound.SequenceEqual(scripted.FlagPositions.Select(p => scriptedBundle.DataStart + scriptedBundle.EntryOffsets[0] + p)),
+            "script-backed type does not shift the rest of the type table");
     }
 
     internal static void TestBundleReaderRejectsWhatItCannotRead()
@@ -546,6 +658,16 @@ internal static class StreamableBundleTests
             corrupt[fileStart + 32 + i] = i == 7 ? (byte)0xFF : (byte)0;
         corrupt[fileStart + 32 + 5] = 0x7F;
         AssertThrows(() => Scan(corrupt), "data offset outside the serialized file");
+
+        // Layout facts the reader cannot work from are reported as such, not guessed.
+        AssertThrows<NotSupportedException>(() => Scan(BuildBundle(entries, extraFlags: 0x100).Bytes), "old web plugin header layout");
+        AssertThrows<InvalidDataException>(() => Scan(BuildBundle(entries, rawSizeSkew: 1).Bytes), "raw block with different compressed and uncompressed size");
+        AssertThrows<InvalidDataException>(() => Scan(BuildBundle(entries, blockSizeInflate: 4096).Bytes), "data blocks larger than the file");
+
+        // Values read from the file never wrap around the bounds checks.
+        AssertThrows<InvalidDataException>(() => Scan(BuildBundle(entries, corruptEntryOffset: long.MaxValue - 1).Bytes), "directory entry offset near long.MaxValue");
+        BuiltSerialized hugeStart = BuildSerializedFile(new (int, TextureSpec?)[] { (0, new TextureSpec()) }, corruptByteStart: long.MaxValue - 4);
+        AssertThrows<InvalidDataException>(() => Scan(BuildBundle(new[] { ("CAB-x", DirectorySerialized, hugeStart.Bytes) }).Bytes), "object byte start near long.MaxValue");
     }
 
     // -------------------------------------------------------------------------
@@ -614,6 +736,60 @@ internal static class StreamableBundleTests
         AssertThrows(() => stream.Write(whole, 0, 1), "write");
         AssertThrows(() => stream.SetLength(1), "set length");
     }
+
+    /// <summary>Records every set of the inner position, to prove the patch stream seeks its inner stream only when needed.</summary>
+    private sealed class PositionCountingStream : MemoryStream
+    {
+        internal PositionCountingStream(byte[] data)
+            : base(data)
+        {
+        }
+
+        internal int PositionSets { get; private set; }
+
+        public override long Position
+        {
+            get => base.Position;
+            set
+            {
+                PositionSets++;
+                base.Position = value;
+            }
+        }
+    }
+
+    internal static void TestFlagPatchStreamSeeksInnerStreamOnlyWhenNeeded()
+    {
+        var inner = new PositionCountingStream(new byte[64]);
+        using var stream = new FlagPatchStream(inner, new long[] { 9, 40 });
+        var buffer = new byte[8];
+
+        // Unity reads a bundle front to back in blocks: the inner file's read buffer must survive those reads.
+        for (int i = 0; i < 8; i++)
+            Assert(stream.Read(buffer, 0, 8) == 8, "sequential read");
+        Assert(inner.PositionSets == 0, $"sequential reads never reposition the inner stream (sets={inner.PositionSets})");
+
+        // A seek that does not move the logical position changes nothing either.
+        stream.Seek(0, SeekOrigin.Current);
+        Assert(stream.Read(buffer, 0, 8) == 0 && inner.PositionSets == 0, "re-seek to the same place is free");
+
+        // A real jump repositions exactly once, and the read after it is correct.
+        stream.Seek(8, SeekOrigin.Begin);
+        Assert(stream.Read(buffer, 0, 8) == 8 && buffer[1] == 1, "read after a jump sees the flag at 9");
+        Assert(inner.PositionSets == 1, $"one jump, one reposition (sets={inner.PositionSets})");
+        Assert(stream.Read(buffer, 0, 8) == 8 && inner.PositionSets == 1, "continuing after the jump is sequential again");
+
+        // Argument and range hardening.
+        AssertThrows<ArgumentNullException>(() => ReadOnce(stream, null!, 0, 1), "null buffer");
+        AssertThrows<ArgumentOutOfRangeException>(() => ReadOnce(stream, buffer, 4, 8), "count beyond the buffer");
+        AssertThrows<ArgumentOutOfRangeException>(() => ReadOnce(stream, buffer, -1, 1), "negative offset");
+        AssertThrows<ArgumentException>(() => stream.Seek(0, (SeekOrigin)7), "unknown seek origin");
+        stream.Seek(long.MaxValue, SeekOrigin.Begin);
+        AssertThrows<IOException>(() => stream.Seek(1, SeekOrigin.Current), "seek past the supported range");
+        Assert(stream.Position == long.MaxValue, "a failed seek leaves the position alone");
+    }
+
+    private static int ReadOnce(Stream stream, byte[] buffer, int offset, int count) => stream.Read(buffer, offset, count);
 
     // -------------------------------------------------------------------------
     // Index
@@ -684,7 +860,7 @@ internal static class StreamableBundleTests
             index.Set("assets/content/weapons/sub/b.bundle", infoB.Length, infoB.LastWriteTimeUtc.Ticks, Array.Empty<long>());
             index.Save(cache);
             index.Save(cache);
-            Assert(!File.Exists(cache + ".tmp"), "no temporary file is left behind");
+            Assert(!Directory.GetFiles(Path.GetDirectoryName(cache)!, "*.tmp").Any(), "no temporary file is left behind");
             string[] saved = File.ReadAllLines(cache);
             Assert(saved.Length == 2 && string.CompareOrdinal(saved[0], saved[1]) < 0, "lines are sorted");
 
@@ -794,6 +970,202 @@ internal static class StreamableBundleTests
         }
     }
 
+    internal static void TestIndexKeyAndLookupRejectUnusablePaths()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ef-streamable-keys-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string items = Path.Combine(root, "assets", "content", "items");
+            Directory.CreateDirectory(items);
+            string a = Path.Combine(items, "A.bundle");
+            File.WriteAllBytes(a, new byte[10]);
+            var folders = new[] { "assets/content/items" };
+            var index = new StreamableBundleIndex(root, folders);
+
+            // The game hands LoadFromFileAsync any string: none of these may throw, they are simply not ours.
+            foreach (string bad in new[] { "", " ", "\t", "bad\0name.bundle", "http://host/assets/content/items/a.bundle", "file:///assets/content/items/a.bundle" })
+            {
+                Assert(index.Key(bad) == null, $"unusable path has no key: '{bad.Replace("\0", "\\0")}'");
+                Assert(index.FindOffsets(bad) == null, $"unusable path has no offsets: '{bad.Replace("\0", "\\0")}'");
+            }
+
+            // A source root spelled with a trailing separator keys the same way.
+            var slashed = new StreamableBundleIndex(root + Path.DirectorySeparatorChar, new[] { "assets/content/items/" });
+            Assert(slashed.Key(a) == "assets/content/items/a.bundle", "trailing separators do not change the key: " + slashed.Key(a));
+
+            // An entry whose bundle was removed behaves as not indexed instead of throwing.
+            index.Set("assets/content/items/a.bundle", 10, File.GetLastWriteTimeUtc(a).Ticks, new long[] { 3 });
+            Assert(index.FindOffsets(a) != null, "control: present bundle is found");
+            File.Delete(a);
+            Assert(index.FindOffsets(a) == null, "a removed bundle has no offsets");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, true);
+            }
+            catch
+            {
+                // Best-effort cleanup of the temp tree.
+            }
+        }
+    }
+
+    internal static void TestIndexScanToleratesVanishedFiles()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ef-streamable-vanish-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string items = Path.Combine(root, "assets", "content", "items");
+            Directory.CreateDirectory(items);
+            var paths = new List<string>();
+            for (int i = 0; i < 6; i++)
+            {
+                string path = Path.Combine(items, $"v{i}.bundle");
+                File.WriteAllBytes(path, new byte[10 + i]);
+                paths.Add(path);
+            }
+
+            var index = new StreamableBundleIndex(root, new[] { "assets/content/items" });
+            File.Delete(paths[2]);
+
+            Assert(index.FindPending(paths).Count == 5, "a vanished bundle is not pending");
+            int scanned = index.IndexFiles(paths, CancellationToken.None, 2, _ => new long[] { 1 }, null, out int failed);
+            Assert(scanned == 5 && failed == 0, $"the other bundles are still scanned (scanned={scanned}, failed={failed})");
+            Assert(index.FindOffsets(paths[2]) == null && index.FindOffsets(paths[3])!.Length == 1, "only the vanished bundle stays unindexed");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, true);
+            }
+            catch
+            {
+                // Best-effort cleanup of the temp tree.
+            }
+        }
+    }
+
+    internal static void TestIndexSynchronizeNeverReplacesAValidCacheWithLess()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ef-streamable-sync-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string items = Path.Combine(root, "assets", "content", "items");
+            Directory.CreateDirectory(items);
+            string a = Path.Combine(items, "a.bundle");
+            string b = Path.Combine(items, "b.bundle");
+            File.WriteAllBytes(a, new byte[100]);
+            File.WriteAllBytes(b, new byte[200]);
+            string cache = Path.Combine(root, "cache", "index.txt");
+            var folders = new[] { "assets/content/items" };
+            long[] Finder(string path) => new long[] { 5 };
+
+            StreamableBundleIndex.SyncStats first = new StreamableBundleIndex(root, folders).Synchronize(cache, CancellationToken.None, 2, Finder, null, null);
+            Assert(first.Files == 2 && first.Scanned == 2 && first.FromCache == 0 && first.Pruned == 0, "first run scans everything");
+            byte[] saved = File.ReadAllBytes(cache);
+            Assert(File.ReadAllLines(cache).Length == 2, "both bundles are saved");
+
+            // Nothing changed: nothing scanned, cache untouched.
+            StreamableBundleIndex.SyncStats second = new StreamableBundleIndex(root, folders).Synchronize(cache, CancellationToken.None, 2, Finder, null, null);
+            Assert(second.FromCache == 2 && second.Scanned == 0 && second.Pending == 0 && second.Pruned == 0, "second run is a no-op");
+            Assert(File.ReadAllBytes(cache).SequenceEqual(saved), "unchanged index is not rewritten differently");
+
+            // A listing that finds no bundle at all (folders missing) must not prune the cache away.
+            StreamableBundleIndex.SyncStats missing = new StreamableBundleIndex(root, new[] { "assets/content/gone" }).Synchronize(cache, CancellationToken.None, 2, Finder, null, null);
+            Assert(missing.Files == 0 && missing.Pruned == 0, "an empty listing prunes nothing");
+            Assert(File.ReadAllBytes(cache).SequenceEqual(saved), "an empty listing leaves the cache alone");
+
+            // A cache that cannot be read fails the run before anything is written.
+            using (new FileStream(cache, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                AssertThrows<IOException>(() => new StreamableBundleIndex(root, folders).Synchronize(cache, CancellationToken.None, 2, Finder, null, null), "locked cache fails the load");
+            }
+
+            Assert(File.ReadAllBytes(cache).SequenceEqual(saved), "a failed load never rewrites the cache");
+
+            // A deleted bundle's entry is dropped and the drop is persisted.
+            File.Delete(b);
+            StreamableBundleIndex.SyncStats pruned = new StreamableBundleIndex(root, folders).Synchronize(cache, CancellationToken.None, 2, Finder, null, null);
+            Assert(pruned.Files == 1 && pruned.Pruned == 1 && pruned.Scanned == 0, "stale entry is pruned");
+            string[] lines = File.ReadAllLines(cache);
+            Assert(lines.Length == 1 && lines[0].StartsWith("assets/content/items/a.bundle|", StringComparison.Ordinal), "stale key is no longer persisted");
+            Assert(!Directory.GetFiles(Path.GetDirectoryName(cache)!, "*.tmp").Any(), "no temporary file is left behind");
+
+            // A scan that fails part-way keeps what it finished, then reports the failure.
+            string root2 = Path.Combine(root, "second");
+            string items2 = Path.Combine(root2, "assets", "content", "items");
+            Directory.CreateDirectory(items2);
+            for (int i = 0; i < 4; i++)
+                File.WriteAllBytes(Path.Combine(items2, $"p{i}.bundle"), new byte[10 + i]);
+            string cache2 = Path.Combine(root2, "cache", "index.txt");
+            AssertThrows<AggregateException>(() => new StreamableBundleIndex(root2, folders).Synchronize(cache2, CancellationToken.None, 1, Finder, null,
+                (done, total) =>
+                {
+                    if (done == 2)
+                        throw new InvalidOperationException("progress fault");
+                }), "a faulting scan reports the failure");
+            var reloaded = new StreamableBundleIndex(root2, folders);
+            Assert(File.Exists(cache2) && reloaded.Load(cache2) >= 2, "the finished part of a failed scan is saved");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, true);
+            }
+            catch
+            {
+                // Best-effort cleanup of the temp tree.
+            }
+        }
+    }
+
+    internal static void TestIndexSaveLeavesNoTemporaryFile()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "ef-streamable-save-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(root);
+            var index = new StreamableBundleIndex(root, new[] { "assets/content/items" });
+            index.Set("assets/content/items/a.bundle", 1, 2, new long[] { 3 });
+
+            // A swap that fails (the target is a directory) must not leave its uniquely named temporary file behind.
+            string blocked = Path.Combine(root, "blocked.txt");
+            Directory.CreateDirectory(blocked);
+            AssertThrows(() => index.Save(blocked), "save onto a directory fails");
+            Assert(!Directory.GetFiles(root, "*.tmp").Any(), "a failed save cleans up its temporary file");
+
+            // Successive saves use distinct temporary names and leave only the index.
+            string target = Path.Combine(root, "index.txt");
+            index.Save(target);
+            index.Save(target);
+            Assert(File.ReadAllLines(target).Length == 1 && !Directory.GetFiles(root, "*.tmp").Any(), "repeated saves leave only the index");
+
+            // Temporaries a killed process left behind are removed once stale; a fresh one (another instance mid-save) is kept.
+            string stale = target + ".dead.tmp";
+            string fresh = target + ".live.tmp";
+            File.WriteAllText(stale, "x");
+            File.WriteAllText(fresh, "x");
+            File.SetLastWriteTimeUtc(stale, DateTime.UtcNow - TimeSpan.FromHours(1));
+            index.Save(target);
+            Assert(!File.Exists(stale) && File.Exists(fresh), "save removes only stale temporaries");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, true);
+            }
+            catch
+            {
+                // Best-effort cleanup of the temp tree.
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Live bundles
     // -------------------------------------------------------------------------
@@ -813,23 +1185,43 @@ internal static class StreamableBundleTests
         return @"C:\Games\SPT";
     }
 
+    /// <summary>An evenly spread sample of <paramref name="count"/> bundles from a sorted listing of <paramref name="folder"/>.</summary>
+    private static List<string> Sample(string folder, int count)
+    {
+        List<string> all = Directory.EnumerateFiles(folder, "*.bundle", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal).ToList();
+        int step = Math.Max(1, all.Count / count);
+        return all.Where((_, i) => i % step == 0).Take(count).ToList();
+    }
+
     internal static void TestLiveItemBundlesReportOnlyZeroFlagBytes()
     {
-        string folder = Path.Combine(ResolveSptPath(), "EscapeFromTarkov_Data", "StreamingAssets", "Windows", "assets", "content", "items");
-        if (!Directory.Exists(folder))
+        string streaming = Path.Combine(ResolveSptPath(), "EscapeFromTarkov_Data", "StreamingAssets", "Windows", "assets", "content");
+        string items = Path.Combine(streaming, "items");
+        string weapons = Path.Combine(streaming, "weapons");
+        if (!Directory.Exists(items))
         {
             Console.WriteLine("       (skipped: no item bundles under SptRoot)");
             return;
         }
 
-        List<string> bundles = Directory.EnumerateFiles(folder, "*.bundle", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal).Take(300).ToList();
+        // A spread sample of both patched folders (items and weapons), kept short: the whole-file patched read only runs
+        // for small bundles, larger ones are checked at their flag offsets.
+        var bundles = new List<string>(Sample(items, 120));
+        int itemCount = bundles.Count;
+        if (Directory.Exists(weapons))
+            bundles.AddRange(Sample(weapons, 80));
+
         int withOffsets = 0;
-        foreach (string path in bundles)
+        int weaponsWithOffsets = 0;
+        for (int b = 0; b < bundles.Count; b++)
         {
+            string path = bundles[b];
             long[] offsets = StreamableBundleIndex.ScanBundle(path);
             if (offsets.Length == 0)
                 continue;
             withOffsets++;
+            if (b >= itemCount)
+                weaponsWithOffsets++;
 
             Assert(offsets.SequenceEqual(offsets.OrderBy(o => o)), $"{Path.GetFileName(path)}: offsets ascending");
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -842,21 +1234,45 @@ internal static class StreamableBundleTests
 
             // The patch stream turns exactly those bytes into 1 and nothing else.
             using var patched = FlagPatchStream.Open(path, offsets);
-            var all = new byte[stream.Length];
-            int total = 0;
-            while (total < all.Length)
+            if (stream.Length <= 8 * 1024 * 1024)
             {
-                int read = patched.Read(all, total, all.Length - total);
-                if (read <= 0)
-                    break;
-                total += read;
-            }
+                var all = new byte[stream.Length];
+                int total = 0;
+                while (total < all.Length)
+                {
+                    int read = patched.Read(all, total, all.Length - total);
+                    if (read <= 0)
+                        break;
+                    total += read;
+                }
 
-            Assert(total == all.Length, "patched stream reads the whole file");
-            Assert(offsets.All(o => all[o] == 1), "patched stream returns 1 at each offset");
+                Assert(total == all.Length, "patched stream reads the whole file");
+                Assert(offsets.All(o => all[o] == 1), "patched stream returns 1 at each offset");
+
+                stream.Position = 0;
+                var native = new byte[all.Length];
+                int nativeTotal = 0;
+                while (nativeTotal < native.Length)
+                    nativeTotal += stream.Read(native, nativeTotal, native.Length - nativeTotal);
+                var flagSet = new HashSet<long>(offsets);
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (!flagSet.Contains(i) && all[i] != native[i])
+                        Assert(false, $"{Path.GetFileName(path)}: byte {i} differs outside the flag offsets");
+                }
+            }
+            else
+            {
+                var one = new byte[1];
+                foreach (long offset in offsets)
+                {
+                    patched.Seek(offset, SeekOrigin.Begin);
+                    Assert(patched.Read(one, 0, 1) == 1 && one[0] == 1, $"{Path.GetFileName(path)}: patched stream returns 1 at {offset}");
+                }
+            }
         }
 
-        Console.WriteLine($"       ({bundles.Count} item bundles scanned, {withOffsets} with eligible textures)");
-        Assert(bundles.Count == 0 || withOffsets > 0, "at least one real item bundle has eligible textures");
+        Console.WriteLine($"       ({bundles.Count} bundles scanned: {itemCount} items, {bundles.Count - itemCount} weapons; {withOffsets} with eligible textures, {weaponsWithOffsets} of them weapons)");
+        Assert(withOffsets > 0, "at least one real bundle has eligible textures");
     }
 }

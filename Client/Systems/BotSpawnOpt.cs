@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
+using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using EFT;
@@ -21,7 +22,8 @@ namespace EngineFixes.Systems;
 /// <item><description><b>Scoped spawn zone lookup</b> (<see cref="Settings.SkipRedundantLoadingWork"/>): while
 /// <c>SpawnPointsCollection.CreateFromScene</c> runs <c>FixSpawns</c>, the single whole-map
 /// <c>FindUnityObjectsOfType&lt;BotZone&gt;</c> inside <c>SpawnPointMarker.Create(params, GameObject)</c> reuses the zone array
-/// that <c>CreateFromScene</c> just discovered, as long as every zone in it is still live.</description></item>
+/// that <c>CreateFromScene</c> just discovered, as long as every zone in it is still live. Yields (installs nothing of this
+/// part) when The Bot Loading Freeze Fix, which replaces the same call, is loaded.</description></item>
 /// <item><description><b>Non-collecting diagnostic memory measurement</b> (<see cref="Settings.SkipRedundantLoadingWork"/>): the
 /// two <c>GetTotalAllocatedMemoryGB</c> calls in <c>InGameMemoryManagement.Collect(5)</c> (which force a full collection to
 /// read the heap size) become <c>GC.GetTotalMemory(false)</c> while a raid loads. EFT's units (MiB) are kept.</description></item>
@@ -35,6 +37,9 @@ namespace EngineFixes.Systems;
 /// </summary>
 internal static class BotSpawnOpt
 {
+    /// <summary>BepInEx GUID (and Harmony id) of The Bot Loading Freeze Fix 1.1.0, whose spawn zone reuse overlaps the scoped zone lookup.</summary>
+    internal const string BotLoadingFreezeFixGuid = "ffloridamann.botloadingfreezefix";
+
     private const string DebugDataFileName = "DebugBotData.txt";
 
     private sealed class ReconciliationWindow
@@ -80,7 +85,7 @@ internal static class BotSpawnOpt
     private static ZoneScope? _scope;
 
     // Whether each IL manipulator found its exact expected call site (they run inside harmony.Patch).
-    private static bool _markerMatched;
+    private static volatile bool _markerMatched;
     private static bool _memoryMatched;
     private static bool _delayMatched;
 
@@ -99,7 +104,7 @@ internal static class BotSpawnOpt
     private static volatile bool _delayOn;
     private static volatile bool _debugCacheOn;
 
-    private static DebugBotDataFile _debugFile;
+    private static volatile DebugBotDataFile _debugFile;
 
     // -------------------------------------------------------------------------
     // Lifecycle
@@ -112,7 +117,7 @@ internal static class BotSpawnOpt
         _initialized = true;
         _log = log;
 
-        _zonesPatched = TryInstall(nameof(InstallSpawnZones), InstallSpawnZones, harmony) && _markerMatched;
+        _zonesPatched = !YieldsSpawnZones() && TryInstall(nameof(InstallSpawnZones), InstallSpawnZones, harmony) && _markerMatched;
         _memoryPatched = TryInstall(nameof(InstallMemoryMeasurement), InstallMemoryMeasurement, harmony) && _memoryMatched;
         _delayPatched = TryInstall(nameof(InstallProfileDelay), InstallProfileDelay, harmony) && _delayMatched;
         _debugCachePatched = TryInstall(nameof(InstallDebugDataCache), InstallDebugDataCache, harmony);
@@ -160,7 +165,7 @@ internal static class BotSpawnOpt
     private static bool FeatureOn(ConfigEntry<bool> toggle)
         => RuntimeGate.IsGlobalFeatureOn(Settings.EnableLoadingAndSpawnOpt, toggle);
 
-    private static bool ZonesActive() => _zonesOn && LoadingScope.IsLoading && RuntimeGate.IsMainThread;
+    private static bool ZonesActive() => _zonesOn && _markerMatched && LoadingScope.IsLoading && RuntimeGate.IsMainThread;
 
     private static bool TryInstall(string what, Action<Harmony> install, Harmony harmony)
     {
@@ -174,6 +179,23 @@ internal static class BotSpawnOpt
             _log?.LogWarning($"[BotSpawnOpt] {what} unavailable, vanilla behavior kept: {ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// The Bot Loading Freeze Fix 1.1.0 replaces the same <c>FindUnityObjectsOfType&lt;BotZone&gt;</c> in
+    /// <c>SpawnPointMarker.Create</c> (Harmony transpiler) and scopes it over <c>SpawnPointsCollection.FixSpawns</c>, so two
+    /// owners of that one call site cannot both work. Its zone reuse is equivalent to this part, so the scoped zone lookup yields
+    /// to it and none of its patches are installed; the other parts do not overlap and stay. The plugin soft-depends on it so
+    /// it has already loaded here.
+    /// </summary>
+    private static bool YieldsSpawnZones()
+    {
+        if (!Chainloader.PluginInfos.ContainsKey(BotLoadingFreezeFixGuid))
+            return false;
+
+        if (Settings.DetailedPatchLogging.Value)
+            _log?.LogInfo($"[BotSpawnOpt] Scoped spawn zone lookup left to {BotLoadingFreezeFixGuid}, which already replaces the same call.");
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -200,19 +222,32 @@ internal static class BotSpawnOpt
         if (fix.GetParameters()[2].Name != "zones")
             throw new MissingMethodException("SpawnPointsCollection.FixSpawns zone array parameter 'zones'");
 
-        harmony.Patch(
-            create,
-            prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPrefix)) { priority = Priority.Last },
-            postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPostfix)) { priority = Priority.First },
-            finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionFinalizer)) { priority = Priority.First });
-        harmony.Patch(
-            fix,
-            prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPrefix)) { priority = Priority.Last },
-            postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPostfix)) { priority = Priority.First },
-            finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsFinalizer)) { priority = Priority.First });
-        harmony.Patch(
-            markerCreate,
-            ilmanipulator: new HarmonyMethod(typeof(BotSpawnOpt), nameof(MarkerCreateManipulator)) { priority = Priority.Normal });
+        // The marker rewrite goes first: when its call site is not matched nothing else of this part is installed.
+        if (!ManipulatorInstaller.Patch(harmony, markerCreate, typeof(BotSpawnOpt), nameof(MarkerCreateManipulator), () => _markerMatched))
+            throw new MissingMethodException("SpawnPointMarker.Create: expected exactly one BotZone discovery call");
+
+        try
+        {
+            harmony.Patch(
+                create,
+                prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPrefix)) { priority = Priority.Last },
+                postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPostfix)) { priority = Priority.First },
+                finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionFinalizer)) { priority = Priority.First });
+            harmony.Patch(
+                fix,
+                prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPrefix)) { priority = Priority.Last },
+                postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPostfix)) { priority = Priority.First },
+                finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsFinalizer)) { priority = Priority.First });
+        }
+        catch
+        {
+            // No half-installed part: only this part patches these three methods under this Harmony id.
+            _markerMatched = false;
+            harmony.Unpatch(markerCreate, HarmonyPatchType.All, harmony.Id);
+            harmony.Unpatch(create, HarmonyPatchType.All, harmony.Id);
+            harmony.Unpatch(fix, HarmonyPatchType.All, harmony.Id);
+            throw;
+        }
     }
 
     private static void InstallMemoryMeasurement(Harmony harmony)
@@ -223,9 +258,7 @@ internal static class BotSpawnOpt
                 new[] { typeof(int), typeof(GCCollectionMode), typeof(bool), typeof(bool), typeof(bool) })
             ?? throw new MissingMethodException("InGameMemoryManagement.Collect(int, GCCollectionMode, bool, bool, bool)");
 
-        harmony.Patch(
-            collect,
-            ilmanipulator: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectManipulator)) { priority = Priority.Normal });
+        ManipulatorInstaller.Patch(harmony, collect, typeof(BotSpawnOpt), nameof(CollectManipulator), () => _memoryMatched);
     }
 
     private static void InstallProfileDelay(Harmony harmony)
@@ -245,9 +278,7 @@ internal static class BotSpawnOpt
         if (moveNext.IsStatic || moveNext.ReturnType != typeof(void) || moveNext.GetParameters().Length != 0)
             throw new MissingMethodException("BotProfileClient.LoadBots MoveNext shape changed");
 
-        harmony.Patch(
-            moveNext,
-            ilmanipulator: new HarmonyMethod(typeof(BotSpawnOpt), nameof(ProfileDelayManipulator)) { priority = Priority.Normal });
+        ManipulatorInstaller.Patch(harmony, moveNext, typeof(BotSpawnOpt), nameof(ProfileDelayManipulator), () => _delayMatched);
     }
 
     private static void InstallDebugDataCache(Harmony harmony)

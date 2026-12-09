@@ -14,112 +14,13 @@ using MonoMod.Cil;
 
 namespace EngineFixes.Tests;
 
-/// <summary>Offline tests for the raid job scheduler cap, the audio reader batch mapping and the bot spawn wait decisions.</summary>
+/// <summary>Offline tests for the audio reader batch mapping and the bot spawn wait decisions.</summary>
 internal static class BotAndAudioTests
 {
     private static void Check(bool cond, string message)
     {
         if (!cond)
             throw new Exception("ASSERT FAILED: " + message);
-    }
-
-    internal static void TestJobBudgetTicks()
-    {
-        // 1 ms budget -> FrameTicks of 2 ms (EFT's loop budget is half of FrameTicks).
-        Check(JobBudgetMath.TicksForBudget(1.0f) == 20_000L, "1.0 ms must map to 20000 ticks");
-        Check(JobBudgetMath.TicksForBudget(4.0f) == 80_000L, "4.0 ms must map to 80000 ticks");
-
-        // 0 is vanilla; so are negative and NaN.
-        Check(JobBudgetMath.TicksForBudget(0f) == 0L, "0 is the vanilla sentinel");
-        Check(JobBudgetMath.TicksForBudget(-1f) == 0L, "negative is vanilla");
-        Check(JobBudgetMath.TicksForBudget(float.NaN) == 0L, "NaN is vanilla");
-
-        // Anything between 0 and 0.25 ms is raised to 0.25 ms.
-        long floor = JobBudgetMath.TicksForBudget(JobBudgetMath.MinBudgetMs);
-        Check(floor == 5_000L, "0.25 ms must map to 5000 ticks");
-        Check(JobBudgetMath.TicksForBudget(0.01f) == floor, "0.01 ms is raised to the 0.25 ms floor");
-        Check(JobBudgetMath.TicksForBudget(0.2499f) == floor, "just below the floor is raised to it");
-        Check(JobBudgetMath.TicksForBudget(0.2501f) > floor, "just above the floor is kept");
-    }
-
-    internal static void TestJobBudgetCapLifecycle()
-    {
-        const long native = 80_000L; // 8 ms: EFT at a 120 FPS game limit
-        const long cap = 20_000L;
-        var state = new JobBudgetState();
-
-        // First application writes the cap and remembers the native value.
-        Check(state.Step(true, cap, native, out long write) && write == cap, "first frame writes the cap");
-        Check(state.Active && state.Native == native && state.Applied == cap, "state remembers native and applied values");
-
-        // Level-triggered: while the cap is live nothing is written again.
-        Check(!state.Step(true, cap, cap, out _), "no write while the cap is already live");
-
-        // EFT rewrote FrameTicks (frame limit change): adopt it as the new native value and re-cap.
-        const long newNative = 160_000L;
-        Check(state.Step(true, cap, newNative, out write) && write == cap, "a value EFT wrote over the cap is capped again");
-        Check(state.Native == newNative, "the value EFT wrote becomes the new native value");
-
-        // Release writes the adopted native value back while the cap is still the live value.
-        Check(state.Release(cap, out write) && write == newNative, "release restores the adopted native value");
-        Check(!state.Active, "release ends the cap");
-        Check(!state.Release(cap, out _), "a second release writes nothing");
-    }
-
-    internal static void TestJobBudgetNeverRaises()
-    {
-        const long cap = 20_000L;
-
-        // Native already at or below the cap: the scheduler is left alone.
-        var low = new JobBudgetState();
-        Check(!low.Step(true, cap, 15_000L, out _) && !low.Active, "native below the cap is never raised");
-        var equal = new JobBudgetState();
-        Check(!equal.Step(true, cap, cap, out _) && !equal.Active, "native equal to the cap is left alone");
-
-        // EFT writes a value below the cap while capped: adopt it, do not clobber it with the cap or restore over it.
-        var state = new JobBudgetState();
-        state.Step(true, cap, 80_000L, out _);
-        Check(!state.Step(true, cap, 10_000L, out _), "a lower value written by EFT is not overwritten");
-        Check(!state.Active && state.Native == 10_000L, "the lower value becomes native and the cap ends");
-
-        // Raising the cap to or above native restores native instead of writing a higher cap.
-        var raised = new JobBudgetState();
-        raised.Step(true, cap, 80_000L, out _);
-        Check(raised.Step(true, 100_000L, cap, out long write) && write == 80_000L, "a cap above native restores native");
-        Check(!raised.Active, "a cap above native is not applied");
-    }
-
-    internal static void TestJobBudgetRestoreRules()
-    {
-        const long native = 80_000L;
-        const long cap = 20_000L;
-
-        // Turning the wish off (switch, kill switch, raid end) restores native.
-        var off = new JobBudgetState();
-        off.Step(true, cap, native, out _);
-        Check(off.Step(false, cap, cap, out long write) && write == native, "wanted=false restores native");
-        Check(!off.Active, "restored state is inactive");
-
-        // A zero cap is the vanilla sentinel and restores too.
-        var vanilla = new JobBudgetState();
-        vanilla.Step(true, cap, native, out _);
-        Check(vanilla.Step(true, 0L, cap, out write) && write == native, "cap 0 restores native");
-
-        // Something else replaced the cap since: leave its value alone.
-        var replaced = new JobBudgetState();
-        replaced.Step(true, cap, native, out _);
-        Check(!replaced.Release(50_000L, out _), "a foreign value is not overwritten on release");
-        Check(!replaced.Active, "release still ends the cap");
-
-        // A vanished scheduler forgets the cap without a write.
-        var gone = new JobBudgetState();
-        gone.Step(true, cap, native, out _);
-        gone.Forget();
-        Check(!gone.Active && !gone.Release(cap, out _), "forgotten cap writes nothing");
-
-        // Idle state never writes.
-        var idle = new JobBudgetState();
-        Check(!idle.Step(false, cap, native, out _), "inactive and unwanted writes nothing");
     }
 
     internal static void TestAudioBatchSizeMapping()
@@ -163,6 +64,44 @@ internal static class BotAndAudioTests
         Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Present, active: true), "a present file loads");
         Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Unknown, active: true), "an unprobed file loads");
         Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Unknown, active: false), "an unprobed file loads while inactive");
+    }
+
+    internal static void TestClipLayoutCheck()
+    {
+        // Clips with preloadAudioData on and off, both options agreeing with the native bytes: trusted after enough varied samples.
+        var check = new ClipLayoutCheck();
+        for (int i = 0; i < ClipLayoutCheck.SamplesRequired - 1; i++)
+        {
+            ClipLayoutState state = check.Sample(0, (byte)(i % 2), managedBackground: false, managedPreload: i % 2 == 1);
+            Check(state == ClipLayoutState.Pending, "not trusted before the required sample count");
+        }
+
+        Check(check.Sample(0, 1, managedBackground: false, managedPreload: true) == ClipLayoutState.Verified, "trusted after the required varied samples");
+        Check(check.Sample(7, 7, managedBackground: false, managedPreload: false) == ClipLayoutState.Verified, "a verified layout stays verified");
+
+        // A layout that only ever reads zeros agrees with every clip that has the options off: never enough.
+        var zeros = new ClipLayoutCheck();
+        for (int i = 0; i < ClipLayoutCheck.SamplesRequired * 4; i++)
+            Check(zeros.Sample(0, 0, managedBackground: false, managedPreload: false) == ClipLayoutState.Pending, "uniform samples must never verify");
+        var ones = new ClipLayoutCheck();
+        for (int i = 0; i < ClipLayoutCheck.SamplesRequired * 4; i++)
+            Check(ones.Sample(1, 1, managedBackground: true, managedPreload: true) == ClipLayoutState.Pending, "samples without an unpreloaded clip must never verify");
+
+        // Any contradiction between the native bytes and the managed getters ends the check, whatever came before.
+        var late = new ClipLayoutCheck();
+        for (int i = 0; i < ClipLayoutCheck.SamplesRequired - 1; i++)
+            late.Sample(0, (byte)(i % 2), false, i % 2 == 1);
+        Check(late.Sample(0, 1, managedBackground: false, managedPreload: false) == ClipLayoutState.Mismatch, "a preload byte that disagrees with the getter is a mismatch");
+        Check(late.Sample(0, 1, managedBackground: false, managedPreload: true) == ClipLayoutState.Mismatch, "a mismatch is final");
+        Check(new ClipLayoutCheck().Sample(1, 0, managedBackground: false, managedPreload: false) == ClipLayoutState.Mismatch, "a loadInBackground byte that disagrees is a mismatch");
+
+        // The flag bytes are booleans: anything else is not the layout the offsets were verified against.
+        Check(new ClipLayoutCheck().Sample(2, 0, managedBackground: true, managedPreload: false) == ClipLayoutState.Mismatch, "a non-boolean loadInBackground byte is a mismatch");
+        Check(new ClipLayoutCheck().Sample(0, 0x80, managedBackground: false, managedPreload: true) == ClipLayoutState.Mismatch, "a non-boolean preload byte is a mismatch");
+
+        // Reset forgets the samples (a new session on a different build starts from nothing).
+        late.Reset();
+        Check(late.Sample(0, 1, managedBackground: false, managedPreload: true) == ClipLayoutState.Pending, "reset starts the check over");
     }
 
     private static int CountYields(int iterations, int batchSize)
@@ -218,6 +157,54 @@ internal static class BotAndAudioTests
         int result = 0;
         using var context = new ILContext(method);
         context.Invoke(il => result = manipulator(il));
+        return result;
+    }
+
+    /// <summary>The target opcode of every catch handler's trailing leave; asserts that each handler still ends in a leave to an instruction outside it.</summary>
+    private static List<string> CatchLeaves(MethodDefinition method)
+    {
+        var body = method.Body.Instructions;
+        var shapes = new List<string>();
+        foreach (ExceptionHandler handler in method.Body.ExceptionHandlers)
+        {
+            Check(handler.TryStart != null && handler.TryEnd != null && handler.HandlerStart != null && handler.HandlerEnd != null,
+                "every exception region boundary must stay inside the method");
+            if (handler.HandlerType != ExceptionHandlerType.Catch)
+                continue;
+
+            int start = body.IndexOf(handler.HandlerStart);
+            int end = body.IndexOf(handler.HandlerEnd);
+            Check(start >= 0 && end > start, "a catch handler must span instructions of the method");
+            Instruction last = body[end - 1];
+            Check(last.OpCode == OpCodes.Leave || last.OpCode == OpCodes.Leave_S, "a catch handler must end in a leave");
+            Instruction target = (Instruction)last.Operand;
+            int targetIndex = body.IndexOf(target);
+            Check(targetIndex >= 0 && (targetIndex < start || targetIndex >= end), "the catch leave must target an instruction outside the handler");
+            shapes.Add(target.OpCode.Code.ToString());
+        }
+
+        return shapes;
+    }
+
+    /// <summary>Applies a manipulator to an async MoveNext and asserts its catch-leave shapes are unchanged and the inserted hook sits inside the try region.</summary>
+    private static int ApplyKeepingCatchLeave(MethodDefinition method, Func<ILContext, int> manipulator, string hookName)
+    {
+        List<string> before = CatchLeaves(method);
+        Check(before.Count > 0, "an async state machine must have a catch handler to protect");
+
+        int result = Apply(method, manipulator);
+
+        Check(before.SequenceEqual(CatchLeaves(method)), "the catch block's leave and its target must be unchanged by the manipulator");
+        if (result > 0)
+        {
+            var body = method.Body.Instructions;
+            int hook = body.ToList().FindIndex(i => i.Operand is MethodReference mr && mr.Name == hookName);
+            Check(hook >= 0, "the inserted hook call must be present");
+            Check(method.Body.ExceptionHandlers.Any(h => h.HandlerType == ExceptionHandlerType.Catch
+                    && hook >= body.IndexOf(h.TryStart) && hook < body.IndexOf(h.TryEnd)),
+                "the hook call must stay inside the try region guarded by the catch");
+        }
+
         return result;
     }
 
@@ -312,14 +299,25 @@ internal static class BotAndAudioTests
         Check(CountCalls(generic, nameof(SampleHookStrings)) == 1 && CountCalls(generic, nameof(SampleGenericProbe)) == 1,
             "the int instantiation must remain");
 
-        // Task.Delay(500): hook inserted once, only for the exact single call fed by 500.
+        // Task.Delay(500): hook inserted once, only for the exact single call fed by 500, and the catch block's trailing
+        // `leave` (the shape HarmonyX's transpiler writer corrupts) survives with its try region and target intact.
         MethodDefinition delay500 = SampleMoveNext(self, nameof(SampleDelay500));
-        Check(Apply(delay500, il => BotAudioIlPatcher.InsertHookBeforeDelay(il, 500, delayHook)) == 1, "one delay hook inserted");
+        Check(ApplyKeepingCatchLeave(delay500, il => BotAudioIlPatcher.InsertHookBeforeDelay(il, 500, delayHook), nameof(SampleHookDelay)) == 1, "one delay hook inserted");
         Check(CountCalls(delay500, nameof(SampleHookDelay)) == 1, "the hook call must be present");
         Check(Apply(SampleMoveNext(self, nameof(SampleDelay100)), il => BotAudioIlPatcher.InsertHookBeforeDelay(il, 500, delayHook)) == 0,
             "a different delay must fail closed");
         Check(Apply(SampleMoveNext(self, nameof(SampleTwoDelays)), il => BotAudioIlPatcher.InsertHookBeforeDelay(il, 500, delayHook)) == 0,
             "two delays must fail closed");
+
+        // The Delay reference must be a plain call: the same constant feeding a Task.Delay reached any other way is left alone.
+        using (AssemblyDefinition other = AssemblyDefinition.ReadAssembly(typeof(BotAndAudioTests).Assembly.Location))
+        {
+            MethodDefinition indirect = SampleMoveNext(other, nameof(SampleDelay500));
+            Instruction delayCall = indirect.Body.Instructions.Single(i => i.Operand is MethodReference mr && mr.Name == "Delay");
+            delayCall.OpCode = OpCodes.Callvirt;
+            Check(Apply(indirect, il => BotAudioIlPatcher.InsertHookBeforeDelay(il, 500, delayHook)) == 0, "a Delay reference that is not a call must fail closed");
+            Check(CountCalls(indirect, nameof(SampleHookDelay)) == 0, "a failed match must not insert the hook");
+        }
 
         string managed = Path.Combine(ResolveSptPath(), "EscapeFromTarkov_Data", "Managed", "Assembly-CSharp.dll");
         if (!File.Exists(managed))
@@ -351,7 +349,7 @@ internal static class BotAndAudioTests
         TypeDefinition profileClient = Type("BotProfileClient");
         MethodDefinition loadBots = One(One(profileClient.NestedTypes.Where(t => t.Name == "CG_LoadBots"), "LoadBots state machine: " + string.Join(", ", profileClient.NestedTypes.Select(t => t.Name)))
             .Methods.Where(m => m.Name == "MoveNext"), "LoadBots MoveNext");
-        Check(Apply(loadBots, il => BotAudioIlPatcher.InsertHookBeforeDelay(il, 500, delayHook)) == 1,
+        Check(ApplyKeepingCatchLeave(loadBots, il => BotAudioIlPatcher.InsertHookBeforeDelay(il, 500, delayHook), delayHook.Name) == 1,
             "BotProfileClient.LoadBots must contain exactly one unlabelled Task.Delay(500)");
         Console.WriteLine("       Verified IL manipulators against synthetic samples + live Assembly-CSharp.dll");
     }

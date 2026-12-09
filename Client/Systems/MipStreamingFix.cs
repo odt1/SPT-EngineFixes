@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx.Logging;
 using Comfort.Common;
+using Diz.Jobs;
 using EFT;
 using EFT.CameraControl;
 using EFT.Impostors;
@@ -131,17 +133,19 @@ internal static class MipStreamingFix
     {
         public readonly Texture2DArray Array;
         public readonly Texture2D Texture;
+
+        // Captured at queue time: a destroyed UnityEngine.Object cannot report its instance ID.
+        public readonly int TextureId;
         public readonly int Slice;
         public readonly float QueuedAt;
-        public readonly int LoadedMipAtQueue;
 
-        public DecalResyncEntry(Texture2DArray array, Texture2D texture, int slice, float queuedAt, int loadedMipAtQueue)
+        public DecalResyncEntry(Texture2DArray array, Texture2D texture, int textureId, int slice, float queuedAt)
         {
             Array = array;
             Texture = texture;
+            TextureId = textureId;
             Slice = slice;
             QueuedAt = queuedAt;
-            LoadedMipAtQueue = loadedMipAtQueue;
         }
     }
 
@@ -183,6 +187,9 @@ internal static class MipStreamingFix
     // Decal texture-array slices copied before their source reached its target mip (main-thread only).
     private static readonly List<DecalResyncEntry> PendingDecalResyncs = new(16);
 
+    /// <summary>Instance ID of each decal source texture with queued slices -> number of queued slices (main-thread only).</summary>
+    private static readonly Dictionary<int, int> PendingDecalTextureRefs = new(16);
+
     // Per-async-flow icon pin tracking for ItemIconCreator.RenderModel and PlayerIconCreator.RenderModel,
     // plus per-instance fallback tracking for direct IconCreatorGraphicsSettings callers.
     private static readonly AsyncLocal<IconPinContext?> CurrentItemIconPin = new();
@@ -205,18 +212,23 @@ internal static class MipStreamingFix
     private static CancellationToken _ourQuadTreeWorkerToken;
     private static int _suppressedIconBiasDeltaCount;
     private static int _activeIconRenderCount;
-    private sealed class CreatorRenderState
-    {
-        // Every RenderModel task of one ItemIconCreator since the hook exists (gate on or off), pruned lazily.
-        public readonly List<Task> InFlight = new(4);
-        public bool Trusted;
-    }
-
-    private static readonly ConditionalWeakTable<ItemIconCreator, CreatorRenderState> CreatorRenderStates = new();
+    /// <summary>
+    /// Closure type of the sprite factory that <c>FillIconWithNewSpriteAsync</c> hands to <c>RenderModel</c>, and its
+    /// captured <c>size</c>. Stable anchor: the nested closure of <c>IconCreatorBase&lt;,&gt;</c> whose async body writes
+    /// <c>_isIconCreating</c> (<c>CG_MoveNext</c> in EFT 0.16.9.40743; the sibling <c>CG_MoveNext1</c> belongs to
+    /// <c>GetItemSpriteAsync</c> and never touches the flag). Closed over Item/ItemIcon for delegate-target
+    /// comparison only; nothing is patched on it. Resolved on first use, see <see cref="TryResolveFillFactory"/>.
+    /// </summary>
+    private static Type? _fillFactoryTarget;
+    private static FieldInfo? _fillFactorySizeField;
+    private static bool _fillFactoryResolved;
 
     // Texture quality as mipmap limit: true while this system owns QualitySettings.globalTextureMipmapLimit.
     private static volatile bool _mipLimitOwned;
     private static int _ownedMipLimit;
+
+    // True once this system wrote a non-zero global mipmap limit; only then may it clean up a stale one it left behind.
+    private static bool _mipLimitEverOwned;
 
     private static Harmony? _harmony;
     private static Harmony? _activeHarmony;
@@ -306,6 +318,8 @@ internal static class MipStreamingFix
         _mipLimitOwned = false;
         _ownedMipLimit = 0;
         PendingDecalResyncs.Clear();
+        PendingDecalTextureRefs.Clear();
+        _mipLimitEverOwned = false;
         _lastFirstPersonScanTime = 0f;
         _lastBudgetReconcileTime = 0f;
         _lastGpuDrivenScanTime = 0f;
@@ -2266,6 +2280,8 @@ internal static class MipStreamingFix
                 bool changed = !_mipLimitOwned || _ownedMipLimit != limit;
                 _mipLimitOwned = true;
                 _ownedMipLimit = limit;
+                if (limit > 0)
+                    _mipLimitEverOwned = true;
                 if (QualitySettings.globalTextureMipmapLimit != limit)
                     QualitySettings.globalTextureMipmapLimit = limit;
                 if (changed)
@@ -2313,6 +2329,9 @@ internal static class MipStreamingFix
     /// </summary>
     private static void OnMipLimitModeChanged()
     {
+        // Decal arrays are built at the limit in force then; a queued slice would copy into an array of another size.
+        ReleaseAllDecalResyncs();
+
         foreach (KeyValuePair<int, PinnedTextureEntry> kv in PinnedTextures)
         {
             if (kv.Value.Texture != null)
@@ -2381,7 +2400,9 @@ internal static class MipStreamingFix
             if (MipStreamingMath.IsMipResident(texture.loadedMipmapLevel, targetMip))
                 continue;
 
-            PendingDecalResyncs.Add(new DecalResyncEntry(array, texture, slice, Time.unscaledTime, texture.loadedMipmapLevel));
+            int id = texture.GetInstanceID();
+            PendingDecalResyncs.Add(new DecalResyncEntry(array, texture, id, slice, Time.unscaledTime));
+            PendingDecalTextureRefs[id] = PendingDecalTextureRefs.TryGetValue(id, out int refs) ? refs + 1 : 1;
             texture.requestedMipmapLevel = targetMip;
         }
     }
@@ -2396,7 +2417,7 @@ internal static class MipStreamingFix
             if (entry.Array == null || texture == null)
             {
                 // EFT rebuilt or released the array, or the source was unloaded.
-                PendingDecalResyncs.RemoveAt(i);
+                RemoveDecalResyncAt(i);
                 ReleaseDecalSource(texture);
                 continue;
             }
@@ -2406,29 +2427,36 @@ internal static class MipStreamingFix
             {
                 if (MipStreamingMath.HasDecalResyncExpired(entry.QueuedAt, now, MipStreamingMath.DecalResyncTimeoutSec))
                 {
-                    // Under memory pressure the target may never load: take whatever improved since the first copy and stop forcing the request.
-                    if (MipStreamingMath.ShouldCopyExpiredDecalSlice(texture.loadedMipmapLevel, entry.LoadedMipAtQueue))
-                        CopyDecalSlice(texture, entry.Array, entry.Slice);
-                    PendingDecalResyncs.RemoveAt(i);
+                    // Under memory pressure the target may never load. A copy from a source that is not resident at
+                    // the target is the very defect being fixed (its GPU allocation is smaller than the copy box and
+                    // lands in a corner of the slice), so leave the slice as EFT built it and stop forcing the request.
+                    RemoveDecalResyncAt(i);
                     ReleaseDecalSource(texture);
                     continue;
                 }
 
-                // The decal quad tree also writes this request; keep it at least as sharp as the target until the copy lands.
+                // The decal quad tree is clamped to this request while the slice is pending; this only restores a
+                // request cleared by someone else.
                 if (MipStreamingMath.ShouldReassertMipRequest(texture.requestedMipmapLevel, targetMip))
                     texture.requestedMipmapLevel = targetMip;
                 continue;
             }
 
             CopyDecalSlice(texture, entry.Array, entry.Slice);
-            PendingDecalResyncs.RemoveAt(i);
+            RemoveDecalResyncAt(i);
             ReleaseDecalSource(texture);
         }
     }
 
-    /// <summary>Same branches as StaticDeferredDecalDrawInstance.CreateTextureArray / CopyMipsManual.</summary>
+    /// <summary>
+    /// Same branches as StaticDeferredDecalDrawInstance.CreateTextureArray / CopyMipsManual. Skipped when the
+    /// array was built at another mipmap limit than the source now has, because the copy boxes would not fit.
+    /// </summary>
     private static void CopyDecalSlice(Texture2D texture, Texture2DArray array, int slice)
     {
+        if (!MipStreamingMath.IsDecalSliceCopyCompatible(texture.width, texture.height, texture.activeMipmapLimit, array.width, array.height))
+            return;
+
         if (MipStreamingMath.ShouldCopyDecalSliceAtOnce(QualitySettings.globalTextureMipmapLimit, texture.mipmapCount, array.mipmapCount))
         {
             Graphics.CopyTexture(texture, 0, array, slice);
@@ -2438,6 +2466,20 @@ internal static class MipStreamingFix
         int mips = MipStreamingMath.ComputeDecalSliceCopyMipCount(texture.mipmapCount, array.mipmapCount);
         for (int mip = 0; mip < mips; mip++)
             Graphics.CopyTexture(texture, 0, mip, 0, 0, texture.width >> mip, texture.height >> mip, array, slice, mip, 0, 0);
+    }
+
+    /// <summary>Removes a queued slice and drops its texture's pending mark once no other slice of it waits.</summary>
+    private static void RemoveDecalResyncAt(int index)
+    {
+        DecalResyncEntry entry = PendingDecalResyncs[index];
+        PendingDecalResyncs.RemoveAt(index);
+        if (!PendingDecalTextureRefs.TryGetValue(entry.TextureId, out int refs))
+            return;
+
+        if (refs <= 1)
+            PendingDecalTextureRefs.Remove(entry.TextureId);
+        else
+            PendingDecalTextureRefs[entry.TextureId] = refs - 1;
     }
 
     /// <summary>
@@ -2466,30 +2508,77 @@ internal static class MipStreamingFix
         for (int i = PendingDecalResyncs.Count - 1; i >= 0; i--)
         {
             Texture2D texture = PendingDecalResyncs[i].Texture;
-            PendingDecalResyncs.RemoveAt(i);
+            RemoveDecalResyncAt(i);
             ReleaseDecalSource(texture);
         }
     }
 
     /// <summary>
-    /// FillIconWithNewSpriteAsync caches its new, sprite-less ItemIcon synchronously right before it calls
-    /// RenderModel. Remember that entry so a render that fails or ends without a sprite can drop it instead
-    /// of leaving a permanent loading icon for the session.
+    /// Resolves the <c>FillIconWithNewSpriteAsync</c> sprite factory anchor (see <see cref="_fillFactoryTarget"/>) once.
+    /// Fails closed: a changed shape disables the icon recovery through <see cref="RuntimeGate"/> and leaves vanilla's
+    /// factory untouched.
     /// </summary>
-    private static void TrackFillIconRender(IconPinContext ctx, ItemIconCreator? creator, Item? item)
+    private static bool TryResolveFillFactory()
+    {
+        if (_fillFactoryResolved)
+            return _fillFactoryTarget != null;
+
+        _fillFactoryResolved = true;
+        try
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            Type definition = typeof(IconCreatorBase<,>).GetNestedType("CG_MoveNext", BindingFlags.Public | BindingFlags.NonPublic)
+                ?? throw new MissingMemberException("IconCreatorBase`2+CG_MoveNext (FillIconWithNewSpriteAsync sprite factory closure)");
+            Type closure = definition.MakeGenericType(typeof(Item), typeof(ItemIcon));
+            FieldInfo size = closure.GetField("size", flags)
+                ?? throw new MissingFieldException("IconCreatorBase`2+CG_MoveNext", "size");
+            if (size.FieldType != typeof(IntVec2))
+                throw new MissingFieldException("IconCreatorBase`2+CG_MoveNext.size is not an IntVec2");
+
+            _fillFactorySizeField = size;
+            _fillFactoryTarget = closure;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixDecalArraysAndIconRenders, ex, nameof(TryResolveFillFactory));
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Takes over a <c>FillIconWithNewSpriteAsync</c> render: its sprite factory is replaced by
+    /// <see cref="IconCaptureGate"/>, which owns <c>_isIconCreating</c> exactly (see <see cref="FinishFillIconRender"/>),
+    /// and the sprite-less ItemIcon it just cached is remembered so a failed render can drop it instead of leaving a
+    /// permanent loading icon for the session. Only the factory closure of that method is recognised, so
+    /// <c>GetItemSpriteAsync</c> renders (which may share an item hash with a live fill) never claim a cache entry, and a
+    /// factory another mod already replaced stays vanilla.
+    /// </summary>
+    private static void TrackFillIconRender(
+        IconPinContext ctx,
+        ItemIconCreator? creator,
+        Item? item,
+        ref IconCreatorBase<Item, ItemIcon>.SpriteFactory spriteFactory)
     {
         try
         {
-            if (creator == null || item == null || !IsRecoveryFixOn())
+            if (creator == null || item == null || spriteFactory == null || !IsRecoveryFixOn() || !TryResolveFillFactory())
                 return;
+
+            object? closure = spriteFactory.Target;
+            if (closure == null || closure.GetType() != _fillFactoryTarget)
+                return;
+
+            IntVec2 size = (IntVec2)_fillFactorySizeField!.GetValue(closure);
+            spriteFactory = (model, pivot) => IconCaptureGate.RunExclusiveAsync<Sprite, JobYieldAwaiter>(new FillCaptureHost(creator, size, model, pivot));
+            ctx.FillCreator = creator;
 
             int hash = IconsHash.GetItemHash(item);
-            if (!creator._memoryCacheIndex.TryGetValue(hash, out ItemIcon? icon) || icon == null || icon.Sprite != null)
-                return;
-
-            ctx.FillCreator = creator;
-            ctx.FillIcon = icon;
-            ctx.FillIconHash = hash;
+            if (creator._memoryCacheIndex.TryGetValue(hash, out ItemIcon? icon) && icon != null && icon.Sprite == null)
+            {
+                ctx.FillIcon = icon;
+                ctx.FillIconHash = hash;
+            }
         }
         catch (Exception ex)
         {
@@ -2498,41 +2587,38 @@ internal static class MipStreamingFix
     }
 
     /// <summary>
-    /// Recovery for an item icon render that ended. A render that faulted may have died between setting and
-    /// clearing the creator's capture flag (_isIconCreating), which stalls every later icon render. The flag is
-    /// only released when the creator has no other render in flight, so it cannot belong to anyone else
-    /// (see <see cref="RegisterItemRenderTask"/>). Residual case: a render that was already running when the
-    /// hook was installed and the creator was never observed idle is not counted, so the flag stays set
-    /// (vanilla behaviour). A render that faulted or produced no sprite also drops the empty cache entry it
-    /// created, so the next request renders the icon again; only when it is still the very object this render created.
+    /// Recovery for a taken-over <c>FillIconWithNewSpriteAsync</c> render that ended. The capture flag needs no
+    /// recovery here: <see cref="IconCaptureGate"/> clears it in a finally that only the render which set it reaches.
+    /// A render that faulted never reaches vanilla's <c>_queueCount</c> decrement, which would keep the creator's
+    /// icon index from ever being written again, so that count is balanced. A render that faulted or produced no sprite
+    /// also drops the empty cache entry it created, so the next request renders the icon again; only when it is still
+    /// the very object this render created.
     /// </summary>
     private static void FinishFillIconRender(IconPinContext? ctx, bool faulted, bool noSprite)
     {
         ItemIconCreator? creator = ctx?.FillCreator;
-        ItemIcon? icon = ctx?.FillIcon;
-        if (ctx == null || creator == null || icon == null)
+        if (ctx == null || creator == null)
             return;
 
+        ItemIcon? icon = ctx.FillIcon;
         int hash = ctx.FillIconHash;
         ctx.FillCreator = null;
         ctx.FillIcon = null;
 
         try
         {
-            if (!IsRecoveryFixOn())
+            if (!IsRecoveryFixOn() || (!faulted && !noSprite))
                 return;
 
-            if (faulted && CreatorRenderStates.TryGetValue(creator, out CreatorRenderState? state))
+            if (faulted)
             {
-                PruneCompletedRenders(state.InFlight);
-                if (MipStreamingMath.ShouldReleaseIconCaptureFlag(faulted, state.Trusted, state.InFlight.Count, creator._isIconCreating))
-                    creator._isIconCreating = false;
+                creator._queueCount = Math.Max(creator._queueCount - 1, 0);
+                if (creator._queueCount <= 0)
+                    WriteIconIndexAtQueueEnd(creator);
             }
 
-            if (!faulted && !noSprite)
-                return;
-
-            if (creator._memoryCacheIndex.TryGetValue(hash, out ItemIcon? current)
+            if (icon != null
+                && creator._memoryCacheIndex.TryGetValue(hash, out ItemIcon? current)
                 && ReferenceEquals(current, icon)
                 && icon.Sprite == null)
             {
@@ -2546,34 +2632,87 @@ internal static class MipStreamingFix
     }
 
     /// <summary>
-    /// Records an ItemIconCreator.RenderModel task (even with the fix off, so the in-flight set is complete).
-    /// Only FillIconWithNewSpriteAsync renders ever set _isIconCreating, and the creator is trusted to have no
-    /// unknown render once it was seen idle (nothing in flight, flag clear) at registration time.
+    /// Vanilla writes the creator's on-disk icon index when its render queue empties, and the faulted render that
+    /// <see cref="FinishFillIconRender"/> balances is the one that never gets there. Same code as the tail of
+    /// <c>FillIconWithNewSpriteAsync</c> (its <c>_prevTextureLimit</c> restore is dead in 0.16.9.40743: nothing assigns the field).
     /// </summary>
-    private static void RegisterItemRenderTask(ItemIconCreator? creator, Task? task)
+    private static void WriteIconIndexAtQueueEnd(ItemIconCreator creator)
     {
-        if (creator == null || task == null)
+        if (creator._fileCacheIndex.Count <= 0)
             return;
 
         try
         {
-            CreatorRenderState state = CreatorRenderStates.GetOrCreateValue(creator);
-            PruneCompletedRenders(state.InFlight);
-            state.Trusted = MipStreamingMath.IsIconRenderTrackingTrusted(state.Trusted, state.InFlight.Count, creator._isIconCreating);
-            state.InFlight.Add(task);
+            creator.CheckCacheFolder();
+            File.WriteAllText(creator._indexPath, creator._fileCacheIndex.ToJson());
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
         {
-            RuntimeGate.Fail(Settings.FixDecalArraysAndIconRenders, ex, nameof(RegisterItemRenderTask));
+            // Best effort: vanilla writes the index again whenever a later render empties the queue.
         }
     }
 
-    private static void PruneCompletedRenders(List<Task> renders)
+    /// <summary><see cref="IIconCaptureHost{TResult, TAwaiter}"/> over an item icon creator's <c>_isIconCreating</c> flag.</summary>
+    private sealed class FillCaptureHost : IIconCaptureHost<Sprite, JobYieldAwaiter>
     {
-        for (int i = renders.Count - 1; i >= 0; i--)
+        private readonly ItemIconCreator _creator;
+        private readonly IntVec2 _size;
+        private readonly GameObject _model;
+        private readonly PreviewPivot _pivot;
+
+        public FillCaptureHost(ItemIconCreator creator, IntVec2 size, GameObject model, PreviewPivot pivot)
         {
-            if (renders[i].IsCompleted)
-                renders.RemoveAt(i);
+            _creator = creator;
+            _size = size;
+            _model = model;
+            _pivot = pivot;
+        }
+
+        public bool CaptureHeld
+        {
+            get => _creator._isIconCreating;
+            set => _creator._isIconCreating = value;
+        }
+
+        public Task PrepareAsync()
+        {
+            return _creator.PrepareCameraAsync();
+        }
+
+        public JobYieldAwaiter GetYieldAwaiter()
+        {
+            return new JobYieldAwaiter(JobScheduler.Yield().GetAwaiter());
+        }
+
+        public Sprite Capture()
+        {
+            return _creator.CaptureSpriteOfModel(_model, in _size, _pivot);
+        }
+    }
+
+    /// <summary>
+    /// The awaiter of <c>JobScheduler.Yield()</c>, wrapped so <see cref="IconCaptureGate"/> awaits it exactly like
+    /// vanilla does: the shared scheduler awaiter, no Task and no per-pass allocation.
+    /// </summary>
+    private readonly struct JobYieldAwaiter : IYieldAwaiter
+    {
+        private readonly IJobAwaiter _awaiter;
+
+        public JobYieldAwaiter(IJobAwaiter awaiter)
+        {
+            _awaiter = awaiter;
+        }
+
+        public bool IsCompleted => _awaiter.IsCompleted;
+
+        public void GetResult()
+        {
+            _awaiter.GetResult();
+        }
+
+        public void OnCompleted(Action continuation)
+        {
+            _awaiter.OnCompleted(continuation);
         }
     }
 
@@ -2727,7 +2866,10 @@ internal static class MipStreamingFix
         try
         {
             if (!IsActiveAndStreaming())
+            {
+                ReleaseStaleSdModeMipLimit();
                 return;
+            }
 
             // Fix vanilla bug: RevertSDModeSettings restores stale _lastMasterTextureLimit even if MipStreaming
             // is active. The limit must be 0, except while the quality-limit mode owns it (then it is
@@ -2742,6 +2884,18 @@ internal static class MipStreamingFix
         {
             RuntimeGate.Fail(Settings.FixMipStreaming, ex, nameof(SdModeRevertPostfix));
         }
+    }
+
+    /// <summary>
+    /// RevertSDModeSettings writes back the limit captured when SDMode was applied. If that was this system's
+    /// quality limit and the fixes were switched off since (<c>DisableAllFixes</c>, <c>FixMipStreaming</c>) while EFT's
+    /// MipStreaming stayed on, the limit would stay above the 0 EFT keeps for streaming. Only a limit this system once
+    /// wrote is cleaned up, so installs without <c>MipLimitFromTextureQuality</c> never touch it.
+    /// </summary>
+    private static void ReleaseStaleSdModeMipLimit()
+    {
+        if (_mipLimitEverOwned && QualitySettings.streamingMipmapsActive && QualitySettings.globalTextureMipmapLimit != 0)
+            QualitySettings.globalTextureMipmapLimit = 0;
     }
 
     private static bool SetMipStreamingBufferSizePrefix()
@@ -2966,7 +3120,12 @@ internal static class MipStreamingFix
             Volatile.Write(ref _activeIconRenderCount, 0);
     }
 
-    private static void ItemRenderModelPrefix(bool __runOriginal, ItemIconCreator __instance, Item item, out RenderModelState? __state)
+    private static void ItemRenderModelPrefix(
+        bool __runOriginal,
+        ItemIconCreator __instance,
+        Item item,
+        ref IconCreatorBase<Item, ItemIcon>.SpriteFactory spriteFactory,
+        out RenderModelState? __state)
     {
         __state = null;
         if (!IsActiveAndStreaming())
@@ -2982,17 +3141,15 @@ internal static class MipStreamingFix
         CurrentItemIconPin.Value = ctx;
         Interlocked.Increment(ref _activeIconRenderCount);
 
-        // Another prefix may already have replaced the render; then there is no cache entry of ours to recover.
+        // Another prefix may already have replaced the render; then there is no factory or cache entry of ours.
         if (__runOriginal)
-            TrackFillIconRender(ctx, __instance, item);
+            TrackFillIconRender(ctx, __instance, item, ref spriteFactory);
     }
 
     private static void ItemRenderModelPostfix(
-        ItemIconCreator __instance,
         ref Task<IconCreatorBase<Item, ItemIcon>.RenderModelResult> __result,
         RenderModelState? __state)
     {
-        RegisterItemRenderTask(__instance, __result);
         if (__state == null || !__state.Active)
             return;
         __state.Active = false;
@@ -3059,7 +3216,7 @@ internal static class MipStreamingFix
         {
             if (obj == null)
             {
-                __result = Task.FromResult(true);
+                __result = Task.FromResult(MipStreamingMath.ReportZeroMipLoaded(true, QualitySettings.globalTextureMipmapLimit));
                 return false;
             }
 
@@ -3083,13 +3240,14 @@ internal static class MipStreamingFix
 
             if (ctx.Textures.Count == 0)
             {
-                __result = Task.FromResult(true);
+                __result = Task.FromResult(MipStreamingMath.ReportZeroMipLoaded(true, QualitySettings.globalTextureMipmapLimit));
                 return false;
             }
 
-            __result = ownedLocally
+            // EFT persists the icon only when this reports mip 0 loaded; see ReportZeroMipLoaded.
+            __result = ReportIconZeroMipAsync(ownedLocally
                 ? WaitAndReleaseLocalAsync(ctx, IconWaitMaxFrames)
-                : WaitForPinnedTexturesAsync(ctx, IconWaitMaxFrames);
+                : WaitForPinnedTexturesAsync(ctx, IconWaitMaxFrames));
             return false;
         }
         catch (Exception ex)
@@ -3097,6 +3255,12 @@ internal static class MipStreamingFix
             RuntimeGate.Fail(Settings.FixMipStreaming, ex, nameof(ItemRequestMipZeroPrefix));
             return true;
         }
+    }
+
+    private static async Task<bool> ReportIconZeroMipAsync(Task<bool> pinnedTexturesResident)
+    {
+        bool resident = await pinnedTexturesResident;
+        return MipStreamingMath.ReportZeroMipLoaded(resident, QualitySettings.globalTextureMipmapLimit);
     }
 
     private static async Task<bool> WaitAndReleaseLocalAsync(IconPinContext ctx, int maxFrames)
@@ -3664,6 +3828,14 @@ internal static class MipStreamingFix
 
             int finalMip = MipStreamingMath.ComputeDecalQuadTreeMip(
                 bestMip, TextureQuadTree.MipOffset, qualityBias, mipmapCount, out bool shouldClear);
+
+            // A decal slice waiting for this texture owns its request: the tree may sharpen it but must neither
+            // blur nor clear it, or the two writers undo each other every frame (a copy-on-write storm).
+            if (PendingDecalTextureRefs.Count > 0 && PendingDecalTextureRefs.ContainsKey(tex.GetInstanceID()))
+            {
+                finalMip = MipStreamingMath.ComputeDecalRequestUnderPendingResync(finalMip, shouldClear, GetPinTargetMip(tex));
+                shouldClear = false;
+            }
 
             // Read-lock check before calling write-side native setter to avoid unnecessary COW copies.
             int currentRequested = tex.requestedMipmapLevel;

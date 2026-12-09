@@ -19,13 +19,16 @@ namespace EngineFixes;
 
 [BepInPlugin(ModInfo.Guid, ModInfo.Name, ModInfo.Version)]
 [BepInDependency(SmoothieGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(FuckThisLoadingScreenGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(VaultingPerfOpt.BetterClimbingGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FikaHeadlessGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(BotSpawnOpt.BotLoadingFreezeFixGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FikaCoreGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(SptCustomGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string SmoothieGuid = "com.tominocz.smoothie";
+    private const string FuckThisLoadingScreenGuid = "com.rootdarkarchon.fuckthisloadingscreen";
     private const string FikaCoreGuid = "com.fika.core";
     private const string FikaHeadlessGuid = "com.fika.headless";
     private const string SptCustomGuid = "com.SPT.custom";
@@ -51,6 +54,19 @@ public sealed class Plugin : BaseUnityPlugin
             Logger.LogError(conflictMsg);
             RuntimeGate.Init(Logger);
             RuntimeGate.QueueWarning("EngineFixes disabled: remove Smoothie and restart.");
+            return;
+        }
+
+        if (Chainloader.PluginInfos.ContainsKey(FuckThisLoadingScreenGuid))
+        {
+            _abortedForConflict = true;
+            const string conflictMsg =
+                "EngineFixes includes FuckThisLoadingScreen (sections 3 and 8) and cannot run alongside it: both patch the same loading and MipStreaming methods. " +
+                "Remove BepInEx/plugins/FuckThisLoadingScreen and restart. " +
+                "EngineFixes aborted initialization with zero patches installed.";
+            Logger.LogError(conflictMsg);
+            RuntimeGate.Init(Logger);
+            RuntimeGate.QueueWarning("EngineFixes disabled: remove FuckThisLoadingScreen and restart.");
             return;
         }
 
@@ -130,6 +146,8 @@ public sealed class Plugin : BaseUnityPlugin
             LoadingFixes.Init(_harmony, Logger);
             SceneLoadOpt.Init(_harmony, Logger);
             BotSpawnOpt.Init(_harmony, Logger);
+            if (!isHeadless)
+                JobBudgetOpt.Init(_harmony, Logger);
             AudioLoadingOpt.Init(_harmony, Logger);
             if (!isHeadless)
                 StreamableBundles.Init(_harmony, Logger);
@@ -237,6 +255,10 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void MarkUnavailableNativeConfigs()
     {
+        // Background clip loading writes a native AudioClip field at a build-specific offset (managed code, no native DLL needed).
+        if (!BuildVerifier.UnityPlayerMatched)
+            RuntimeGate.MarkUnavailable(Settings.SoundClipLoading, "disabled: UnityPlayer build mismatch");
+
         if (!NativeBridge.Available)
         {
             const string reason = "disabled: EngineFixesNative.dll missing";
@@ -313,6 +335,9 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.FixDecalArraysAndIconRenders, reason);
         RuntimeGate.MarkUnavailable(Settings.MipLimitFromTextureQuality, reason);
         RuntimeGate.MarkUnavailable(Settings.MarkItemTexturesStreamable, reason);
+        // Vanilla's loop budget on a 1 FPS idle headless is huge; a per-frame cap there would throttle bot spawning.
+        RuntimeGate.MarkUnavailable(Settings.RaidJobSchedulerBudgetMs, reason);
+        RuntimeGate.MarkUnavailable(Settings.SoundClipLoading, reason);
     }
 
     private void PatchLifecycle(Harmony harmony)
@@ -477,7 +502,6 @@ public sealed class Plugin : BaseUnityPlugin
         AssetPoolFixes.OnRaidEnd();
         FrameAllocOpt.OnRaidEnd();
         MenuUiOpt.OnRaidEnd();
-        JobBudgetOpt.OnRaidEnd();
     }
 
     private void OnConfigSettingChanged(object? sender, SettingChangedEventArgs e)
@@ -573,7 +597,6 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         LoadingFixes.Tick();
-        JobBudgetOpt.Tick();
         if (RuntimeGate.ConsumeApplyFixesPending())
         {
             ApplyFixes();
@@ -625,13 +648,14 @@ public sealed class Plugin : BaseUnityPlugin
         {
             Config.SettingChanged -= OnConfigSettingChanged;
 
+            // New systems first, each isolated so one failing teardown cannot skip Harmony and native restore below.
             if (!RuntimeGate.IsHeadless)
-                StreamableBundles.Shutdown();
-            JobBudgetOpt.Shutdown();
-            AudioLoadingOpt.Shutdown();
-            BotSpawnOpt.Shutdown();
-            SceneLoadOpt.Shutdown();
-            LoadingFixes.Shutdown();
+                SafeCleanup(StreamableBundles.Shutdown);
+            SafeCleanup(JobBudgetOpt.Shutdown);
+            SafeCleanup(AudioLoadingOpt.Shutdown);
+            SafeCleanup(BotSpawnOpt.Shutdown);
+            SafeCleanup(SceneLoadOpt.Shutdown);
+            SafeCleanup(LoadingFixes.Shutdown);
 
             // 1. Shut down all managed systems symmetrically (restores camera sort, lights, physics matrix, GCMode, etc.)
             MenuUiOpt.Shutdown();

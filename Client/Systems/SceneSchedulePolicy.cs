@@ -65,7 +65,9 @@ internal static class SceneSchedulePolicy
     public static bool CanReplace(bool enabled, bool permitsActivation) => enabled && permitsActivation;
 
     /// <summary>
-    /// Picks the scene scheduling mode for a preset. Only inside a map load scope. The bounded window wins over
+    /// Picks the scene scheduling mode for a preset. Only inside a map load scope, and only for presets whose
+    /// scenes activate as they become ready: both replacements start scenes with activation allowed, which would
+    /// break a caller that holds scenes at Unity's 0.9 gate to activate them itself. The bounded window wins over
     /// parallel mode: parallel mode is considered only when the window is 0.
     /// </summary>
     /// <param name="inMapScope">A map load scope is open.</param>
@@ -75,10 +77,10 @@ internal static class SceneSchedulePolicy
     public static SceneScheduleMode ResolveMode(
         bool inMapScope, int boundedWindow, bool parallelEnabled, bool allowSceneActivation)
     {
-        if (!inMapScope)
+        if (!inMapScope || !allowSceneActivation)
             return SceneScheduleMode.Vanilla;
         if (boundedWindow > 0)
-            return CanReplace(true, allowSceneActivation) ? SceneScheduleMode.Bounded : SceneScheduleMode.Vanilla;
+            return SceneScheduleMode.Bounded;
         return parallelEnabled ? SceneScheduleMode.Parallel : SceneScheduleMode.Vanilla;
     }
 
@@ -197,6 +199,85 @@ internal static class SceneSchedulePolicy
             active = null!;
             progress = null;
             pending.Clear();
+        }
+    }
+}
+
+/// <summary>
+/// Remembers the scene preset operations that EngineFixes switched to the game's parallel loader, together with
+/// their child presets (which inherit the flag), so each of them completes in the mode it was committed to even
+/// when the settings change meanwhile. Unity-free: the operation type and its relations are injected.
+/// </summary>
+/// <typeparam name="T">The preset operation type.</typeparam>
+internal sealed class ParallelCommitTracker<T> where T : class
+{
+    private readonly object _gate = new();
+    private readonly List<T> _committed = new();
+    private readonly Func<T, T, bool> _isChildOf;
+    private readonly Predicate<T> _isDone;
+
+    /// <param name="isChildOf">True when the second operation is a child preset of the first.</param>
+    /// <param name="isDone">True when the operation finished and no longer needs tracking.</param>
+    public ParallelCommitTracker(Func<T, T, bool> isChildOf, Predicate<T> isDone)
+    {
+        _isChildOf = isChildOf;
+        _isDone = isDone;
+    }
+
+    /// <summary>Number of operations currently tracked.</summary>
+    public int Count
+    {
+        get
+        {
+            lock (_gate)
+                return _committed.Count;
+        }
+    }
+
+    /// <summary>Registers an operation whose parallel flag was switched on by EngineFixes.</summary>
+    public void Commit(T operation)
+    {
+        lock (_gate)
+        {
+            _committed.RemoveAll(_isDone);
+            if (!_committed.Contains(operation))
+                _committed.Add(operation);
+        }
+    }
+
+    /// <summary>
+    /// True when the operation was committed, or is a child preset of a committed operation (it is then committed
+    /// itself, so its own children are recognized too).
+    /// </summary>
+    public bool TryClaim(T operation)
+    {
+        lock (_gate)
+        {
+            _committed.RemoveAll(_isDone);
+            if (_committed.Contains(operation))
+                return true;
+
+            for (int i = 0; i < _committed.Count; i++)
+            {
+                if (_isChildOf(_committed[i], operation))
+                {
+                    _committed.Add(operation);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>Returns every tracked operation and forgets them.</summary>
+    public T[] Drain()
+    {
+        lock (_gate)
+        {
+            T[] all = _committed.ToArray();
+            _committed.Clear();
+            return all;
         }
     }
 }

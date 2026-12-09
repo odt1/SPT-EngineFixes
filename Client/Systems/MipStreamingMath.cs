@@ -466,10 +466,13 @@ internal static class MipStreamingMath
     }
 
     /// <summary>
-    /// Overload that accounts for Unity 2022.3's Texture2D_Set_Custom_PropMinimumMipmapLevel clamp
-    /// against streamingMipmapsMaxLevelReduction - activeMipmapLimit. Any target mip &gt;= that
-    /// effective reduction floor cannot sharpen beyond Unity's default reduction and sets
-    /// shouldClearRequest = true to avoid futile 0.5 Hz setter retries.
+    /// Overload for GPU-driven floors under a global mipmap limit. Unity's <c>minimumMipmapLevel</c> floor is
+    /// absolute and the limit is only a floor on top of it (<c>max(activeMipmapLimit, min(calculated, minimum))</c>), so
+    /// the limit never makes a request futile: only a target at or beyond <paramref name="maxLevelReduction"/>
+    /// (Unity's own default reduction for blind textures) cannot sharpen anything and clears the request.
+    /// A target sharper than the limit is raised to the limit, the sharpest level the texture can hold. The
+    /// native setter clamp is not verified offline; every reading of it is safe because a request is never
+    /// cleared because of the limit.
     /// </summary>
     public static int ComputeGpuDrivenTargetMip(
         int textureQuality,
@@ -501,16 +504,14 @@ internal static class MipStreamingMath
         else if (mip > maxMip)
             mip = maxMip;
 
-        if (maxLevelReduction != int.MaxValue)
+        if (maxLevelReduction != int.MaxValue && (maxLevelReduction <= 0 || mip >= maxLevelReduction))
         {
-            int safeLimit = activeMipmapLimit > 0 ? activeMipmapLimit : 0;
-            int effectiveMaxReduction = maxLevelReduction > safeLimit ? maxLevelReduction - safeLimit : 0;
-            if (effectiveMaxReduction <= 0 || mip >= effectiveMaxReduction)
-            {
-                shouldClearRequest = true;
-                return 0;
-            }
+            shouldClearRequest = true;
+            return 0;
         }
+
+        if (activeMipmapLimit > mip)
+            mip = activeMipmapLimit > maxMip ? maxMip : activeMipmapLimit;
 
         shouldClearRequest = false;
         return mip;
@@ -526,12 +527,30 @@ internal static class MipStreamingMath
     }
 
     /// <summary>
-    /// An expired resync still recopies the slice when the source's loaded mip got sharper than when the array
-    /// was built (a lower index is a larger texture); otherwise the copy would not change the slice.
+    /// True when a decal source texture can be copied into an array slice: the array was built at the source's
+    /// size shifted by the global mipmap limit, and the source is still shifted by the same limit. A limit that
+    /// changed after the array was built makes the per-mip copy boxes disagree with the array's mips, so the slice
+    /// must be left as EFT built it. A copy also requires the source's loaded mip to be resident
+    /// (<see cref="IsMipResident"/>); an expired resync never copies because a non-resident level has a smaller
+    /// GPU allocation than the copy box.
     /// </summary>
-    public static bool ShouldCopyExpiredDecalSlice(int loadedMipNow, int loadedMipAtQueue)
+    public static bool IsDecalSliceCopyCompatible(int textureWidth, int textureHeight, int activeMipmapLimit, int arrayWidth, int arrayHeight)
     {
-        return loadedMipNow < loadedMipAtQueue;
+        int shift = activeMipmapLimit < 0 ? 0 : activeMipmapLimit;
+        return (textureWidth >> shift) == arrayWidth && (textureHeight >> shift) == arrayHeight;
+    }
+
+    /// <summary>
+    /// The request a decal quad tree may write for a texture whose array slice still waits for its pin target:
+    /// never blurrier than the target, and never cleared. A sharper request from the tree is left alone. Without
+    /// this the tree's per-frame write undoes the resync's request before native streaming reads it.
+    /// </summary>
+    public static int ComputeDecalRequestUnderPendingResync(int treeMip, bool treeWantsClear, int pinTargetMip)
+    {
+        if (treeWantsClear)
+            return pinTargetMip;
+
+        return treeMip > pinTargetMip ? pinTargetMip : treeMip;
     }
 
     /// <summary>
@@ -709,23 +728,14 @@ internal static class MipStreamingMath
     }
 
     /// <summary>
-    /// An ItemIconCreator's in-flight render tracking is complete once the creator was seen idle: nothing
-    /// in flight and the capture flag clear. Until then a render that predates the hook may be unknown.
+    /// The value an item icon render reports as "mip 0 was loaded". EFT saves a new icon to its persistent disk
+    /// cache only then (<c>requireZeroMip</c>), and that cache outlives the session and the texture quality setting.
+    /// Under a global mipmap limit the textures cannot reach level 0, so the icon is never full quality and must
+    /// not be persisted as such.
     /// </summary>
-    public static bool IsIconRenderTrackingTrusted(bool alreadyTrusted, int rendersInFlight, bool captureFlagSet)
+    public static bool ReportZeroMipLoaded(bool pinnedTexturesResident, int globalMipmapLimit)
     {
-        return alreadyTrusted || (rendersInFlight == 0 && !captureFlagSet);
-    }
-
-    /// <summary>
-    /// Whether a faulted icon render may clear the creator's capture flag (IconCreatorBase._isIconCreating).
-    /// Only FillIconWithNewSpriteAsync renders set that flag, so with complete tracking, no other render in
-    /// flight and the flag still set, nobody can own it: it is stuck. With incomplete tracking, or while any
-    /// other render runs (it may hold the flag as the only mutual exclusion around the capture), never clear.
-    /// </summary>
-    public static bool ShouldReleaseIconCaptureFlag(bool renderFaulted, bool trackingTrusted, int otherRendersInFlight, bool captureFlagSet)
-    {
-        return renderFaulted && trackingTrusted && otherRendersInFlight == 0 && captureFlagSet;
+        return pinnedTexturesResident && globalMipmapLimit <= 0;
     }
 
     /// <summary>

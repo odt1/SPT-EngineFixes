@@ -534,6 +534,7 @@ internal static class Settings
             "Apply texture quality as a mipmap limit while MipStreaming is on", true,
             "With MipStreaming ON, vanilla drops the game's texture quality limit to full resolution, so Medium and Low texture quality no longer shrink textures that cannot stream (~5 GB on Streets).\n"
             + "What it changes: Keeps the game's own texture quality limit (Medium drops one detail level, Low drops two) with MipStreaming ON, so textures that cannot stream are reduced exactly as with MipStreaming OFF. Streaming textures already follow texture quality and are unchanged.\n"
+            + "Limits: the held weapon and upscaler sharpening (DLSS/FSR) cannot go below the quality limit, and item icons rendered under it are not saved to the game's icon cache.\n"
             + "Impact: VRAM (measured on Streets: Medium 15 GB -> 10.8 GB peak). No effect on High texture quality.\n"
             + "Safety: High (live-switchable). Default: ON. Recommended: Keep ON.",
             48);
@@ -809,10 +810,10 @@ internal static class Settings
 
         RaidJobSchedulerBudgetMs = BindStandard(config, SectionLoading,
             "Raid job scheduler budget (ms per frame, 0 for vanilla)", 1.0f,
-            "While a bot spawns, the game's internal job scheduler spends up to half a frame (4 ms at 120 FPS) every frame for seconds, mostly re-checking whether the bot's files have finished loading.\n"
-            + "What it changes: Limits that scheduler to this many milliseconds per frame during the raid (not while loading). Values between 0 and 0.25 use 0.25.\n"
-            + "Impact: CPU (measured: scheduler cost per frame during bot spawns 3.4-8.6 ms -> 0.2-0.4 ms; bot waves finish slightly later).\n"
-            + "Safety: High (live-switchable). Default: 1.0 ms. Recommended: 1.0 ms (0 restores vanilla).",
+            "While a bot spawns, the game's internal job scheduler re-runs its queue several times per frame for up to half a frame (4 ms at 120 FPS), mostly re-checking whether the bot's files have finished loading.\n"
+            + "What it changes: Stops those repeat passes during the raid (not while loading) once this many milliseconds of the frame have passed. The first pass and the game's own frame-time rules are unchanged; work left over waits for the next frames first pass. Values between 0 and 0.25 use 0.25.\n"
+            + "Impact: CPU (shorter scheduler spin while bots spawn; not measured yet).\n"
+            + "Safety: High (live-switchable; not used on Fika Headless). Default: 1.0 ms. Recommended: 1.0 ms (0 restores vanilla).",
             95, new AcceptableValueRange<float>(0f, 4f));
 
         LoadingPriority = BindAdvanced(config, SectionLoading,
@@ -872,7 +873,7 @@ internal static class Settings
             + "Background: Loads those clips on Unity's background loading thread instead.\n"
             + "Background and weapon preload (default): Also starts loading a weapon's sounds when the weapon is first set up, before the first shot.\n"
             + "Impact: CPU + stutters (fewer first-play hitches). Weapon preload uses some extra RAM for loaded weapon sounds.\n"
-            + "Safety: High. Default: Background and weapon preload. Recommended: Background and weapon preload.",
+            + "Safety: High (not used on Fika Headless). Default: Background and weapon preload. Recommended: Background and weapon preload.",
             55);
     }
 

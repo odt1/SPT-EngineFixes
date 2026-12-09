@@ -1,108 +1,164 @@
 using System;
-using Comfort.Common;
+using System.Diagnostics;
+using System.Reflection;
+using BepInEx.Logging;
 using Diz.Jobs;
 using EngineFixes.Config;
 using EngineFixes.Core;
+using HarmonyLib;
+using MonoMod.Cil;
 
 namespace EngineFixes.Systems;
 
 /// <summary>
-/// Lowers EFT's <c>Diz.Jobs.JobScheduler.FrameTicks</c> while a raid runs, ported from FuckThisLoadingScreen. The scheduler
-/// re-runs its continuation queue each <c>LateUpdate</c> until <c>FrameTicks / 2</c> has passed, and an async bundle load
-/// re-queues its <c>isDone</c> poll on every pass, so a mid-raid bot spawn spins for the whole budget (4 ms at a 120 FPS game
-/// limit) for seconds. With a small value the first pass still runs every queued continuation up to the budget, but no
-/// further passes follow.
+/// Bounds how long EFT's <c>Diz.Jobs.JobScheduler</c> spins re-running its continuation queue within one frame while a raid
+/// runs, ported from FuckThisLoadingScreen (which lowered <c>FrameTicks</c> instead, see remarks).
 /// </summary>
 /// <remarks>
-/// Level-triggered from <see cref="Tick"/>: writes only on change, adopts a value EFT wrote over the cap (its
-/// <c>SetTargetFrameRate</c> after a frame-limit change) as the new native one, never raises the scheduler above its native
-/// value, and restores the native value when the cap ends (switched off, kill switch, raid end, <see cref="Shutdown"/>) unless
-/// something else has replaced the cap since. Active only while <see cref="RuntimeGate.InRaid"/>, which EF sets at
-/// <c>GameWorld.OnGameStarted</c>, so the loading phase is excluded. Main thread only.
+/// <para>
+/// <c>ExecuteContinuations</c> (called once per frame from <c>LateUpdate</c>) runs a <c>ManualUpdate</c> pass and then keeps
+/// passing while <c>HasFrameTime &amp;&amp; HasContinuations</c> and <c>HasLoopTicks</c> (<c>FrameTicks / 2</c>, 4 ms at a
+/// 120 FPS game limit) hold. An async bundle load polls <c>isDone</c> with <c>await JobScheduler.Yield()</c>, which re-queues
+/// the continuation into the next pass of the same frame, so a mid-raid bot spawn spins for the whole loop budget every frame
+/// for seconds.
+/// </para>
+/// <para>
+/// This replaces the single <c>HasLoopTicks</c> call that decides whether to start another pass after a pass with a hook that
+/// also requires the loop stopwatch to be within the configured spin budget. The first pass, the per-continuation checks
+/// inside a pass, <c>FrameTicks</c> and <c>HasFrameTime</c> stay EFT's. Lowering <c>FrameTicks</c> instead is not safe:
+/// <c>HasFrameTime</c> is also tested per continuation and is false whenever more than <c>FrameTicks</c> has passed since the
+/// last end of frame when <c>LateUpdate</c> runs (in practice always for a 1-2 ms value, because Update, physics and
+/// animation run first); it then only opens again once <c>int_1</c> exceeds <c>SlowFrames</c> (6), and the post-pass reset to
+/// <c>SlowFrames / 2</c> never reaches the <c>int_1 = 0</c> escape (<c>int_2</c> only grows), so every <c>Yield</c> stalls
+/// about four frames.
+/// </para>
+/// <para>
+/// Active only while <see cref="RuntimeGate.InRaid"/>, which EF sets at <c>GameWorld.OnGameStarted</c>, so the loading phase is
+/// excluded, and never while EFT's force mode is on. All gates are read live by the hook; <see cref="Apply"/> only publishes the
+/// budget. Not installed on Fika Headless, where the half-frame budget is what drives bot spawning. Main thread only.
+/// </para>
 /// </remarks>
 internal static class JobBudgetOpt
 {
-    private static JobBudgetState _state;
-    private static bool _wanted;
-    private static long _capTicks;
+    private static ManualLogSource? _log;
+    private static bool _initialized;
+    private static bool _patched;
+    private static bool _matched;
+
+    // Written on the main thread by Apply/Shutdown/a failing hook and read by the hook, which only runs on the main thread.
+    private static long _spinTicks;
+
+    private static AccessTools.FieldRef<JobScheduler, Stopwatch>? _loopRef;
+
+    #region Lifecycle
+
+    /// <summary>Installs the call-site replacement in <c>JobScheduler.ExecuteContinuations</c>; vanilla stays when the shape differs.</summary>
+    public static void Init(Harmony harmony, ManualLogSource log)
+    {
+        if (_initialized)
+            return;
+        _initialized = true;
+        _log = log;
+
+        try
+        {
+            Install(harmony);
+            _patched = true;
+        }
+        catch (Exception ex)
+        {
+            _patched = false;
+            RuntimeGate.MarkUnavailable(Settings.RaidJobSchedulerBudgetMs, "disabled: job scheduler target not found");
+            log.LogWarning($"[JobBudgetOpt] unavailable, vanilla behavior kept: {ex.Message}");
+            return;
+        }
+
+        Apply();
+
+        if (Settings.DetailedPatchLogging.Value)
+            log.LogInfo($"[JobBudgetOpt] Installed, spin budget {_spinTicks} stopwatch ticks.");
+    }
 
     /// <summary>Recomputes whether the cap is wanted and its size from the settings.</summary>
     public static void Apply()
     {
-        long ticks = JobBudgetMath.TicksForBudget(Settings.RaidJobSchedulerBudgetMs.Value);
-        _capTicks = ticks;
-        _wanted = ticks > 0L
-            && !RuntimeGate.DisabledAll
+        bool wanted = _patched
+            && !RuntimeGate.IsHeadless
             && Settings.EnableLoadingAndSpawnOpt.Value
             && !RuntimeGate.IsFailed(Settings.EnableLoadingAndSpawnOpt)
             && !RuntimeGate.IsUnavailable(Settings.EnableLoadingAndSpawnOpt)
             && !RuntimeGate.IsFailed(Settings.RaidJobSchedulerBudgetMs)
             && !RuntimeGate.IsUnavailable(Settings.RaidJobSchedulerBudgetMs);
+
+        _spinTicks = wanted
+            ? JobBudgetMath.SpinTicksForBudget(Settings.RaidJobSchedulerBudgetMs.Value, Stopwatch.Frequency)
+            : 0L;
     }
 
-    /// <summary>Applies, follows or removes the cap once per frame. Allocation-free.</summary>
-    public static void Tick()
-    {
-        bool wanted = _wanted && RuntimeGate.InRaid;
-        if (!wanted && !_state.Active)
-            return;
-
-        try
-        {
-            if (!Singleton<JobScheduler>.Instantiated)
-            {
-                _state.Forget();
-                return;
-            }
-
-            JobScheduler scheduler = Singleton<JobScheduler>.Instance;
-            if (scheduler == null)
-            {
-                _state.Forget();
-                return;
-            }
-
-            if (_state.Step(wanted, _capTicks, scheduler.FrameTicks, out long write))
-                scheduler.FrameTicks = write;
-        }
-        catch (Exception ex)
-        {
-            _wanted = false;
-            RuntimeGate.Fail(Settings.RaidJobSchedulerBudgetMs, ex, nameof(Tick));
-            Release();
-        }
-    }
-
-    public static void OnRaidEnd() => Release();
-
+    /// <summary>Ends the cap. The patched call site stays until the plugin unpatches, and then behaves exactly like vanilla.</summary>
     public static void Shutdown()
     {
-        _wanted = false;
-        Release();
+        _spinTicks = 0L;
+        _initialized = false;
     }
 
-    /// <summary>Writes the native value back unless something else has replaced the cap since, then forgets the cap.</summary>
-    private static void Release()
+    #endregion
+
+    #region Patch
+
+    private static void Install(Harmony harmony)
     {
-        if (!_state.Active)
-            return;
+        MethodInfo execute = AccessTools.Method(typeof(JobScheduler), nameof(JobScheduler.ExecuteContinuations), Type.EmptyTypes)
+            ?? throw new MissingMethodException("void Diz.Jobs.JobScheduler.ExecuteContinuations()");
+        if (execute.IsStatic || execute.ReturnType != typeof(void))
+            throw new MissingMethodException("void Diz.Jobs.JobScheduler.ExecuteContinuations() shape changed");
+
+        // Resolved up front so a missing member fails Init instead of the first frame.
+        _loopRef = AccessTools.FieldRefAccess<JobScheduler, Stopwatch>("_loop");
+
+        _matched = false;
+        harmony.Patch(
+            execute,
+            ilmanipulator: new HarmonyMethod(typeof(JobBudgetOpt), nameof(SpinManipulator)) { priority = Priority.Normal });
+        if (!_matched)
+            throw new MissingMethodException("JobScheduler.ExecuteContinuations: expected exactly one HasLoopTicks call site");
+    }
+
+    /// <summary>Redirects only the single <c>HasLoopTicks</c> call of <c>ExecuteContinuations</c>; any other shape leaves the method untouched.</summary>
+    private static void SpinManipulator(ILContext il)
+    {
+        MethodInfo hook = AccessTools.Method(typeof(JobBudgetOpt), nameof(SpinHasLoopTime));
+        _matched = JobBudgetIlPatcher.ReplaceInstanceBoolGetter(
+            il, typeof(JobScheduler).FullName!, "get_" + nameof(JobScheduler.HasLoopTicks), hook, expected: 1) == 1;
+    }
+
+    #endregion
+
+    #region Hook
+
+    /// <summary>
+    /// Replacement for <c>JobScheduler.HasLoopTicks</c> at the loop-continue test of <c>ExecuteContinuations</c>. Runs once
+    /// per pass, so it is allocation-free and cheap. Vanilla's answer is never turned from false to true.
+    /// </summary>
+    private static bool SpinHasLoopTime(JobScheduler scheduler)
+    {
+        bool native = scheduler.HasLoopTicks;
+        long spin = _spinTicks;
+        if (!native || spin <= 0L)
+            return native;
 
         try
         {
-            if (Singleton<JobScheduler>.Instantiated)
-            {
-                JobScheduler scheduler = Singleton<JobScheduler>.Instance;
-                if (scheduler != null && _state.Release(scheduler.FrameTicks, out long write))
-                    scheduler.FrameTicks = write;
-            }
+            bool applies = RuntimeGate.InRaid && !RuntimeGate.DisabledAll && !scheduler.IsForceModeEnabled;
+            return JobBudgetMath.SpinHasTime(native, _loopRef!(scheduler).ElapsedTicks, spin, applies);
         }
         catch (Exception ex)
         {
-            RuntimeGate.Fail(Settings.RaidJobSchedulerBudgetMs, ex, nameof(Release));
-        }
-        finally
-        {
-            _state.Forget();
+            _spinTicks = 0L;
+            RuntimeGate.Fail(Settings.RaidJobSchedulerBudgetMs, ex, nameof(SpinHasLoopTime));
+            return native;
         }
     }
+
+    #endregion
 }

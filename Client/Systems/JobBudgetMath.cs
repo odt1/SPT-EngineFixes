@@ -3,91 +3,48 @@ using System;
 namespace EngineFixes.Systems;
 
 /// <summary>
-/// Pure decision math for capping EFT's <c>Diz.Jobs.JobScheduler.FrameTicks</c> during a raid.
+/// Pure decision math for bounding the spin loop of EFT's <c>Diz.Jobs.JobScheduler.ExecuteContinuations</c> during a raid.
 /// Compiled into both EngineFixes.Client (netstandard2.1) and EngineFixes.Tests (net10.0).
 /// </summary>
+/// <remarks>
+/// <c>ExecuteContinuations</c> runs a <c>ManualUpdate</c> pass while <c>HasFrameTime &amp;&amp; HasContinuations</c> hold and,
+/// after each pass, repeats only while <c>HasLoopTicks</c> holds. A <c>while (!done) await JobScheduler.Yield()</c> poll
+/// re-queues itself into the next pass of the same frame, so the repeat passes spin until the loop budget
+/// (<c>FrameTicks / 2</c>) is spent. This math only shortens that repeat decision; <c>FrameTicks</c>, <c>HasFrameTime</c> and
+/// the per-continuation checks inside a pass are left to EFT, so no continuation is delayed beyond what vanilla does.
+/// </remarks>
 public static class JobBudgetMath
 {
-    /// <summary>Smallest accepted per-frame budget in milliseconds; smaller non-zero values are raised to it.</summary>
+    /// <summary>Smallest accepted spin budget in milliseconds; smaller non-zero values are raised to it.</summary>
     public const float MinBudgetMs = 0.25f;
 
-    /// <summary>
-    /// Scheduler <c>FrameTicks</c> for a per-frame continuation budget. EFT's loop budget is half of
-    /// <c>FrameTicks</c>, so the written value is twice the wanted budget.
-    /// </summary>
+    /// <summary>Largest accepted spin budget in milliseconds (the setting's range); larger values, including infinity, are lowered to it.</summary>
+    public const float MaxBudgetMs = 4f;
+
+    /// <summary>Stopwatch ticks for a spin budget, in the unit of the scheduler's own <c>Stopwatch</c>.</summary>
     /// <param name="budgetMs">Configured budget; zero, negative and NaN mean vanilla.</param>
-    /// <returns>Zero for vanilla, otherwise ticks for <paramref name="budgetMs"/> raised to <see cref="MinBudgetMs"/>.</returns>
-    public static long TicksForBudget(float budgetMs)
+    /// <param name="ticksPerSecond"><c>Stopwatch.Frequency</c> of the scheduler's stopwatch.</param>
+    /// <returns>
+    /// Zero for vanilla, otherwise ticks for <paramref name="budgetMs"/> clamped to
+    /// <see cref="MinBudgetMs"/>..<see cref="MaxBudgetMs"/>.
+    /// </returns>
+    public static long SpinTicksForBudget(float budgetMs, long ticksPerSecond)
     {
-        if (!(budgetMs > 0f))
+        if (!(budgetMs > 0f) || ticksPerSecond <= 0L)
             return 0L;
-        if (budgetMs < MinBudgetMs)
-            budgetMs = MinBudgetMs;
-        return (long)((double)budgetMs * 2.0 * TimeSpan.TicksPerMillisecond);
+
+        double ms = Math.Min(Math.Max(budgetMs, MinBudgetMs), MaxBudgetMs);
+        return (long)(ms * ticksPerSecond / 1000.0);
     }
-}
-
-/// <summary>
-/// Level-triggered cap state for <c>JobScheduler.FrameTicks</c>: writes only on change, adopts a value EFT wrote over the
-/// cap as the new native one, never raises the scheduler above its native value, and restores the native value only while
-/// the cap is still the live value.
-/// </summary>
-public struct JobBudgetState
-{
-    /// <summary>The scheduler's own <c>FrameTicks</c>, restored when the cap ends.</summary>
-    public long Native;
-
-    /// <summary>The cap value last written.</summary>
-    public long Applied;
-
-    /// <summary>Whether the capped value is currently written to the scheduler.</summary>
-    public bool Active;
 
     /// <summary>
-    /// Applies, follows or removes the cap for one frame. A cap at or above the native value leaves the scheduler alone.
+    /// Whether the scheduler may start another pass. Never true when EFT's own loop budget is spent, so the cap can only
+    /// shorten the loop, never extend it.
     /// </summary>
-    /// <param name="wanted">Whether the cap should be in effect this frame.</param>
-    /// <param name="capTicks">Cap in ticks; zero or less means vanilla.</param>
-    /// <param name="current">The scheduler's <c>FrameTicks</c> right now.</param>
-    /// <param name="write">The value to write when this returns true.</param>
-    /// <returns>True when <paramref name="write"/> must be written to the scheduler.</returns>
-    public bool Step(bool wanted, long capTicks, long current, out long write)
-    {
-        write = 0L;
-        if (!wanted || capTicks <= 0L)
-            return Release(current, out write);
-
-        // First application, or EFT wrote a new value over the cap (SetTargetFrameRate after a frame-limit change).
-        if (!Active || current != Applied)
-            Native = current;
-
-        if (Native <= capTicks)
-        {
-            bool restore = Active && current == Applied;
-            Active = false;
-            write = Native;
-            return restore;
-        }
-
-        Applied = capTicks;
-        Active = true;
-        write = capTicks;
-        return current != capTicks;
-    }
-
-    /// <summary>Ends the cap; the native value is written back unless something else has replaced the cap since.</summary>
-    /// <param name="current">The scheduler's <c>FrameTicks</c> right now.</param>
-    /// <param name="write">The native value when this returns true.</param>
-    /// <returns>True when <paramref name="write"/> must be written to the scheduler.</returns>
-    public bool Release(long current, out long write)
-    {
-        write = Native;
-        if (!Active)
-            return false;
-        Active = false;
-        return current == Applied;
-    }
-
-    /// <summary>Forgets the cap without a write, for a scheduler that no longer exists.</summary>
-    public void Forget() => Active = false;
+    /// <param name="nativeHasLoopTicks">EFT's <c>HasLoopTicks</c> for this pass.</param>
+    /// <param name="loopElapsedTicks">The scheduler's loop stopwatch, restarted when <c>ExecuteContinuations</c> began.</param>
+    /// <param name="spinTicks">Spin budget in stopwatch ticks; zero or less means vanilla.</param>
+    /// <param name="capApplies">False outside a raid, under the kill switch and while EFT's force mode (loading) is on.</param>
+    public static bool SpinHasTime(bool nativeHasLoopTicks, long loopElapsedTicks, long spinTicks, bool capApplies)
+        => nativeHasLoopTicks && (!capApplies || spinTicks <= 0L || loopElapsedTicks <= spinTicks);
 }
