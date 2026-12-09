@@ -367,6 +367,7 @@ internal static class LoadingFixes
             if (!__runOriginal || __result == null)
             {
                 LoadingScope.RootFinished(__state, failed: true);
+                JitPrewarmOpt.OnRaidLoadingAborted();
                 return;
             }
 

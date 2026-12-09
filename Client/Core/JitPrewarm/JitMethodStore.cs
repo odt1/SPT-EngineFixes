@@ -140,7 +140,10 @@ internal sealed class JitMethodStore
         return true;
     }
 
-    /// <summary>Removes entries belonging to excluded assemblies (used during one-time legacy cache import).</summary>
+    /// <summary>
+    /// Removes entries whose declaring assembly OR any generic type/method argument belongs to
+    /// <paramref name="excludedAssemblies"/>.
+    /// </summary>
     internal int RemoveExcludedAssemblies(ISet<string> excludedAssemblies)
     {
         if (excludedAssemblies == null || excludedAssemblies.Count == 0 || _entries.Count == 0)
@@ -149,7 +152,7 @@ internal sealed class JitMethodStore
         var toRemove = new List<JitMethodEntry>();
         foreach (JitMethodEntry entry in _entries.Values)
         {
-            if (excludedAssemblies.Contains(entry.ParsedKey.AssemblyName))
+            if (entry.ParsedKey.ReferencesAnyAssembly(excludedAssemblies))
                 toRemove.Add(entry);
         }
 
@@ -183,27 +186,40 @@ internal sealed class JitMethodStore
         return order.ToArray();
     }
 
+    /// <summary>
+    /// Linear O(N) main-thread snapshot with zero sorting or intermediate lists.
+    /// Callers sort off-thread via <see cref="SortSnapshot"/> before serialization.
+    /// </summary>
     internal JitMethodEntrySnapshot[] SnapshotForSave(out long capturedVersion)
     {
         capturedVersion = _changeVersion;
-        var ordered = new List<JitMethodEntry>(_entries.Values);
-        ordered.Sort(static (a, b) =>
+        var result = new JitMethodEntrySnapshot[_entries.Count];
+        int i = 0;
+        foreach (JitMethodEntry e in _entries.Values)
         {
-            int bySeq = a.Sequence.CompareTo(b.Sequence);
-            return bySeq != 0 ? bySeq : string.CompareOrdinal(a.Key, b.Key);
-        });
-
-        var result = new JitMethodEntrySnapshot[ordered.Count];
-        for (int i = 0; i < ordered.Count; i++)
-        {
-            JitMethodEntry e = ordered[i];
-            result[i] = new JitMethodEntrySnapshot(e.Key, e.Tier, e.Sequence, e.Quarantined);
+            result[i++] = new JitMethodEntrySnapshot(e.Key, e.Tier, e.Sequence, e.Quarantined);
         }
-
         return result;
     }
 
+    internal static void SortSnapshot(JitMethodEntrySnapshot[] snapshot)
+    {
+        if (snapshot.Length > 1)
+            Array.Sort(snapshot, default(SnapshotSequenceComparer));
+    }
+
+    private readonly struct SnapshotSequenceComparer : IComparer<JitMethodEntrySnapshot>
+    {
+        public int Compare(JitMethodEntrySnapshot a, JitMethodEntrySnapshot b)
+        {
+            int bySeq = a.Sequence.CompareTo(b.Sequence);
+            return bySeq != 0 ? bySeq : string.CompareOrdinal(a.Key, b.Key);
+        }
+    }
+
     internal void MarkClean() => Dirty = false;
+
+    internal void ForceDirty() => MarkDirty();
 
     internal void MarkCleanIfUnchanged(long capturedVersion)
     {
@@ -214,6 +230,7 @@ internal sealed class JitMethodStore
     internal void Write(TextWriter writer)
     {
         JitMethodEntrySnapshot[] snapshot = SnapshotForSave(out _);
+        SortSnapshot(snapshot);
         WriteSnapshot(writer, snapshot);
     }
 
@@ -290,6 +307,11 @@ internal sealed class JitMethodStore
             else if (store._entries.Count < MaxEntries)
             {
                 store._entries.Add(entry.Key, entry);
+            }
+            else if (entry.Tier == 0 && store.EvictOldestTier1())
+            {
+                store._entries.Add(entry.Key, entry);
+                modified = true;
             }
             else
             {

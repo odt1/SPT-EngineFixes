@@ -42,6 +42,27 @@ internal sealed class JitMethodKey : IEquatable<JitMethodKey>
     internal IReadOnlyList<JitTypeKey> TypeArguments => _typeArguments;
     internal IReadOnlyList<JitTypeKey> MethodArguments => _methodArguments;
 
+    /// <summary>True when this method or any declaring/method generic argument belongs to an assembly in <paramref name="assemblies"/>.</summary>
+    internal bool ReferencesAnyAssembly(ISet<string> assemblies)
+    {
+        if (assemblies.Contains(AssemblyName))
+            return true;
+
+        for (int i = 0; i < _typeArguments.Length; i++)
+        {
+            if (_typeArguments[i].ReferencesAnyAssembly(assemblies))
+                return true;
+        }
+
+        for (int i = 0; i < _methodArguments.Length; i++)
+        {
+            if (_methodArguments[i].ReferencesAnyAssembly(assemblies))
+                return true;
+        }
+
+        return false;
+    }
+
     private static JitTypeKey[] CopyArgs(JitTypeKey[]? args, string paramName)
     {
         if (args == null || args.Length == 0)

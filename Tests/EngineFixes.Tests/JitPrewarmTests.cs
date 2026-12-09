@@ -5,6 +5,8 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using EngineFixes.Core.JitPrewarm;
 
 namespace EngineFixes.Tests;
@@ -61,7 +63,7 @@ internal static class JitPrewarmTests
     }
 
     // =========================================================================
-    // 2. KeyText & TypeKey grammar + P0-2 suffix-depth DoS protection
+    // 2. KeyText & TypeKey grammar + P0-2 suffix-depth DoS & boundary checks
     // =========================================================================
 
     internal static void TestKeyTextAndTypeKeyGrammar()
@@ -71,6 +73,22 @@ internal static class JitPrewarmTests
         string escaped = sb.ToString();
         Assert(escaped == "My%20Mod%25A%3B1%3C2%3E", $"Unexpected escape: {escaped}");
         Assert(JitKeyText.TryUnescape(escaped, 0, escaped.Length, out string unescaped) && unescaped == "My Mod%A;1<2>", "Unescape roundtrip failed");
+
+        // Pure safe ASCII fast path + non-ASCII UTF-8 round-trip + lowercase %xx acceptance
+        sb.Clear();
+        JitKeyText.AppendEscaped(sb, "Assembly-CSharp_01.dll");
+        Assert(sb.ToString() == "Assembly-CSharp_01.dll", "Pure safe ASCII must pass through verbatim");
+
+        sb.Clear();
+        JitKeyText.AppendEscaped(sb, "日本語 Mod");
+        string utf8Esc = sb.ToString();
+        Assert(JitKeyText.TryUnescape(utf8Esc, 0, utf8Esc.Length, out string utf8Round) && utf8Round == "日本語 Mod", "UTF-8 round-trip failed");
+        Assert(JitKeyText.TryUnescape("A%2aB", 0, 5, out string lowerHex) && lowerHex == "A*B", "Lowercase %2a must unescape");
+
+        // Overflow-safe bounds checks (P2-10)
+        Assert(!JitKeyText.TryUnescape("abc", int.MaxValue, 1, out _), "Overflow start+length in TryUnescape must fail");
+        Assert(!JitKeyText.TryParseMvid(new string('a', 32), int.MaxValue, 32, out _), "Overflow in TryParseMvid must fail");
+        Assert(!JitKeyText.TryParseToken("06000001", int.MaxValue, 8, out _), "Overflow in TryParseToken must fail");
 
         // Invalid escape & invalid UTF-8 bytes
         Assert(!JitKeyText.TryUnescape("%", 0, 1, out _), "Trailing % must fail");
@@ -85,6 +103,7 @@ internal static class JitPrewarmTests
         JitKeyText.AppendToken(sb, unchecked((int)0x80000001u));
         Assert(sb.ToString() == "80000001", "High-bit token format mismatch");
         Assert(JitKeyText.TryParseToken("80000001", 0, 8, out int hiTok) && unchecked((uint)hiTok) == 0x80000001u, "High-bit token parse mismatch");
+        Assert(JitKeyText.TryParseToken("060000AB", 0, 8, out int upTok) && upTok == 0x060000AB, "Uppercase hex token parse mismatch");
         Assert(!JitKeyText.TryParseToken("00000000", 0, 8, out _), "Zero token must fail");
         Assert(!JitKeyText.TryParseToken("0x060001", 0, 8, out _), "0x prefix must fail");
 
@@ -103,11 +122,11 @@ internal static class JitPrewarmTests
         Assert(JitTypeKey.TryParse(jagged.ToString(), out JitTypeKey? parsedJagged) && jagged.Equals(parsedJagged), "Jagged roundtrip");
         Assert(JitTypeKey.TryParse(ptrRef.ToString(), out JitTypeKey? parsedPtrRef) && ptrRef.Equals(parsedPtrRef), "Ptr+ByRef roundtrip");
 
-        // P0-2: unbounded suffix chain DoS and illegal CLR suffix combinations must fail cleanly
+        // P0-2: exact suffix-depth boundary (16 pass, 17 fail), DoS, and illegal CLR suffix combinations
         string baseDef = intKey.ToString();
-        string dosPtr = baseDef + new string('*', 200);
-        Assert(!JitTypeKey.TryParse(dosPtr, out _), "200 trailing '*' suffixes must be rejected");
-        string dosArr = baseDef + string.Concat(new string[40]).Replace("\0", "[]");
+        Assert(JitTypeKey.TryParse(baseDef + new string('*', JitTypeKey.MaxSuffixDepth), out _), "MaxSuffixDepth (16) must pass");
+        Assert(!JitTypeKey.TryParse(baseDef + new string('*', JitTypeKey.MaxSuffixDepth + 1), out _), "MaxSuffixDepth+1 (17) must fail");
+        Assert(!JitTypeKey.TryParse(baseDef + new string('*', 200), out _), "200 trailing '*' suffixes must be rejected");
         var sbArr = new StringBuilder(baseDef);
         for (int i = 0; i < 40; i++) sbArr.Append("[]");
         Assert(!JitTypeKey.TryParse(sbArr.ToString(), out _), "40 trailing '[]' suffixes must be rejected");
@@ -115,15 +134,21 @@ internal static class JitPrewarmTests
         Assert(!JitTypeKey.TryParse(baseDef + "&*", out _), "Pointer to ByRef '&*' must be rejected");
         Assert(!JitTypeKey.TryParse(baseDef + "&[]", out _), "Array of ByRef '&[]' must be rejected");
         Assert(!JitTypeKey.TryParse(baseDef + "[0]", out _), "Rank 0 array must be rejected");
+        Assert(JitTypeKey.TryParse(baseDef + "[32]", out _), "Rank 32 array must pass");
         Assert(!JitTypeKey.TryParse(baseDef + "[33]", out _), "Rank 33 array must be rejected");
 
-        // Deep generic nesting > MaxGenericDepth rejected
+        // Exact generic nesting boundary: 64 passes, 65 fails
         string rawDefInner = baseDef.Substring(1, baseDef.Length - 2);
-        var sbDeep = new StringBuilder();
-        for (int i = 0; i < 70; i++) sbDeep.Append('(').Append(rawDefInner).Append('<');
-        sbDeep.Append(baseDef);
-        for (int i = 0; i < 70; i++) sbDeep.Append(">)");
-        Assert(!JitTypeKey.TryParse(sbDeep.ToString(), out _), "70-level generic nesting must be rejected");
+        string BuildNested(int depth)
+        {
+            var nested = new StringBuilder();
+            for (int i = 0; i < depth; i++) nested.Append('(').Append(rawDefInner).Append('<');
+            nested.Append(baseDef);
+            for (int i = 0; i < depth; i++) nested.Append(">)");
+            return nested.ToString();
+        }
+        Assert(JitTypeKey.TryParse(BuildNested(JitTypeKey.MaxGenericDepth), out _), "MaxGenericDepth (64) must pass");
+        Assert(!JitTypeKey.TryParse(BuildNested(JitTypeKey.MaxGenericDepth + 1), out _), "MaxGenericDepth+1 (65) must fail");
 
         // Wire compatibility with #ftj-methods v1: array suffix sits outside (...) inside generic args
         string ftjV1ArrayArg = $"mscorlib;{mvid:N};060022dd<({rawDefInner})[]>";
@@ -138,7 +163,7 @@ internal static class JitPrewarmTests
     }
 
     // =========================================================================
-    // 3. MethodKey grammar
+    // 3. MethodKey grammar & ReferencesAnyAssembly
     // =========================================================================
 
     internal static void TestMethodKeyGrammar()
@@ -146,12 +171,18 @@ internal static class JitPrewarmTests
         Guid mvid = Guid.Parse("cc2d80b0-6d5b-4cb1-a581-6d2cc901d4c7");
         var t1 = JitTypeKey.Definition("mscorlib", mvid, 0x02000010);
         var t2 = JitTypeKey.Definition("Assembly-CSharp", mvid, 0x02000020);
+        var tExcl = JitTypeKey.Definition("FuckThisJIT", mvid, 0x02000030);
 
         var plain = new JitMethodKey("Assembly-CSharp", mvid, 0x06000042);
         var withBoth = new JitMethodKey("Assembly-CSharp", mvid, 0x06000043, new[] { t1 }, new[] { t2, JitTypeKey.SzArray(t1) });
+        var withExclArg = new JitMethodKey("mscorlib", mvid, 0x06000044, new[] { JitTypeKey.SzArray(tExcl) });
 
         Assert(JitMethodKey.TryParse(plain.ToString(), out JitMethodKey? p1) && plain.Equals(p1), "Plain MethodKey roundtrip");
         Assert(JitMethodKey.TryParse(withBoth.ToString(), out JitMethodKey? p2) && withBoth.Equals(p2), "Generic MethodKey roundtrip");
+
+        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "FuckThisJIT", "ODT-EngineFixes" };
+        Assert(!withBoth.ReferencesAnyAssembly(excluded), "Non-excluded key must not match excluded set");
+        Assert(withExclArg.ReferencesAnyAssembly(excluded), "Generic-arg excluded assembly must match ReferencesAnyAssembly");
 
         Assert(!JitMethodKey.TryParse(null, out _), "Null MethodKey must fail");
         Assert(!JitMethodKey.TryParse("", out _), "Empty MethodKey must fail");
@@ -162,7 +193,7 @@ internal static class JitPrewarmTests
     }
 
     // =========================================================================
-    // 4. ReflectionKeys round-trips, P0-1 .cctor guard, and hardening
+    // 4. ReflectionKeys round-trips, P0-1 byte[]/Location, P0-1 .cctor guard, P1-1 excluded generic args
     // =========================================================================
 
     private sealed class BeforeFieldInitFixture
@@ -172,6 +203,7 @@ internal static class JitPrewarmTests
     }
 
     private static bool _explicitCctorRan;
+    private static bool _genericExplicitCctorRan;
 
     private sealed class ExplicitCctorFixture
     {
@@ -181,6 +213,21 @@ internal static class JitPrewarmTests
         }
 
         public static int Ping() => 1;
+    }
+
+    private sealed class GenericExplicitCctorFixture<T>
+    {
+        static GenericExplicitCctorFixture()
+        {
+            _genericExplicitCctorRan = true;
+        }
+
+        public static int Touch(T _) => 1;
+    }
+
+    private abstract class AbstractFixture
+    {
+        public abstract int Compute();
     }
 
     private sealed class GenericOuter<T> where T : IDisposable
@@ -210,16 +257,26 @@ internal static class JitPrewarmTests
 
     internal static void TestReflectionKeysAndCctorSafety()
     {
-        var keys = new JitReflectionKeys(excludedAssemblies: new[] { "ExcludedMod" });
+        int gen = 0;
+        var keys = new JitReflectionKeys(excludedAssemblies: new[] { "ExcludedMod" }, assemblyLoadGeneration: () => gen);
 
-        // P0-1: Explicit non-BeforeFieldInit static constructor must be rejected WITHOUT running .cctor!
+        // P0-1 (.cctor): Explicit non-BeforeFieldInit static constructors (plain + closed generic) rejected WITHOUT running .cctor
         _explicitCctorRan = false;
+        _genericExplicitCctorRan = false;
         MethodInfo ping = typeof(ExplicitCctorFixture).GetMethod(nameof(ExplicitCctorFixture.Ping))!;
         Assert(!JitReflectionKeys.IsCompilableForPrewarm(ping), "Method on explicit non-BeforeFieldInit type must be skipped");
         Assert(!_explicitCctorRan, "IsCompilableForPrewarm must NOT invoke the type's .cctor");
 
+        MethodInfo genTouch = typeof(GenericExplicitCctorFixture<int>).GetMethod(nameof(GenericExplicitCctorFixture<int>.Touch))!;
+        Assert(!JitReflectionKeys.IsCompilableForPrewarm(genTouch), "Method on closed generic explicit non-BeforeFieldInit type must be skipped");
+        Assert(!_genericExplicitCctorRan, "IsCompilableForPrewarm must NOT invoke generic type's .cctor");
+
         ConstructorInfo bfiCctor = typeof(BeforeFieldInitFixture).TypeInitializer!;
         Assert(!JitReflectionKeys.IsCompilableForPrewarm(bfiCctor), "Static constructor itself must always be skipped");
+
+        Assert(!JitReflectionKeys.IsCompilableForPrewarm(typeof(AbstractFixture).GetMethod(nameof(AbstractFixture.Compute))!), "Abstract method must be skipped");
+        Assert(!JitReflectionKeys.IsCompilableForPrewarm(typeof(Action).GetMethod("Invoke")!), "Delegate Runtime Invoke must be skipped");
+        Assert(!JitReflectionKeys.IsCompilableForPrewarm(typeof(JitPrewarmTests).GetMethod(nameof(EngineFixesJitRecordSize), BindingFlags.Static | BindingFlags.NonPublic)!), "P/Invoke method must be skipped");
 
         MethodInfo bfiMethod = typeof(BeforeFieldInitFixture).GetMethod(nameof(BeforeFieldInitFixture.Add))!;
         Assert(JitReflectionKeys.IsCompilableForPrewarm(bfiMethod), "Normal method on BeforeFieldInit type must be compilable");
@@ -244,6 +301,65 @@ internal static class JitPrewarmTests
             Assert(resolved!.MethodHandle.Value == orig.MethodHandle.Value, $"MethodHandle mismatch for {orig}");
         }
 
+#if HAS_MONOMOD
+        // P0-1 (BepInEx Preloader Assembly.Load(byte[])): empty-Location non-dynamic assembly MUST be keyable & resolvable!
+        {
+            byte[] peBytes;
+            using (var cecilAsm = Mono.Cecil.AssemblyDefinition.CreateAssembly(
+                new Mono.Cecil.AssemblyNameDefinition("EfPreloaderMemProbe", new Version(1, 0, 0, 0)),
+                "EfPreloaderMemProbe.dll",
+                Mono.Cecil.ModuleKind.Dll))
+            {
+                var objRef = cecilAsm.MainModule.TypeSystem.Object;
+                var voidRef = cecilAsm.MainModule.TypeSystem.Void;
+                var typeDef = new Mono.Cecil.TypeDefinition("ProbeNs", "ProbeType",
+                    Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Abstract | Mono.Cecil.TypeAttributes.Sealed, objRef);
+                var methodDef = new Mono.Cecil.MethodDefinition("Ping",
+                    Mono.Cecil.MethodAttributes.Public | Mono.Cecil.MethodAttributes.Static, voidRef);
+                methodDef.Body.GetILProcessor().Emit(Mono.Cecil.Cil.OpCodes.Ret);
+                typeDef.Methods.Add(methodDef);
+                cecilAsm.MainModule.Types.Add(typeDef);
+                using var ms = new MemoryStream();
+                cecilAsm.Write(ms);
+                peBytes = ms.ToArray();
+            }
+
+            Assembly memAsm = Assembly.Load(peBytes);
+            gen++; // simulate AppDomain.AssemblyLoad notification
+            Assert(string.IsNullOrEmpty(memAsm.Location), "Byte-array loaded assembly must have empty Location");
+            MethodInfo memPing = memAsm.GetType("ProbeNs.ProbeType")!.GetMethod("Ping")!;
+            JitMethodKey memKey = keys.KeyOf(memPing);
+            Assert(keys.Resolve(memKey, out MethodBase? memResolved, out string? memDetail) == JitResolveStatus.Resolved
+                && memResolved != null && memResolved.MethodHandle.Value == memPing.MethodHandle.Value,
+                $"Empty-Location Assembly.Load(byte[]) must round-trip cleanly (detail={memDetail})");
+
+            // Ephemeral DMDASM.* byte[] assembly MUST still be rejected
+            byte[] dmdBytes;
+            using (var cecilDmd = Mono.Cecil.AssemblyDefinition.CreateAssembly(
+                new Mono.Cecil.AssemblyNameDefinition("DMDASM.12345678.Cecil", new Version(1, 0, 0, 0)),
+                "DMDASM.12345678.Cecil.dll",
+                Mono.Cecil.ModuleKind.Dll))
+            {
+                var objRef = cecilDmd.MainModule.TypeSystem.Object;
+                var voidRef = cecilDmd.MainModule.TypeSystem.Void;
+                var typeDef = new Mono.Cecil.TypeDefinition("DmdNs", "DmdType",
+                    Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Abstract | Mono.Cecil.TypeAttributes.Sealed, objRef);
+                var methodDef = new Mono.Cecil.MethodDefinition("Run",
+                    Mono.Cecil.MethodAttributes.Public | Mono.Cecil.MethodAttributes.Static, voidRef);
+                methodDef.Body.GetILProcessor().Emit(Mono.Cecil.Cil.OpCodes.Ret);
+                typeDef.Methods.Add(methodDef);
+                cecilDmd.MainModule.Types.Add(typeDef);
+                using var ms = new MemoryStream();
+                cecilDmd.Write(ms);
+                dmdBytes = ms.ToArray();
+            }
+            Assembly dmdAsm = Assembly.Load(dmdBytes);
+            gen++;
+            AssertThrows<NotSupportedException>(() => keys.KeyOf(dmdAsm.GetType("DmdNs.DmdType")!.GetMethod("Run")!),
+                "Ephemeral DMDASM.* assembly must be rejected");
+        }
+#endif
+
         // DynamicMethod & open generic rejected
         var dm = new DynamicMethod("probe_dm", typeof(void), Type.EmptyTypes, typeof(JitPrewarmTests).Module);
         dm.GetILGenerator().Emit(OpCodes.Ret);
@@ -264,10 +380,17 @@ internal static class JitPrewarmTests
         AssertThrows<NotSupportedException>(() => keys.KeyOf(dynType), "Dynamic assembly type must be rejected");
         AssertThrows<NotSupportedException>(() => keys.KeyOf(dynType.GetMethod("Foo")!), "Dynamic assembly method must be rejected");
 
-        // Excluded assembly rejected
+        // P1-1: Excluded assembly rejected in declaring position, generic argument position, AND Resolve()!
         string selfAsmName = typeof(JitPrewarmTests).Assembly.GetName().Name!;
         var selfExcluded = new JitReflectionKeys(excludedAssemblies: new[] { selfAsmName });
-        AssertThrows<NotSupportedException>(() => selfExcluded.KeyOf(bfiMethod), "Excluded assembly must be rejected");
+        AssertThrows<NotSupportedException>(() => selfExcluded.KeyOf(bfiMethod), "Excluded declaring assembly must be rejected");
+        AssertThrows<NotSupportedException>(() => selfExcluded.KeyOf(typeof(BeforeFieldInitFixture)), "Excluded type must be rejected");
+        MethodInfo listAddExcluded = typeof(List<BeforeFieldInitFixture>).GetMethod("Add")!;
+        AssertThrows<NotSupportedException>(() => selfExcluded.KeyOf(listAddExcluded), "Generic arg from excluded assembly must be rejected");
+
+        JitMethodKey validListKey = keys.KeyOf(listAddExcluded);
+        Assert(selfExcluded.Resolve(validListKey, out _, out _) == JitResolveStatus.Unresolvable,
+            "Resolve() must return Unresolvable (not AssemblyUnavailable) for keys referencing excluded assemblies");
 
         // P2-3: Corrupted key omitting generic arguments must NOT resolve as open generic
         var openKey = new JitMethodKey(
@@ -276,12 +399,14 @@ internal static class JitPrewarmTests
             typeof(List<>).GetMethod("Add")!.MetadataToken);
         Assert(keys.Resolve(openKey, out _, out _) == JitResolveStatus.Unresolvable, "Omitted generic args must return Unresolvable");
 
-        // Unknown assembly -> AssemblyUnavailable; bad MVID -> MvidMismatch; constraint violation -> Unresolvable
+        // Unknown assembly -> AssemblyUnavailable; bad MVID -> MvidMismatch (memoized cleanly); constraint violation -> Unresolvable
         var missingAsm = new JitMethodKey("NonExistent.Assembly.For.Test", Guid.NewGuid(), 0x06000001);
         Assert(keys.Resolve(missingAsm, out _, out _) == JitResolveStatus.AssemblyUnavailable, "Unknown assembly must return AssemblyUnavailable");
+        Assert(keys.Resolve(missingAsm, out _, out _) == JitResolveStatus.AssemblyUnavailable, "Repeated unknown assembly must stay AssemblyUnavailable");
 
         var wrongMvid = new JitMethodKey(selfAsmName, Guid.NewGuid(), bfiMethod.MetadataToken);
         Assert(keys.Resolve(wrongMvid, out _, out _) == JitResolveStatus.MvidMismatch, "Mismatched MVID must return MvidMismatch");
+        Assert(keys.Resolve(wrongMvid, out _, out _) == JitResolveStatus.MvidMismatch, "Memoized MvidMismatch must persist across calls");
 
         // Constraint violation: Nullable<string>
         Guid corlibMvid = typeof(int).Module.ModuleVersionId;
@@ -292,21 +417,24 @@ internal static class JitPrewarmTests
     }
 
     // =========================================================================
-    // 5. MethodStore semantics, canonical dedup (P2-1), long.MaxValue (P2-5)
+    // 5. MethodStore semantics, canonical dedup (P2-1), long.MaxValue (P2-5), excluded generic args (P1-1)
     // =========================================================================
 
     internal static void TestMethodStoreSemantics()
     {
         Guid mvid = Guid.Parse("8ce0bd04-a7a0-4b4b-9395-538239d3fdd8");
-        string kA = new JitMethodKey("AsmA", mvid, 0x06000001).ToString();
+        string kA = new JitMethodKey("AsmA", mvid, 0x060000AB).ToString();
         string kB = new JitMethodKey("AsmB", mvid, 0x06000002).ToString();
         string kC = new JitMethodKey("FuckThisJIT", mvid, 0x06000003).ToString();
+        string kD = new JitMethodKey("mscorlib", mvid, 0x06000004,
+            new[] { JitTypeKey.SzArray(JitTypeKey.Definition("FuckThisJIT", mvid, 0x0200000D)) }).ToString();
 
         var store = new JitMethodStore();
         Assert(store.Add(kA, 1), "First add kA tier 1");
         Assert(!store.Add(kA, 1), "Duplicate kA tier 1 no-op");
         Assert(store.Add(kB, 0), "First add kB tier 0");
         Assert(store.Add(kC, 0), "First add kC tier 0");
+        Assert(store.Add(kD, 1), "First add kD (mscorlib<FuckThisJIT[]>) tier 1");
 
         // Quarantine kA, then promote kA to tier 0: quarantine must stay true
         Assert(store.TryGet(kA, out JitMethodEntry? entryA) && entryA != null, "TryGet kA");
@@ -315,25 +443,46 @@ internal static class JitPrewarmTests
         Assert(entryA!.Tier == 0 && entryA.Quarantined, "Tier 0 promotion must preserve quarantine");
         Assert(!store.Add(kA, 1), "Must never demote 0 -> 1");
 
+        // Stale/detached entry Quarantine & Evict must be no-ops
+        Assert(store.TryGet(kB, out JitMethodEntry? entryB) && entryB != null, "TryGet kB");
+        store.MarkClean();
+        Assert(store.Evict(entryB!), "Evict kB");
+        store.MarkClean();
+        Assert(!store.Quarantine(entryB!), "Quarantining evicted entry must return false");
+        Assert(!store.Evict(entryB!), "Double evict must return false");
+        Assert(!store.Dirty, "No-op Quarantine/Evict must not flip Dirty");
+        Assert(store.Add(kB, 0), "Re-add kB");
+
         // Prewarm order excludes quarantined and orders tier 0 before tier 1
         JitMethodEntry[] order = store.BuildPrewarmOrder(out int qCount);
-        Assert(qCount == 1 && order.Length == 2 && order[0].Key == kB && order[1].Key == kC, "Prewarm order mismatch");
+        Assert(qCount == 1 && order.Length == 3 && order[0].Key == kC && order[1].Key == kB && order[2].Key == kD, "Prewarm order mismatch");
 
-        // RemoveExcludedAssemblies
+        // P1-1: RemoveExcludedAssemblies must strip BOTH declaring-level (kC) AND generic-arg (kD)!
         int stripped = store.RemoveExcludedAssemblies(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "FuckThisJIT" });
-        Assert(stripped == 1 && store.Count == 2 && !store.TryGet(kC, out _), "RemoveExcludedAssemblies failed");
+        Assert(stripped == 2 && store.Count == 2 && !store.TryGet(kC, out _) && !store.TryGet(kD, out _),
+            $"RemoveExcludedAssemblies must strip both declaring and generic-arg references (stripped={stripped})");
 
-        // P2-1: Non-canonical keys (uppercase MVID/token, %41='A', [02]) canonicalize and merge cleanly
+        // MarkCleanIfUnchanged must NOT clear Dirty when ChangeVersion advanced
+        long snapVer = store.ChangeVersion;
+        store.Add(kC, 1);
+        store.MarkCleanIfUnchanged(snapVer);
+        Assert(store.Dirty, "MarkCleanIfUnchanged must stay dirty when ChangeVersion advanced");
+        store.MarkCleanIfUnchanged(store.ChangeVersion);
+        Assert(!store.Dirty, "MarkCleanIfUnchanged must clear Dirty when version matches");
+
+        // P2-1: Non-canonical keys (uppercase MVID & token 060000AB, %41='A', [02] rank) canonicalize and merge cleanly
+        string arrKey = new JitMethodKey("AsmA", mvid, 0x060000AB,
+            new[] { JitTypeKey.MultiArray(JitTypeKey.Definition("AsmA", mvid, 0x02000001), 2) }).ToString();
         string nonCanonical =
             "#ftj-methods\t1\n" +
             "#key\ttier\tsequence\tquarantined\n" +
-            "%41smA;8CE0BD04A7A04B4B9395538239D3FDD8;06000001\t1\t5\t0\n" +
-            "AsmA;8ce0bd04a7a04b4b9395538239d3fdd8;06000001\t0\t9\t1\n" +
+            "%41smA;8CE0BD04A7A04B4B9395538239D3FDD8;060000AB<(%41smA;8CE0BD04A7A04B4B9395538239D3FDD8;02000001)[02]>\t1\t5\t0\n" +
+            arrKey + "\t0\t9\t1\n" +
             "malformed_line_only_one_col\n";
         JitMethodStore read = JitMethodStore.Read(new StringReader(nonCanonical), out int malformed);
         Assert(malformed == 1, $"Expected 1 malformed line, got {malformed}");
         Assert(read.Count == 1 && read.Dirty, "Canonical merge should yield 1 dirty entry");
-        Assert(read.TryGet(kA, out JitMethodEntry? merged) && merged != null, "Merged entry must be keyed canonically");
+        Assert(read.TryGet(arrKey, out JitMethodEntry? merged) && merged != null, "Merged entry must be keyed canonically");
         Assert(merged!.Tier == 0 && merged.Sequence == 5 && merged.Quarantined, "Merged tier/seq/quarantine mismatch");
 
         // P2-5: Sequence == long.MaxValue must renumber safely and not overflow to negative!
@@ -354,7 +503,7 @@ internal static class JitPrewarmTests
     }
 
     // =========================================================================
-    // 6. Store file atomic persistence & JitAsyncStoreSaver
+    // 6. Store file atomic persistence, off-thread sort, & JitAsyncStoreSaver (P1-7, P1-8, P1-9)
     // =========================================================================
 
     internal static void TestMethodStoreFileAndAsyncSaver()
@@ -376,7 +525,7 @@ internal static class JitPrewarmTests
             Assert(!(raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF), "Saved file must be BOM-free UTF-8");
             Assert(Directory.GetFiles(tempDir, "*.tmp*").Length == 0, "No leftover temp files after Save");
 
-            // Async saver coalescing & replacement
+            // Async saver coalescing, off-thread sort parity, & FlushAndStop
             var saver = new JitAsyncStoreSaver();
             for (int i = 2; i <= 10; i++)
             {
@@ -384,17 +533,66 @@ internal static class JitPrewarmTests
                 JitMethodEntrySnapshot[] snap = empty.SnapshotForSave(out long ver);
                 saver.Enqueue(cachePath, snap, ver);
             }
-            saver.WaitForIdle(5000);
+            Assert(saver.WaitForIdle(5000), "WaitForIdle must return true");
             Assert(saver.TryConsumeCompleted(out long savedVer, out Exception? err) && err == null && savedVer == empty.ChangeVersion,
                 $"Async saver failed: err={err?.Message}, savedVer={savedVer}, expected={empty.ChangeVersion}");
             empty.MarkCleanIfUnchanged(savedVer);
             Assert(!empty.Dirty, "MarkCleanIfUnchanged must clear Dirty when version matches");
             Assert(Directory.GetFiles(tempDir, "*.tmp*").Length == 0, "No leftover temp files after async save");
 
-            JitMethodStore reloaded = JitMethodStoreFile.Load(cachePath, out int m1);
-            Assert(m1 == 0 && reloaded.Count == 10, $"Expected 10 entries on reload, got {reloaded.Count} (malformed={m1})");
+            // Verify off-thread sorted file matches synchronous Write() byte-for-byte
+            var expectedWriter = new StringWriter();
+            empty.Write(expectedWriter);
+            string diskText = File.ReadAllText(cachePath, new UTF8Encoding(false));
+            Assert(diskText == expectedWriter.ToString(), "Off-thread sorted SaveSnapshot output must match Write() byte-for-byte");
 
-            // BOM-prefixed input file loads cleanly
+            // P1-7: FlushAndStop persists final snapshot and blocks later enqueues
+            empty.Add(new JitMethodKey("Asm1", mvid, 0x06000011), 0);
+            JitMethodEntrySnapshot[] finalSnap = empty.SnapshotForSave(out long finalVer);
+            Assert(saver.FlushAndStop(cachePath, finalSnap, finalVer, 5000), "FlushAndStop must return true");
+            empty.Add(new JitMethodKey("Asm1", mvid, 0x06000012), 0);
+            saver.Enqueue(cachePath, empty.SnapshotForSave(out long postStopVer), postStopVer); // must be ignored after stop
+            Assert(saver.WaitForIdle(1000), "Post-stop saver must stay idle");
+            JitMethodStore reloaded = JitMethodStoreFile.Load(cachePath, out int m1);
+            Assert(m1 == 0 && reloaded.Count == 11, $"Expected 11 entries after FlushAndStop, got {reloaded.Count} (malformed={m1})");
+
+            // P1-7: Concurrent SaveSnapshot calls use unique temp files without colliding
+            Task tA = Task.Run(() => JitMethodStoreFile.SaveSnapshot(cachePath, reloaded.SnapshotForSave(out _)));
+            Task tB = Task.Run(() => JitMethodStoreFile.SaveSnapshot(cachePath, reloaded.SnapshotForSave(out _)));
+            Task.WaitAll(tA, tB);
+            Assert(Directory.GetFiles(tempDir, "*.tmp*").Length == 0, "No leftover temp files after concurrent saves");
+
+            // P1-8: Fail-then-succeed in WorkerLoop must clear stale _lastError before TryConsumeCompleted
+            int calls = 0;
+            using var enteredCall1 = new ManualResetEventSlim(false);
+            using var gate = new ManualResetEventSlim(false);
+            var flakySaver = new JitAsyncStoreSaver((_, _) =>
+            {
+                int c = Interlocked.Increment(ref calls);
+                if (c == 1)
+                {
+                    enteredCall1.Set();
+                    gate.Wait(2000);
+                    throw new IOException("transient failure");
+                }
+            });
+            flakySaver.Enqueue(cachePath, Array.Empty<JitMethodEntrySnapshot>(), 1);
+            Assert(enteredCall1.Wait(2000), "Worker must enter call 1 before queuing call 2");
+            flakySaver.Enqueue(cachePath, Array.Empty<JitMethodEntrySnapshot>(), 2);
+            gate.Set();
+            Assert(flakySaver.WaitForIdle(5000), "Flaky saver must become idle");
+            Assert(flakySaver.TryConsumeCompleted(out long flakyVer, out Exception? flakyErr), "Expected completion result");
+            Assert(flakyVer == 2 && flakyErr == null, $"Subsequent success must clear stale error (ver={flakyVer}, err={flakyErr?.Message})");
+
+            // P1-7: WaitForIdle returns false on timeout while writer is blocked, then true once unblocked
+            using var slowGate = new ManualResetEventSlim(false);
+            var slowSaver = new JitAsyncStoreSaver((_, _) => slowGate.Wait(5000));
+            slowSaver.Enqueue(cachePath, Array.Empty<JitMethodEntrySnapshot>(), 1);
+            Assert(!slowSaver.WaitForIdle(25), "WaitForIdle must return false when worker exceeds timeout");
+            slowGate.Set();
+            Assert(slowSaver.WaitForIdle(5000), "WaitForIdle must return true once worker finishes");
+
+            // BOM-prefixed + CRLF input file loads cleanly
             string bomPath = Path.Combine(tempDir, "bom.tsv");
             File.WriteAllText(bomPath, "#ftj-methods\t1\r\n" + new JitMethodKey("Asm1", mvid, 0x06000099) + "\t1\t0\t0\r\n", new UTF8Encoding(true));
             JitMethodStore bomLoaded = JitMethodStoreFile.Load(bomPath, out int mBom);
@@ -407,7 +605,7 @@ internal static class JitPrewarmTests
     }
 
     // =========================================================================
-    // 7. TimeSlice bounds & overflow protection (P2-6)
+    // 7. TimeSlice bounds & overflow protection (P2-6, P2-8)
     // =========================================================================
 
     internal static void TestTimeSliceBounds()
@@ -416,6 +614,7 @@ internal static class JitPrewarmTests
         Assert(JitTimeSlice.Start(-5d).IsExpired(), "Negative slice must start expired");
         Assert(JitTimeSlice.Start(double.NaN).IsExpired(), "NaN slice must start expired");
         Assert(JitTimeSlice.Start(double.PositiveInfinity).IsExpired(), "+Inf slice must start expired");
+        Assert(!JitTimeSlice.Start(double.MaxValue).IsExpired(), "double.MaxValue slice must clamp cleanly without overflow");
 
         JitTimeSlice parent = JitTimeSlice.FromTicks(1000L, 100L);
         Assert(!parent.IsExpired(1099L) && parent.IsExpired(1100L), "Parent deadline mismatch");
@@ -432,8 +631,12 @@ internal static class JitPrewarmTests
         JitTimeSlice nan = parent.Portion(double.NaN);
         Assert(nan.IsExpired(1000L), "NaN portion must clamp to 0");
 
-        // Overflow saturation near long.MaxValue
+        // Overflow saturation near long.MaxValue AND negative startTicks (P2-8)
         JitTimeSlice sat = JitTimeSlice.FromTicks(long.MaxValue - 10L, 1000L);
-        Assert(!sat.IsExpired(long.MaxValue - 5L) && sat.IsExpired(long.MaxValue), "FromTicks overflow must saturate");
+        Assert(!sat.IsExpired(long.MaxValue - 5L) && sat.IsExpired(long.MaxValue), "FromTicks positive overflow must saturate");
+
+        JitTimeSlice negStart = JitTimeSlice.FromTicks(-100L, 50L);
+        Assert(!negStart.IsExpired(-51L) && negStart.IsExpired(-50L) && negStart.IsExpired(0L),
+            "FromTicks with negative startTicks must not overflow deadline to long.MaxValue");
     }
 }

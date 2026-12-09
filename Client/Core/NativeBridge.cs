@@ -90,6 +90,9 @@ internal static class NativeBridge
     private static extern void EngineFixesJitSetRecording(int enabled);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesJitStopRecordingForFlush();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void EngineFixesJitSetPhase(int phase);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -480,6 +483,13 @@ internal static class NativeBridge
         if (!Available)
             return;
         EngineFixesJitSetRecording(enabled ? 1 : 0);
+    }
+
+    public static void JitStopRecordingForFlush()
+    {
+        if (!Available)
+            return;
+        EngineFixesJitStopRecordingForFlush();
     }
 
     public static void JitSetPhase(bool inRaid)

@@ -68,6 +68,25 @@ internal sealed class JitTypeKey : IEquatable<JitTypeKey>
     internal JitTypeKey? Element { get; }
     internal int Rank { get; }
 
+    /// <summary>True when this type or any nested generic argument belongs to an assembly in <paramref name="assemblies"/>.</summary>
+    internal bool ReferencesAnyAssembly(ISet<string> assemblies)
+    {
+        JitTypeKey cur = this;
+        while (cur.Kind != JitTypeKeyKind.Definition)
+            cur = cur.Element!;
+
+        if (assemblies.Contains(cur.AssemblyName))
+            return true;
+
+        for (int i = 0; i < cur._arguments.Length; i++)
+        {
+            if (cur._arguments[i].ReferencesAnyAssembly(assemblies))
+                return true;
+        }
+
+        return false;
+    }
+
     internal static JitTypeKey Definition(string assemblyName, Guid mvid, int token, JitTypeKey[]? arguments = null)
     {
         if (string.IsNullOrEmpty(assemblyName))

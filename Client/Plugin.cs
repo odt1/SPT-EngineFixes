@@ -62,7 +62,7 @@ public sealed class Plugin : BaseUnityPlugin
             return;
         }
 
-        var ejectedWarnings = new List<string>(2);
+        var ejectedWarnings = new List<string>(3);
         if (!TryHandleSupersededPlugin(
                 FuckThisLoadingScreenGuid,
                 "FuckThisLoadingScreen",
@@ -86,7 +86,7 @@ public sealed class Plugin : BaseUnityPlugin
                 "BepInEx/plugins/FuckThisJIT",
                 ejectedWarnings,
                 afterEject: () => NativeBridge.TrySilenceLegacyFtjNative(),
-                extraLogDetail: " Delete BepInEx/plugins/FuckThisJIT to also remove its idle native Mono profiler DLL from startup."))
+                extraLogDetail: " (this also removes its idle native Mono profiler DLL from startup)"))
             return;
 
         Settings.Init(Config);
@@ -491,6 +491,7 @@ public sealed class Plugin : BaseUnityPlugin
     private static void NotifyRaidStart()
     {
         LoadingFixes.OnRaidStart();
+        JitPrewarmOpt.OnRaidLoadingStarted();
         if (!RuntimeGate.IsHeadless)
         {
             CameraCullTracker.ResetGlobalSuspend();
@@ -815,7 +816,7 @@ public sealed class Plugin : BaseUnityPlugin
         string ver = pluginInfo.Metadata?.Version?.ToString() ?? "unknown";
         Logger.LogWarning(
             $"EngineFixes includes {displayName} ({sectionsLabel}) and automatically disabled standalone {displayName} {ver} " +
-            $"(all Harmony patches removed) so EngineFixes' updated code runs cleanly. You can safely delete {folderHint}.{extraLogDetail ?? string.Empty}");
+            $"(all Harmony patches removed) so EngineFixes' updated code runs cleanly. You can safely delete {folderHint}{extraLogDetail ?? string.Empty}.");
         ejectedWarnings.Add($"EngineFixes auto-disabled standalone {displayName}; you can safely delete it.");
         return true;
     }

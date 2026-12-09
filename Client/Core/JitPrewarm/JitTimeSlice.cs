@@ -17,7 +17,7 @@ internal readonly struct JitTimeSlice
     {
         _startTicks = startTicks;
         _budgetTicks = budgetTicks < 0L ? 0L : budgetTicks;
-        _deadlineTicks = _budgetTicks > long.MaxValue - startTicks
+        _deadlineTicks = startTicks > 0L && _budgetTicks > long.MaxValue - startTicks
             ? long.MaxValue
             : startTicks + _budgetTicks;
     }

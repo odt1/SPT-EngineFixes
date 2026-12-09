@@ -2,8 +2,8 @@
 //
 // Observes Mono JIT method completions via mono-2.0-bdwgc.dll's profiler API, filters out
 // tokenless wrappers and dynamic-image methods lock-free inside the callback, deduplicates
-// by MonoMethod* pointer with main-thread+raid tier promotion, and hands records to managed
-// code in bounded batches via EngineFixesJitDrain.
+// by MonoMethod* pointer with single-event main-thread+raid tier promotion, and hands
+// records to managed code via EngineFixesJitDrain.
 //
 // Verified against EFT 0.16.9.40743 mono-2.0-bdwgc.dll (84118EDF9E7A43D6B39AAD583715AA2F1):
 // - mono_profiler_set_{jit_done,method_free}_callback CAS-swaps the callback pointer and
@@ -11,6 +11,13 @@
 //   0.00% runtime overhead while EngineFixesNative.dll stays mapped until OS exit.
 // - mono_method_get_token, mono_method_get_class, mono_class_get_type, mono_class_get_image,
 //   and mono_image_is_dynamic are 1-2 instruction lock-free field reads.
+//
+// Concurrency & lock hierarchy:
+// - Strict lock order: g_lifecycle_lock -> g_queue_lock (callbacks NEVER take g_lifecycle_lock).
+// - on_jit_done re-checks g_recording inside g_queue_lock so StopRecordingForFlush / SetRecording(0)
+//   form a strict stop barrier against concurrent worker JIT completions.
+// - on_method_free stays attached across StopRecordingForFlush -> Drain flush on Shutdown, and is
+//   detached only AFTER g_queue.pending and g_queue.seen are cleared under g_queue_lock.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -119,9 +126,19 @@ static void queue_destroy(EfJitQueue *q)
     memset(q, 0, sizeof(*q));
 }
 
+static void queue_clear_all(EfJitQueue *q)
+{
+    if (q->seen != NULL && q->seen_cap > 0)
+        memset(q->seen, 0, q->seen_cap * sizeof(EfSeenSlot));
+    q->seen_live = 0;
+    q->seen_tombstones = 0;
+    q->pending_head = 0;
+    q->pending_tail = 0;
+}
+
 static int queue_rehash(EfJitQueue *q, size_t new_cap)
 {
-    if (new_cap > EF_JIT_MAX_SEEN_CAP)
+    if (new_cap == 0 || new_cap > EF_JIT_MAX_SEEN_CAP)
         return 0;
 
     EfSeenSlot *next = (EfSeenSlot *)ef_alloc_zero(new_cap * sizeof(EfSeenSlot));
@@ -155,36 +172,47 @@ static int queue_push_pending(EfJitQueue *q, void *method, uint32_t flags)
 {
     if (q->pending_tail == q->pending_cap)
     {
-        if (q->pending_head > 0)
+        size_t live = q->pending_tail - q->pending_head;
+        /* Compact in place only when at least half the buffer is free or we are at the ceiling,
+           avoiding quadratic memmove churn when draining small slices from a near-full queue. */
+        if (q->pending_head > 0 && (q->pending_head >= q->pending_cap / 2 || q->pending_cap >= EF_JIT_MAX_PENDING_CAP))
         {
-            size_t count = q->pending_tail - q->pending_head;
-            if (count > 0)
-                memmove(q->pending, q->pending + q->pending_head, count * sizeof(EfJitRecord));
+            if (live > 0)
+                memmove(q->pending, q->pending + q->pending_head, live * sizeof(EfJitRecord));
             q->pending_head = 0;
-            q->pending_tail = count;
+            q->pending_tail = live;
+        }
+        else if (q->pending_cap < EF_JIT_MAX_PENDING_CAP)
+        {
+            size_t new_cap = q->pending_cap * 2;
+            if (new_cap > EF_JIT_MAX_PENDING_CAP)
+                new_cap = EF_JIT_MAX_PENDING_CAP;
+            EfJitRecord *grown = (EfJitRecord *)ef_alloc_zero(new_cap * sizeof(EfJitRecord));
+            if (grown != NULL)
+            {
+                if (live > 0)
+                    memcpy(grown, q->pending + q->pending_head, live * sizeof(EfJitRecord));
+                ef_free(q->pending);
+                q->pending = grown;
+                q->pending_cap = new_cap;
+                q->pending_head = 0;
+                q->pending_tail = live;
+            }
+            else if (q->pending_head > 0)
+            {
+                /* OOM fallback: reclaim any space at the front before dropping. */
+                if (live > 0)
+                    memmove(q->pending, q->pending + q->pending_head, live * sizeof(EfJitRecord));
+                q->pending_head = 0;
+                q->pending_tail = live;
+            }
         }
     }
 
     if (q->pending_tail == q->pending_cap)
     {
-        if (q->pending_cap >= EF_JIT_MAX_PENDING_CAP)
-        {
-            q->dropped++;
-            return 0;
-        }
-        size_t new_cap = q->pending_cap * 2;
-        if (new_cap > EF_JIT_MAX_PENDING_CAP)
-            new_cap = EF_JIT_MAX_PENDING_CAP;
-        EfJitRecord *grown = (EfJitRecord *)ef_alloc_zero(new_cap * sizeof(EfJitRecord));
-        if (grown == NULL)
-        {
-            q->dropped++;
-            return 0;
-        }
-        memcpy(grown, q->pending, q->pending_tail * sizeof(EfJitRecord));
-        ef_free(q->pending);
-        q->pending = grown;
-        q->pending_cap = new_cap;
+        q->dropped++;
+        return 0;
     }
 
     EfJitRecord *slot = &q->pending[q->pending_tail++];
@@ -200,19 +228,14 @@ static void queue_record(EfJitQueue *q, void *method, uint32_t flags)
     if (key <= 1u || q->seen == NULL)
         return;
 
-    /* Maintain load factor <= 0.70 (live + tombstones). */
+    /* Maintain load factor <= 0.70 (live + tombstones), compacting tombstones even at max cap. */
     if ((q->seen_live + q->seen_tombstones + 1) * 10 >= q->seen_cap * 7)
     {
         size_t target_cap = (q->seen_live * 10 >= q->seen_cap * 5) ? (q->seen_cap * 2) : q->seen_cap;
-        if (!queue_rehash(q, target_cap))
-        {
-            /* If at max cap, still allow in-place updates; reject new inserts only if table is near-full. */
-            if (q->seen_live + q->seen_tombstones + 1 >= q->seen_cap)
-            {
-                q->dropped++;
-                return;
-            }
-        }
+        if (target_cap > EF_JIT_MAX_SEEN_CAP)
+            target_cap = EF_JIT_MAX_SEEN_CAP;
+        if (target_cap != q->seen_cap || q->seen_tombstones > 0)
+            queue_rehash(q, target_cap);
     }
 
     size_t mask = q->seen_cap - 1;
@@ -230,20 +253,30 @@ static void queue_record(EfJitQueue *q, void *method, uint32_t flags)
             if ((prev & EF_JIT_TIER0_MASK) != EF_JIT_TIER0_MASK
                 && (flags & EF_JIT_TIER0_MASK) == EF_JIT_TIER0_MASK)
             {
+                if (!queue_push_pending(q, method, flags))
+                    return;
                 q->seen[idx].flags = (uint8_t)flags;
-                queue_push_pending(q, method, flags);
             }
             return;
         }
         if (cur == 0)
         {
+            /* Keep at least 1 empty slot so linear probing always terminates. */
+            if (first_tomb == (size_t)-1 && q->seen_live + q->seen_tombstones + 1 >= q->seen_cap)
+            {
+                q->dropped++;
+                return;
+            }
+
+            if (!queue_push_pending(q, method, flags))
+                return;
+
             size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
             if (first_tomb != (size_t)-1)
                 q->seen_tombstones--;
             q->seen[dst].key = key;
             q->seen[dst].flags = (uint8_t)flags;
             q->seen_live++;
-            queue_push_pending(q, method, flags);
             return;
         }
         if (cur == 1u && first_tomb == (size_t)-1)
@@ -258,7 +291,7 @@ static void queue_record(EfJitQueue *q, void *method, uint32_t flags)
 static void queue_scrub_freed(EfJitQueue *q, void *method)
 {
     uintptr_t key = (uintptr_t)method;
-    if (key <= 1u || q->seen == NULL)
+    if (key <= 1u || q->seen == NULL || q->seen_live == 0)
         return;
 
     size_t mask = q->seen_cap - 1;
@@ -313,12 +346,6 @@ static int queue_drain(EfJitQueue *q, EfJitRecord *out_buf, int capacity)
     return written;
 }
 
-static void queue_discard_pending(EfJitQueue *q)
-{
-    q->pending_head = 0;
-    q->pending_tail = 0;
-}
-
 /* -------------------------------------------------------------------------
  * Mono profiler types & globals
  * ------------------------------------------------------------------------- */
@@ -350,12 +377,13 @@ static EfJitQueue g_queue;
 
 static void *g_profiler_handle = NULL;
 static int g_installed = 0;
-static int g_callbacks_attached = 0;
+static int g_jit_done_attached = 0;
+static int g_method_free_attached = 0;
 static DWORD g_suppress_tls = TLS_OUT_OF_INDEXES;
 
-static volatile LONG g_recording = 0;
-static volatile LONG g_phase = EF_JIT_PHASE_MENU;
-static volatile LONG g_main_tid = 0;
+static int g_recording = 0;
+static int g_phase = EF_JIT_PHASE_MENU;
+static uint32_t g_main_tid = 0;
 
 static char g_last_error[256] = "";
 
@@ -397,40 +425,50 @@ static void on_jit_done(void *prof, void *method, void *jinfo)
     (void)prof;
     (void)jinfo;
 
-    if (InterlockedCompareExchange(&g_recording, 0, 0) == 0)
+    if (__atomic_load_n(&g_recording, __ATOMIC_ACQUIRE) == 0)
         return;
     if (method == NULL)
         return;
+
+    DWORD saved_err = GetLastError();
     if (g_suppress_tls != TLS_OUT_OF_INDEXES && (intptr_t)TlsGetValue(g_suppress_tls) > 0)
-        return;
+        goto restore_err;
 
     if (fn_method_get_token(method) == 0)
-        return;
+        goto restore_err;
     void *klass = fn_method_get_class(method);
     if (klass == NULL)
-        return;
+        goto restore_err;
     void *image = fn_class_get_image(klass);
     if (image == NULL || fn_image_is_dynamic(image) != 0)
-        return;
+        goto restore_err;
 
     uint32_t flags = 0;
-    LONG main_tid = InterlockedCompareExchange(&g_main_tid, 0, 0);
-    if (main_tid != 0 && (DWORD)main_tid == GetCurrentThreadId())
+    uint32_t main_tid = __atomic_load_n(&g_main_tid, __ATOMIC_RELAXED);
+    if (main_tid != 0 && main_tid == GetCurrentThreadId())
         flags |= EF_JIT_FLAG_MAIN_THREAD;
-    if (InterlockedCompareExchange(&g_phase, 0, 0) == EF_JIT_PHASE_RAID)
+    if (__atomic_load_n(&g_phase, __ATOMIC_RELAXED) == EF_JIT_PHASE_RAID)
         flags |= EF_JIT_FLAG_IN_RAID;
 
     AcquireSRWLockExclusive(&g_queue_lock);
-    queue_record(&g_queue, method, flags);
+    /* Re-check g_recording inside g_queue_lock so StopRecordingForFlush / SetRecording(0)
+       form a strict stop barrier with zero post-stop insertions. */
+    if (__atomic_load_n(&g_recording, __ATOMIC_RELAXED) != 0)
+        queue_record(&g_queue, method, flags);
     ReleaseSRWLockExclusive(&g_queue_lock);
+
+restore_err:
+    SetLastError(saved_err);
 }
 
 static void on_method_free(void *prof, void *method)
 {
     (void)prof;
-    if (method == NULL || InterlockedCompareExchange(&g_recording, 0, 0) == 0)
+    if (method == NULL)
         return;
 
+    /* Deliberately NOT gated on g_recording: stays active during StopRecordingForFlush -> Drain
+       on shutdown so raw MonoMethod* pointers in g_queue remain scrubbed until Uninstall. */
     AcquireSRWLockExclusive(&g_queue_lock);
     queue_scrub_freed(&g_queue, method);
     ReleaseSRWLockExclusive(&g_queue_lock);
@@ -498,7 +536,10 @@ EXPORT int EngineFixesJitInstall(void)
         return 0;
     }
 
-    if (!queue_init(&g_queue, EF_JIT_INIT_SEEN_CAP, EF_JIT_INIT_PENDING_CAP))
+    AcquireSRWLockExclusive(&g_queue_lock);
+    int q_ok = queue_init(&g_queue, EF_JIT_INIT_SEEN_CAP, EF_JIT_INIT_PENDING_CAP);
+    ReleaseSRWLockExclusive(&g_queue_lock);
+    if (!q_ok)
     {
         TlsFree(tls);
         set_error("Out of memory allocating JIT profiler tables.");
@@ -519,7 +560,9 @@ EXPORT int EngineFixesJitInstall(void)
     void *handle = fn_profiler_create(NULL);
     if (handle == NULL)
     {
+        AcquireSRWLockExclusive(&g_queue_lock);
         queue_destroy(&g_queue);
+        ReleaseSRWLockExclusive(&g_queue_lock);
         TlsFree(tls);
         g_suppress_tls = TLS_OUT_OF_INDEXES;
         set_error("mono_profiler_create returned NULL.");
@@ -528,9 +571,10 @@ EXPORT int EngineFixesJitInstall(void)
     }
 
     g_profiler_handle = handle;
-    g_callbacks_attached = 0;
-    InterlockedExchange(&g_recording, 0);
-    InterlockedExchange(&g_phase, EF_JIT_PHASE_MENU);
+    g_jit_done_attached = 0;
+    g_method_free_attached = 0;
+    __atomic_store_n(&g_recording, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_phase, EF_JIT_PHASE_MENU, __ATOMIC_RELEASE);
     g_installed = 1;
 
     ReleaseSRWLockExclusive(&g_lifecycle_lock);
@@ -539,7 +583,7 @@ EXPORT int EngineFixesJitInstall(void)
 
 EXPORT void EngineFixesJitMarkMainThread(void)
 {
-    InterlockedExchange(&g_main_tid, (LONG)GetCurrentThreadId());
+    __atomic_store_n(&g_main_tid, (uint32_t)GetCurrentThreadId(), __ATOMIC_RELEASE);
 }
 
 EXPORT void EngineFixesJitSetRecording(int enabled)
@@ -553,24 +597,65 @@ EXPORT void EngineFixesJitSetRecording(int enabled)
 
     if (enabled != 0)
     {
-        InterlockedExchange(&g_recording, 1);
-        if (!g_callbacks_attached)
+        if (!g_method_free_attached)
         {
             fn_set_method_free_cb(g_profiler_handle, on_method_free);
+            g_method_free_attached = 1;
+        }
+        AcquireSRWLockExclusive(&g_queue_lock);
+        __atomic_store_n(&g_recording, 1, __ATOMIC_RELEASE);
+        ReleaseSRWLockExclusive(&g_queue_lock);
+        if (!g_jit_done_attached)
+        {
             fn_set_jit_done_cb(g_profiler_handle, on_jit_done);
-            g_callbacks_attached = 1;
+            g_jit_done_attached = 1;
         }
     }
     else
     {
-        InterlockedExchange(&g_recording, 0);
-        if (g_callbacks_attached)
+        /* 1. Detach jit_done first so no new threads enter it. */
+        if (g_jit_done_attached)
         {
             fn_set_jit_done_cb(g_profiler_handle, NULL);
+            g_jit_done_attached = 0;
+        }
+        /* 2. Synchronize with any in-flight on_jit_done under g_queue_lock and wipe pending+seen
+              so zero unscrubbed raw MonoMethod* pointers survive while method_free is detached. */
+        AcquireSRWLockExclusive(&g_queue_lock);
+        __atomic_store_n(&g_recording, 0, __ATOMIC_RELEASE);
+        queue_clear_all(&g_queue);
+        ReleaseSRWLockExclusive(&g_queue_lock);
+        /* 3. Now safe to detach method_free with 0.00% residual profiler overhead. */
+        if (g_method_free_attached)
+        {
             fn_set_method_free_cb(g_profiler_handle, NULL);
-            g_callbacks_attached = 0;
+            g_method_free_attached = 0;
         }
     }
+
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
+}
+
+/* Stops new JIT completions from entering the queue while keeping on_method_free attached
+ * so managed code can safely drain and resolve remaining pointers during shutdown. */
+EXPORT void EngineFixesJitStopRecordingForFlush(void)
+{
+    AcquireSRWLockExclusive(&g_lifecycle_lock);
+    if (!g_installed || g_profiler_handle == NULL)
+    {
+        ReleaseSRWLockExclusive(&g_lifecycle_lock);
+        return;
+    }
+
+    if (g_jit_done_attached)
+    {
+        fn_set_jit_done_cb(g_profiler_handle, NULL);
+        g_jit_done_attached = 0;
+    }
+
+    AcquireSRWLockExclusive(&g_queue_lock);
+    __atomic_store_n(&g_recording, 0, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&g_queue_lock);
 
     ReleaseSRWLockExclusive(&g_lifecycle_lock);
 }
@@ -579,15 +664,17 @@ EXPORT void EngineFixesJitUninstall(void)
 {
     EngineFixesJitSetRecording(0);
 
+    AcquireSRWLockExclusive(&g_lifecycle_lock);
     AcquireSRWLockExclusive(&g_queue_lock);
-    if (g_queue.pending != NULL)
-        queue_discard_pending(&g_queue);
+    g_queue.dropped = 0;
     ReleaseSRWLockExclusive(&g_queue_lock);
+    __atomic_store_n(&g_phase, EF_JIT_PHASE_MENU, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
 }
 
 EXPORT void EngineFixesJitSetPhase(int phase)
 {
-    InterlockedExchange(&g_phase, (phase == EF_JIT_PHASE_RAID) ? EF_JIT_PHASE_RAID : EF_JIT_PHASE_MENU);
+    __atomic_store_n(&g_phase, (phase == EF_JIT_PHASE_RAID) ? EF_JIT_PHASE_RAID : EF_JIT_PHASE_MENU, __ATOMIC_RELEASE);
 }
 
 EXPORT void EngineFixesJitSetThreadSuppressed(int suppressed)
@@ -618,7 +705,10 @@ EXPORT void EngineFixesJitDiscardPending(void)
 {
     AcquireSRWLockExclusive(&g_queue_lock);
     if (g_queue.pending != NULL)
-        queue_discard_pending(&g_queue);
+    {
+        g_queue.pending_head = 0;
+        g_queue.pending_tail = 0;
+    }
     ReleaseSRWLockExclusive(&g_queue_lock);
 }
 
@@ -641,7 +731,8 @@ EXPORT uint64_t EngineFixesJitDroppedCount(void)
 }
 
 /* Isolated offline self-test exercising the production hash-table, tier promotion,
- * rehash growth, freed-method scrub, compaction, and bounded drain without Mono. */
+ * non-quadratic pending growth, rehash + tombstone compaction, clear_all reset,
+ * freed-method scrub, and bounded drain without Mono. */
 EXPORT int EngineFixesJitSelfTestQueue(void)
 {
     EfJitQueue q;
@@ -679,15 +770,39 @@ EXPORT int EngineFixesJitSelfTestQueue(void)
     if (n != 1 || buf[0].method != m4)
         ok = 0;
 
-    /* 3. Re-insert after scrub (reuses tombstone) + growth past initial seen & pending caps */
+    /* 3. Non-quadratic pending growth when head > 0 && head < cap/2 */
     queue_record(&q, m3, EF_JIT_FLAG_MAIN_THREAD);
+    for (uintptr_t i = 0; i < 6; i++)
+        queue_record(&q, (void *)(0x5000u + i * 16u), EF_JIT_TIER0_MASK);
+    /* Drain 1 item (head = 1 < 8/2 = 4), then push 2 more so pending grows to 16 instead of shifting */
+    n = queue_drain(&q, buf, 1);
+    if (n != 1 || buf[0].method != m3)
+        ok = 0;
+    for (uintptr_t i = 6; i < 8; i++)
+        queue_record(&q, (void *)(0x5000u + i * 16u), EF_JIT_TIER0_MASK);
+    if (q.pending_cap < 16 || q.pending_head != 0)
+        ok = 0;
+
+    /* 4. Growth past initial seen & pending caps */
     for (uintptr_t i = 0; i < 64; i++)
         queue_record(&q, (void *)(0x10000u + i * 16u), EF_JIT_TIER0_MASK);
 
     int total = 0;
     while ((n = queue_drain(&q, buf, 11)) > 0)
         total += n;
-    if (total != 65 || q.seen_cap <= 16 || q.pending_cap < 64 || q.dropped != 0)
+    if (total != 72 || q.seen_cap <= 16 || q.pending_cap < 64 || q.dropped != 0)
+        ok = 0;
+
+    /* 5. queue_clear_all resets seen + pending cleanly so previously seen pointers can re-record */
+    queue_record(&q, m1, EF_JIT_TIER0_MASK); /* already tier 0 -> no-op before clear */
+    if (queue_drain(&q, buf, 4) != 0)
+        ok = 0;
+    queue_clear_all(&q);
+    if (q.seen_live != 0 || q.seen_tombstones != 0 || q.pending_head != 0 || q.pending_tail != 0)
+        ok = 0;
+    queue_record(&q, m1, EF_JIT_FLAG_MAIN_THREAD);
+    n = queue_drain(&q, buf, 4);
+    if (n != 1 || buf[0].method != m1 || buf[0].flags != EF_JIT_FLAG_MAIN_THREAD)
         ok = 0;
 
     queue_destroy(&q);
@@ -701,6 +816,7 @@ EXPORT const char *EngineFixesJitLastError(void) { return "Unsupported platform"
 EXPORT int EngineFixesJitInstall(void) { return 0; }
 EXPORT void EngineFixesJitMarkMainThread(void) {}
 EXPORT void EngineFixesJitSetRecording(int enabled) { (void)enabled; }
+EXPORT void EngineFixesJitStopRecordingForFlush(void) {}
 EXPORT void EngineFixesJitUninstall(void) {}
 EXPORT void EngineFixesJitSetPhase(int phase) { (void)phase; }
 EXPORT void EngineFixesJitSetThreadSuppressed(int suppressed) { (void)suppressed; }

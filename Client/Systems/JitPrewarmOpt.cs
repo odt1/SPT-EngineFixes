@@ -4,7 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
-using BepInEx;
+using System.Threading;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
@@ -25,14 +25,17 @@ namespace EngineFixes.Systems;
 /// Key safety invariants:
 /// <list type="bullet">
 /// <item>Mono callbacks are physically detached (<c>NULL</c>) whenever recording is off, under
-/// <see cref="Settings.DisableAllFixes"/>, or after <see cref="Shutdown"/>.</item>
+/// <see cref="Settings.DisableAllFixes"/>, or after <see cref="Shutdown"/>, with <c>on_method_free</c>
+/// kept attached across shutdown flush until <c>EngineFixesJitUninstall()</c> clears all native state.</item>
+/// <item>Drains one native record at a time so raw <c>MonoMethod*</c> pointers never linger unscrubbed
+/// in managed memory across frames, Hideout sessions, or raids.</item>
 /// <item>Skips <c>.cctor</c> methods and declaring types with an explicit non-<c>BeforeFieldInit</c>
 /// static constructor so <c>GetFunctionPointer()</c> cannot prematurely trigger or permanently poison
 /// raid-only static initializers.</item>
 /// <item>Pauses prewarming during raid loading, raids, post-raid screens, and active 3D Hideout views
 /// (<see cref="PlayerCameraController"/> instantiated), while keeping recording active in Hideout and raids.</item>
-/// <item>Serializes and writes the cache asynchronously on a background thread so large multi-megabyte
-/// stores never stall the Unity main thread.</item>
+/// <item>Copies a linear O(N) snapshot on the main thread and sorts, serializes, and atomically replaces
+/// the cache on a serialized background writer lane so large caches never hitch the Unity main thread.</item>
 /// </list>
 /// </remarks>
 internal static class JitPrewarmOpt
@@ -43,10 +46,10 @@ internal static class JitPrewarmOpt
     private const double SaveIntervalSeconds = 30.0;
     private const double HeadlessBudgetMs = 150.0;
     private const double QuitFlushBudgetMs = 500.0;
-    private const int DrainBatchSize = 32;
+    private const double DefaultBudgetMs = 4.0;
 
     private static readonly JitAsyncStoreSaver Saver = new();
-    private static readonly JitRecord[] DrainBatch = new JitRecord[DrainBatchSize];
+    private static readonly JitRecord[] SingleRecordBuffer = new JitRecord[1];
 
     private static ManualLogSource? _log;
     private static string _cachePath = string.Empty;
@@ -57,14 +60,14 @@ internal static class JitPrewarmOpt
 
     private static bool _initialized;
     private static bool _shutdownDone;
+    private static bool _faulted;
     private static bool _armed;
     private static bool _inRaidPhase;
     private static bool _recordingOn;
     private static bool _saveFailureLogged;
+    private static bool _assemblyLoadSubscribed;
+    private static int _assemblyLoadGeneration;
 
-    // Managed drain batch (discarded immediately on raid start so raw MonoMethod* pointers never age across raids).
-    private static int _batchCount;
-    private static int _batchIndex;
     private static int _recordedStored;
     private static int _recordedSkipped;
 
@@ -88,12 +91,11 @@ internal static class JitPrewarmOpt
 
         _log = log;
         _shutdownDone = false;
+        _faulted = false;
         _armed = false;
         _inRaidPhase = false;
         _recordingOn = false;
         _saveFailureLogged = false;
-        _batchCount = 0;
-        _batchIndex = 0;
         _recordedStored = 0;
         _recordedSkipped = 0;
         _prewarmOrder = null;
@@ -106,23 +108,21 @@ internal static class JitPrewarmOpt
         _prewarmElapsedTicks = 0;
         _firstCompileFailure = null;
         _lastSaveTicks = Stopwatch.GetTimestamp();
+        Saver.ResetForRestart();
 
         if (!NativeBridge.Available)
             return;
 
         try
         {
-            string ownAssembly = typeof(Plugin).Assembly.GetName().Name ?? "ODT-EngineFixes";
-            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            // 1. Validate EFT target method BEFORE touching disk or native profiler state.
+            MethodInfo? onAppLoaded = AccessTools.Method(typeof(TarkovApplication), nameof(TarkovApplication.OnApplicationLoaded), Type.EmptyTypes);
+            if (onAppLoaded == null)
             {
-                ownAssembly,
-                LegacyFtjAssemblyName,
-            };
-            _keys = new JitReflectionKeys(excludedAssemblies: excluded, allowEmptyLocation: false);
-
-            // 1. Load or migrate cache BEFORE installing native hooks so corrupt files never leak native state.
-            _cachePath = Path.Combine(BepInEx.Paths.CachePath, "ODT-EngineFixes", "JitPrewarmMethods.tsv");
-            _store = LoadOrMigrateStore(_cachePath, excluded, log);
+                MarkAllUnavailable("TarkovApplication.OnApplicationLoaded() not found");
+                log.LogWarning($"{LogTag} TarkovApplication.OnApplicationLoaded() not found; JIT prewarming disabled.");
+                return;
+            }
 
             // 2. Install native profiler handle (callbacks remain detached until first main menu).
             if (!NativeBridge.TryJitInstall(out string nativeErr))
@@ -137,39 +137,61 @@ internal static class JitPrewarmOpt
             _makeTypeHandle = CompileHandleCtor<RuntimeTypeHandle>();
             RunHandleSelfTest();
 
-            // 4. Patch TarkovApplication.OnApplicationLoaded() postfix (25 IL bytes; fires at first main menu and every raid return).
-            MethodInfo? onAppLoaded = AccessTools.Method(typeof(TarkovApplication), nameof(TarkovApplication.OnApplicationLoaded), Type.EmptyTypes);
-            if (onAppLoaded == null)
+            // 4. Initialize reflection keys + assembly-load generation tracker.
+            string ownAssembly = typeof(Plugin).Assembly.GetName().Name ?? "ODT-EngineFixes";
+            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                NativeBridge.JitUninstall();
-                MarkAllUnavailable("TarkovApplication.OnApplicationLoaded() not found");
-                log.LogWarning($"{LogTag} TarkovApplication.OnApplicationLoaded() not found; JIT prewarming disabled.");
-                return;
-            }
+                ownAssembly,
+                LegacyFtjAssemblyName,
+            };
+            Interlocked.Exchange(ref _assemblyLoadGeneration, 0);
+            AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoaded;
+            _assemblyLoadSubscribed = true;
+            _keys = new JitReflectionKeys(excludedAssemblies: excluded, assemblyLoadGeneration: GetAssemblyLoadGeneration);
 
+            // 5. Load or migrate cache only after all runtime prerequisites succeeded.
+            string configuredPath = Path.Combine(BepInEx.Paths.CachePath, "ODT-EngineFixes", "JitPrewarmMethods.tsv");
+            _store = LoadOrMigrateStore(configuredPath, excluded, log, out bool persistenceAllowed);
+            _cachePath = persistenceAllowed ? configuredPath : string.Empty;
+
+            // 6. Patch TarkovApplication.OnApplicationLoaded() postfix (25 IL bytes; fires at first main menu and every raid return).
             harmony.Patch(onAppLoaded, postfix: new HarmonyMethod(typeof(JitPrewarmOpt), nameof(OnApplicationLoadedPostfix)));
 
             _initialized = true;
             if (Settings.DetailedPatchLogging.Value)
             {
-                log.LogInfo($"{LogTag} Initialized ({_store.Count} cached method(s), cache='{_cachePath}'); arming at first main menu.");
+                string pathDisplay = string.IsNullOrEmpty(_cachePath) ? "(persistence disabled: unreadable cache)" : _cachePath;
+                log.LogInfo($"{LogTag} Initialized ({_store.Count} cached method(s), cache='{pathDisplay}'); arming at first main menu.");
             }
         }
         catch (Exception ex)
         {
-            NativeBridge.JitUninstall();
-            _store = null;
-            _keys = null;
+            CleanupFailedInit();
             RuntimeGate.Fail(Settings.PrewarmJitMethods, ex, nameof(Init));
             RuntimeGate.MarkUnavailable(Settings.RecordJitMethods, $"disabled: {ex.GetType().Name}");
             RuntimeGate.MarkUnavailable(Settings.JitPrewarmBudgetMs, $"disabled: {ex.GetType().Name}");
         }
     }
 
+    private static void CleanupFailedInit()
+    {
+        if (_assemblyLoadSubscribed)
+        {
+            AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoaded;
+            _assemblyLoadSubscribed = false;
+        }
+        NativeBridge.JitUninstall();
+        _store = null;
+        _keys = null;
+        _cachePath = string.Empty;
+        _makeMethodHandle = null;
+        _makeTypeHandle = null;
+    }
+
     /// <summary>Main thread. Reconciles live config toggles and <see cref="Settings.DisableAllFixes"/>.</summary>
     public static void Apply()
     {
-        if (!_initialized || _shutdownDone)
+        if (!_initialized || _shutdownDone || _faulted)
             return;
 
         ReconcileRecording();
@@ -177,32 +199,62 @@ internal static class JitPrewarmOpt
 
     /// <summary>
     /// Main thread, called from <see cref="LoadingFixes"/> when a raid loading attempt opens
-    /// (<c>LocalGameMatching</c>, <c>NetworkGameMatching</c>, or <c>GameReconnect</c>).
+    /// (<c>LocalGameMatching</c>, <c>NetworkGameMatching</c>, or <c>GameReconnect</c>) and as a
+    /// belt-and-suspenders hook from <see cref="Plugin"/> on raid start. Never throws.
     /// </summary>
     internal static void OnRaidLoadingStarted()
     {
-        if (!_initialized || _shutdownDone)
+        if (!_initialized || _shutdownDone || _faulted)
             return;
 
-        if (!_inRaidPhase)
+        try
         {
-            _inRaidPhase = true;
-            NativeBridge.JitSetPhase(inRaid: true);
-            // Never keep raw MonoMethod* pointers in managed memory across an entire raid.
-            _batchCount = 0;
-            _batchIndex = 0;
+            if (!_inRaidPhase)
+            {
+                _inRaidPhase = true;
+                NativeBridge.JitSetPhase(inRaid: true);
 
-            if (Settings.DetailedPatchLogging.Value)
-                _log?.LogInfo($"{LogTag} Raid loading started; prewarming and draining paused.");
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo($"{LogTag} Raid loading started; prewarming and draining paused.");
 
-            EnqueueAsyncSaveIfDirty(force: true);
+                EnqueueAsyncSaveIfDirty(force: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"{LogTag} OnRaidLoadingStarted error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Main thread, called from <see cref="LoadingFixes"/> if another mod's prefix skipped the raid
+    /// entry call before matching began (so <c>OnApplicationLoaded</c> will never fire to restore Menu phase).
+    /// </summary>
+    internal static void OnRaidLoadingAborted()
+    {
+        if (!_initialized || _shutdownDone || _faulted)
+            return;
+
+        try
+        {
+            if (_inRaidPhase && !RuntimeGate.InRaid && !LoadingScope.IsLoading)
+            {
+                _inRaidPhase = false;
+                NativeBridge.JitSetPhase(inRaid: false);
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo($"{LogTag} Raid loading skipped/aborted before start; resumed menu phase.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"{LogTag} OnRaidLoadingAborted error: {ex.Message}");
         }
     }
 
     /// <summary>Main thread, every frame from <see cref="Plugin.Update"/>.</summary>
     public static void Tick()
     {
-        if (!_initialized || _shutdownDone || _store == null || _keys == null)
+        if (!_initialized || _shutdownDone || _faulted || _store == null || _keys == null)
             return;
 
         PollAsyncSaveCompletion();
@@ -215,7 +267,7 @@ internal static class JitPrewarmOpt
         if (IsHideout3DActive())
             return;
 
-        // Defensive fallback: if a raid started without LoadingScope firing (e.g. scope hook unavailable), pause.
+        // Defensive fallback if a raid started without LoadingScope firing.
         if (LoadingScope.IsLoading || RuntimeGate.InRaid)
         {
             OnRaidLoadingStarted();
@@ -229,9 +281,7 @@ internal static class JitPrewarmOpt
 
         if (wantPrewarm || wantRecord)
         {
-            double budgetMs = RuntimeGate.IsHeadless
-                ? HeadlessBudgetMs
-                : Math.Clamp(Settings.JitPrewarmBudgetMs.Value, 0.5f, 16.0f);
+            double budgetMs = ResolveBudgetMs();
             JitTimeSlice slice = JitTimeSlice.Start(budgetMs);
 
             NativeBridge.JitSetThreadSuppressed(true);
@@ -254,7 +304,8 @@ internal static class JitPrewarmOpt
             }
             catch (Exception ex)
             {
-                _log?.LogWarning($"{LogTag} Frame slice error (non-fatal): {ex.GetType().Name}: {ex.Message}");
+                FaultSession(ex, nameof(Tick));
+                return;
             }
             finally
             {
@@ -277,13 +328,20 @@ internal static class JitPrewarmOpt
 
         try
         {
+            if (_assemblyLoadSubscribed)
+            {
+                AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoaded;
+                _assemblyLoadSubscribed = false;
+            }
+
             if (_recordingOn && _store != null && _keys != null)
             {
                 NativeBridge.JitSetThreadSuppressed(true);
                 try
                 {
-                    // Stop recording first so no new records arrive while draining.
-                    NativeBridge.JitSetRecording(false);
+                    // Detach jit_done FIRST while keeping on_method_free attached so every pointer
+                    // drained during FlushRecorderBounded remains actively scrubbed against UAF.
+                    NativeBridge.JitStopRecordingForFlush();
                     _recordingOn = false;
                     FlushRecorderBounded(QuitFlushBudgetMs);
                 }
@@ -293,26 +351,32 @@ internal static class JitPrewarmOpt
                 }
             }
 
+            // Now clear all remaining pending + seen pointers and detach on_method_free cleanly.
             NativeBridge.JitUninstall();
             _recordingOn = false;
-            _batchCount = 0;
-            _batchIndex = 0;
 
-            Saver.WaitForIdle(5000);
+            // Route final dirty snapshot through the single serialized background writer lane so
+            // no late background MoveFileExW can ever collide with or overwrite shutdown data.
             PollAsyncSaveCompletion();
-
+            string? finalPath = null;
+            JitMethodEntrySnapshot[]? finalSnapshot = null;
+            long finalVersion = -1;
             if (_store != null && _store.Dirty && !string.IsNullOrEmpty(_cachePath))
             {
-                try
-                {
-                    JitMethodStoreFile.Save(_cachePath, _store);
-                    if (Settings.DetailedPatchLogging.Value)
-                        _log?.LogInfo($"{LogTag} Saved {_store.Count} method(s) on shutdown.");
-                }
-                catch (Exception ex)
-                {
-                    _log?.LogWarning($"{LogTag} Final cache save failed: {ex.Message}");
-                }
+                finalPath = _cachePath;
+                finalSnapshot = _store.SnapshotForSave(out finalVersion);
+            }
+
+            bool flushed = Saver.FlushAndStop(finalPath, finalSnapshot, finalVersion, timeoutMs: 5000);
+            PollAsyncSaveCompletion();
+
+            if (!flushed && finalSnapshot != null)
+            {
+                _log?.LogWarning($"{LogTag} Background cache save timed out during shutdown.");
+            }
+            else if (finalSnapshot != null && Settings.DetailedPatchLogging.Value)
+            {
+                _log?.LogInfo($"{LogTag} Saved {finalSnapshot.Length} method(s) on shutdown.");
             }
         }
         catch (Exception ex)
@@ -328,6 +392,7 @@ internal static class JitPrewarmOpt
             _patchedHandles = null;
             _store = null;
             _keys = null;
+            _cachePath = string.Empty;
         }
     }
 
@@ -337,7 +402,7 @@ internal static class JitPrewarmOpt
 
     private static void OnApplicationLoadedPostfix()
     {
-        if (!_initialized || _shutdownDone)
+        if (!_initialized || _shutdownDone || _faulted)
             return;
 
         try
@@ -367,6 +432,12 @@ internal static class JitPrewarmOpt
         }
     }
 
+    private static void OnAssemblyLoaded(object? sender, AssemblyLoadEventArgs e)
+        => Interlocked.Increment(ref _assemblyLoadGeneration);
+
+    private static int GetAssemblyLoadGeneration()
+        => Volatile.Read(ref _assemblyLoadGeneration);
+
     private static bool IsPrewarmEnabled()
         => RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.PrewarmJitMethods);
 
@@ -375,19 +446,39 @@ internal static class JitPrewarmOpt
 
     private static bool IsPrewarmActive => _prewarmOrder != null && _prewarmIndex < _prewarmOrder.Length;
 
+    private static double ResolveBudgetMs()
+    {
+        if (RuntimeGate.IsHeadless)
+            return HeadlessBudgetMs;
+
+        float raw = Settings.JitPrewarmBudgetMs.Value;
+        if (float.IsNaN(raw) || float.IsInfinity(raw))
+            return DefaultBudgetMs;
+
+        return Math.Clamp(raw, 0.5f, 16.0f);
+    }
+
     private static void ReconcileRecording()
     {
-        bool want = _armed && !RuntimeGate.DisabledAll && IsRecordEnabled();
+        bool want = _armed && !RuntimeGate.DisabledAll && !_faulted && IsRecordEnabled();
         if (want == _recordingOn)
             return;
 
         _recordingOn = want;
         NativeBridge.JitSetRecording(want);
-        if (!want)
+    }
+
+    private static void FaultSession(Exception ex, string context)
+    {
+        _faulted = true;
+        if (_recordingOn)
         {
-            _batchCount = 0;
-            _batchIndex = 0;
+            NativeBridge.JitSetRecording(false);
+            _recordingOn = false;
         }
+        RuntimeGate.Fail(Settings.PrewarmJitMethods, ex, context);
+        RuntimeGate.MarkUnavailable(Settings.RecordJitMethods, $"disabled: fault in {context}");
+        RuntimeGate.MarkUnavailable(Settings.JitPrewarmBudgetMs, $"disabled: fault in {context}");
     }
 
     private static bool IsHideout3DActive()
@@ -406,7 +497,7 @@ internal static class JitPrewarmOpt
     }
 
     // -------------------------------------------------------------------------
-    // Recorder & Prewarmer
+    // Recorder & Prewarmer (1-at-a-time drain: zero cross-frame raw pointers)
     // -------------------------------------------------------------------------
 
     private static void StepRecorder(JitTimeSlice slice)
@@ -414,18 +505,14 @@ internal static class JitPrewarmOpt
         int handled = 0;
         while (true)
         {
-            if (_batchIndex >= _batchCount)
-            {
-                _batchIndex = 0;
-                _batchCount = NativeBridge.JitDrain(DrainBatch, DrainBatchSize);
-                if (_batchCount <= 0)
-                    return;
-            }
-
             if (handled > 0 && slice.IsExpired())
                 return;
 
-            HandleRecorded(DrainBatch[_batchIndex++]);
+            if (NativeBridge.JitDrain(SingleRecordBuffer, 1) <= 0)
+                return;
+
+            HandleRecorded(in SingleRecordBuffer[0]);
+            SingleRecordBuffer[0] = default;
             handled++;
         }
     }
@@ -435,15 +522,11 @@ internal static class JitPrewarmOpt
         JitTimeSlice slice = JitTimeSlice.Start(maxMs);
         while (!slice.IsExpired())
         {
-            if (_batchIndex >= _batchCount)
-            {
-                _batchIndex = 0;
-                _batchCount = NativeBridge.JitDrain(DrainBatch, DrainBatchSize);
-                if (_batchCount <= 0)
-                    return;
-            }
+            if (NativeBridge.JitDrain(SingleRecordBuffer, 1) <= 0)
+                return;
 
-            HandleRecorded(DrainBatch[_batchIndex++]);
+            HandleRecorded(in SingleRecordBuffer[0]);
+            SingleRecordBuffer[0] = default;
         }
     }
 
@@ -470,7 +553,7 @@ internal static class JitPrewarmOpt
         }
         catch (Exception)
         {
-            // Expected for open generics, dynamic/ephemeral assemblies, excluded assemblies, or unresolvable synthetic methods.
+            // Expected for open generics, dynamic/DMD/excluded assemblies, or synthetic methods.
             _recordedSkipped++;
         }
     }
@@ -488,7 +571,7 @@ internal static class JitPrewarmOpt
         _prewarmQuarantined = 0;
         _prewarmElapsedTicks = 0;
         _firstCompileFailure = null;
-        _patchedHandles = SnapshotPatchedHandles();
+        _patchedHandles = _prewarmOrder.Length > 0 ? SnapshotPatchedHandles() : null;
 
         if (Settings.DetailedPatchLogging.Value)
         {
@@ -614,8 +697,7 @@ internal static class JitPrewarmOpt
             return;
 
         long now = Stopwatch.GetTimestamp();
-        bool hasPendingBatch = _batchIndex < _batchCount;
-        if (!force && (hasPendingBatch || Saver.IsBusy || (now - _lastSaveTicks) < SaveIntervalSeconds * Stopwatch.Frequency))
+        if (!force && (Saver.IsBusy || (now - _lastSaveTicks) < SaveIntervalSeconds * Stopwatch.Frequency))
             return;
 
         _lastSaveTicks = now;
@@ -641,25 +723,48 @@ internal static class JitPrewarmOpt
         }
     }
 
-    private static JitMethodStore LoadOrMigrateStore(string cachePath, ISet<string> excludedAssemblies, ManualLogSource log)
+    private static JitMethodStore LoadOrMigrateStore(
+        string cachePath,
+        ISet<string> excludedAssemblies,
+        ManualLogSource log,
+        out bool persistenceAllowed)
     {
+        persistenceAllowed = true;
+
         if (File.Exists(cachePath))
         {
-            try
+            const int maxAttempts = 3;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                JitMethodStore loaded = JitMethodStoreFile.Load(cachePath, out int malformed);
-                int stripped = loaded.RemoveExcludedAssemblies(excludedAssemblies);
-                if (malformed > 0)
-                    log.LogWarning($"{LogTag} Dropped {malformed} malformed line(s) from JIT cache.");
-                if (stripped > 0 && Settings.DetailedPatchLogging.Value)
-                    log.LogInfo($"{LogTag} Stripped {stripped} excluded self/legacy method(s) from JIT cache.");
-                return loaded;
-            }
-            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
-            {
-                log.LogWarning($"{LogTag} Existing JIT cache '{cachePath}' could not be read ({ex.Message}); starting with a fresh cache.");
-                TryMoveCorruptAside(cachePath);
-                return new JitMethodStore();
+                try
+                {
+                    JitMethodStore loaded = JitMethodStoreFile.Load(cachePath, out int malformed);
+                    int stripped = loaded.RemoveExcludedAssemblies(excludedAssemblies);
+                    if (malformed > 0)
+                        log.LogWarning($"{LogTag} Dropped {malformed} malformed line(s) from JIT cache.");
+                    if (stripped > 0 && Settings.DetailedPatchLogging.Value)
+                        log.LogInfo($"{LogTag} Stripped {stripped} excluded self/legacy method(s) from JIT cache.");
+                    return loaded;
+                }
+                catch (InvalidDataException ex)
+                {
+                    log.LogWarning($"{LogTag} Existing JIT cache '{cachePath}' is corrupt ({ex.Message}); moving aside and starting fresh.");
+                    TryMoveCorruptAside(cachePath);
+                    return new JitMethodStore();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt < maxAttempts)
+                    {
+                        Thread.Sleep(20 * attempt);
+                        continue;
+                    }
+
+                    // Transient lock/permission error: never overwrite an unreadable existing cache file.
+                    log.LogWarning($"{LogTag} Existing JIT cache '{cachePath}' could not be read ({ex.Message}); running with persistence disabled this session to protect the existing cache.");
+                    persistenceAllowed = false;
+                    return new JitMethodStore();
+                }
             }
         }
 
@@ -671,13 +776,23 @@ internal static class JitPrewarmOpt
             {
                 JitMethodStore migrated = JitMethodStoreFile.Load(legacyPath, out int malformed);
                 int stripped = migrated.RemoveExcludedAssemblies(excludedAssemblies);
-                // Force initial write into EngineFixes' own cache path at the next save point.
                 if (migrated.Count > 0)
                 {
-                    JitMethodStoreFile.Save(cachePath, migrated);
-                    log.LogInfo(
-                        $"{LogTag} Imported {migrated.Count} learned method(s) from legacy FuckThisJIT cache into '{cachePath}' "
-                        + $"(filtered {stripped} excluded, {malformed} malformed; original file left untouched).");
+                    migrated.ForceDirty();
+                    try
+                    {
+                        JitMethodStoreFile.Save(cachePath, migrated);
+                        log.LogInfo(
+                            $"{LogTag} Imported {migrated.Count} learned method(s) from legacy FuckThisJIT cache into '{cachePath}' "
+                            + $"(filtered {stripped} excluded, {malformed} malformed; original file left untouched).");
+                    }
+                    catch (Exception saveEx)
+                    {
+                        // Keep the imported in-memory store dirty so background persistence retries cleanly.
+                        log.LogWarning(
+                            $"{LogTag} Imported {migrated.Count} method(s) from legacy FuckThisJIT cache in memory, "
+                            + $"but initial save failed ({saveEx.Message}); will retry in background.");
+                    }
                 }
                 return migrated;
             }

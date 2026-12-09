@@ -1,6 +1,6 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -10,16 +10,17 @@ using System.Threading.Tasks;
 namespace EngineFixes.Core.JitPrewarm;
 
 /// <summary>
-/// Atomic, PID-isolated, BOM-free UTF-8 persistence for <see cref="JitMethodStore"/>.
-/// Uses <c>MoveFileExW(MOVEFILE_REPLACE_EXISTING)</c> on Windows without <c>FlushFileBuffers</c>
-/// stalls, cleans up temp files on error, and provides a serialized background writer so large
-/// multi-megabyte caches never hitch the Unity main thread.
+/// Atomic, collision-free, BOM-free UTF-8 persistence for <see cref="JitMethodStore"/>.
+/// Uses per-write unique temp files (<c>.tmp.&lt;pid&gt;.&lt;seq&gt;</c>) and <c>MoveFileExW(MOVEFILE_REPLACE_EXISTING)</c>
+/// on Windows without <c>FlushFileBuffers</c> stalls, sorts and writes snapshots off the Unity main thread,
+/// and cleans up temp files on error.
 /// </summary>
 internal static class JitMethodStoreFile
 {
     private const uint MoveFileReplaceExisting = 0x1;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly int CurrentPid = GetCurrentPidSafe();
+    private static long _tempSeq;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -36,16 +37,24 @@ internal static class JitMethodStoreFile
     }
 
     /// <summary>
-    /// Synchronously writes a snapshot to <paramref name="path"/> via a PID-qualified temp file and
-    /// atomic replace. Safe to call on a background thread.
+    /// Sorts and writes a snapshot to <paramref name="path"/> via a unique temp file and atomic replace.
+    /// Safe to call on a background thread (mutates the caller's owned snapshot array in place for sorting).
     /// </summary>
-    internal static void SaveSnapshot(string path, IReadOnlyList<JitMethodEntrySnapshot> snapshot)
+    internal static void SaveSnapshot(string path, JitMethodEntrySnapshot[] snapshot)
     {
+        if (string.IsNullOrEmpty(path))
+            throw new ArgumentException("Cache path must be non-empty.", nameof(path));
+        if (snapshot == null)
+            throw new ArgumentNullException(nameof(snapshot));
+
+        JitMethodStore.SortSnapshot(snapshot);
+
         string? directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
 
-        string temp = path + ".tmp." + CurrentPid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        long seq = Interlocked.Increment(ref _tempSeq);
+        string temp = path + ".tmp." + CurrentPid.ToString(CultureInfo.InvariantCulture) + "." + seq.ToString(CultureInfo.InvariantCulture);
         bool moved = false;
         try
         {
@@ -126,19 +135,35 @@ internal static class JitMethodStoreFile
 }
 
 /// <summary>
-/// Single-lane background store writer that coalesces rapid main-thread save requests so disk writes
-/// never overlap and never stall the Unity main thread.
+/// Single-lane background store writer that coalesces rapid main-thread save requests, sorts and
+/// serializes off the main thread, clears superseded errors on subsequent success, and serializes
+/// final shutdown flushes so two writes can never race on <c>MoveFileExW</c>.
 /// </summary>
 internal sealed class JitAsyncStoreSaver
 {
     private readonly object _sync = new();
+    private readonly Action<string, JitMethodEntrySnapshot[]> _writeAction;
+
     private string? _pendingPath;
     private JitMethodEntrySnapshot[]? _pendingSnapshot;
     private long _pendingVersion;
     private bool _workerRunning;
+    private bool _stopped;
     private Task? _workerTask;
     private long _lastSavedVersion = -1;
     private Exception? _lastError;
+    private volatile bool _hasCompleted;
+
+    internal JitAsyncStoreSaver()
+        : this(JitMethodStoreFile.SaveSnapshot)
+    {
+    }
+
+    /// <summary>Test seam allowing deterministic write/failure injection.</summary>
+    internal JitAsyncStoreSaver(Action<string, JitMethodEntrySnapshot[]> writeAction)
+    {
+        _writeAction = writeAction ?? throw new ArgumentNullException(nameof(writeAction));
+    }
 
     internal bool IsBusy
     {
@@ -149,10 +174,31 @@ internal sealed class JitAsyncStoreSaver
         }
     }
 
-    internal void Enqueue(string path, JitMethodEntrySnapshot[] snapshot, long version)
+    internal void ResetForRestart()
     {
         lock (_sync)
         {
+            _stopped = false;
+            _pendingPath = null;
+            _pendingSnapshot = null;
+            _lastSavedVersion = -1;
+            _lastError = null;
+            _hasCompleted = false;
+        }
+    }
+
+    internal void Enqueue(string path, JitMethodEntrySnapshot[] snapshot, long version)
+    {
+        if (string.IsNullOrEmpty(path))
+            throw new ArgumentException("Cache path must be non-empty.", nameof(path));
+        if (snapshot == null)
+            throw new ArgumentNullException(nameof(snapshot));
+
+        lock (_sync)
+        {
+            if (_stopped)
+                return;
+
             _pendingPath = path;
             _pendingSnapshot = snapshot;
             _pendingVersion = version;
@@ -165,35 +211,91 @@ internal sealed class JitAsyncStoreSaver
         }
     }
 
+    /// <summary>Lock-free fast-path check; acquires lock only when a save result is ready.</summary>
     internal bool TryConsumeCompleted(out long savedVersion, out Exception? error)
     {
+        if (!_hasCompleted)
+        {
+            savedVersion = -1;
+            error = null;
+            return false;
+        }
+
         lock (_sync)
         {
             savedVersion = _lastSavedVersion;
             error = _lastError;
             _lastSavedVersion = -1;
             _lastError = null;
+            _hasCompleted = false;
             return savedVersion >= 0 || error != null;
         }
     }
 
-    internal void WaitForIdle(int timeoutMs = 5000)
+    /// <summary>Waits until all queued saves complete. Returns true if the worker reached idle before <paramref name="timeoutMs"/>.</summary>
+    internal bool WaitForIdle(int timeoutMs = 5000)
     {
-        Task? task;
-        lock (_sync)
-            task = _workerTask;
-
-        if (task != null)
+        long deadline = Stopwatch.GetTimestamp() + (long)(Math.Max(0, timeoutMs) * (Stopwatch.Frequency / 1000.0));
+        while (true)
         {
-            try
+            Task? task;
+            lock (_sync)
             {
-                task.Wait(timeoutMs);
+                if (!_workerRunning && _pendingSnapshot == null)
+                    return true;
+                task = _workerTask;
             }
-            catch
+
+            int remainingMs = (int)Math.Max(0L, (deadline - Stopwatch.GetTimestamp()) * 1000L / Stopwatch.Frequency);
+            if (remainingMs <= 0)
             {
-                // Observed via TryConsumeCompleted / final sync save.
+                lock (_sync)
+                    return !_workerRunning && _pendingSnapshot == null;
+            }
+
+            if (task != null)
+            {
+                try
+                {
+                    task.Wait(remainingMs);
+                }
+                catch
+                {
+                    // Observed via TryConsumeCompleted.
+                }
+            }
+            else
+            {
+                Thread.Sleep(1);
             }
         }
+    }
+
+    /// <summary>
+    /// Enqueues an optional final snapshot, blocks further <see cref="Enqueue"/> calls, and waits for
+    /// the single writer lane to drain cleanly so no background save can overwrite a later write.
+    /// </summary>
+    internal bool FlushAndStop(string? finalPath, JitMethodEntrySnapshot[]? finalSnapshot, long finalVersion, int timeoutMs = 5000)
+    {
+        lock (_sync)
+        {
+            if (!string.IsNullOrEmpty(finalPath) && finalSnapshot != null)
+            {
+                _pendingPath = finalPath;
+                _pendingSnapshot = finalSnapshot;
+                _pendingVersion = finalVersion;
+
+                if (!_workerRunning)
+                {
+                    _workerRunning = true;
+                    _workerTask = Task.Run(WorkerLoop);
+                }
+            }
+
+            _stopped = true;
+        }
+
+        return WaitForIdle(timeoutMs);
     }
 
     private void WorkerLoop()
@@ -221,11 +323,14 @@ internal sealed class JitAsyncStoreSaver
 
             try
             {
-                JitMethodStoreFile.SaveSnapshot(path, snapshot);
+                _writeAction(path, snapshot);
                 lock (_sync)
                 {
                     if (version > _lastSavedVersion)
                         _lastSavedVersion = version;
+                    // Clear any earlier unconsumed failure superseded by this successful save.
+                    _lastError = null;
+                    _hasCompleted = true;
                 }
             }
             catch (Exception ex)
@@ -233,6 +338,7 @@ internal sealed class JitAsyncStoreSaver
                 lock (_sync)
                 {
                     _lastError = ex;
+                    _hasCompleted = true;
                 }
             }
         }

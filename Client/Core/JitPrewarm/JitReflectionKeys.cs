@@ -15,9 +15,10 @@ internal enum JitResolveStatus
 
 /// <summary>
 /// Converts runtime methods and types to stable <see cref="JitMethodKey"/>/<see cref="JitTypeKey"/> values and back.
-/// Single-threaded (owns small lookup caches). Hardened against ephemeral in-memory assemblies, side-by-side duplicate
-/// assembly names, throwing third-party <c>AssemblyResolve</c> handlers, open generics, and non-<c>BeforeFieldInit</c>
-/// static constructors.
+/// Single-threaded (owns small lookup caches). Supports BepInEx preloader-patched assemblies loaded from byte arrays
+/// (<c>Assembly-CSharp</c>, <c>UnityEngine.CoreModule</c>), rejects dynamic/ReflectionOnly/MonoMod-DMD/excluded
+/// assemblies across both declaring and generic-argument positions, and protects non-<c>BeforeFieldInit</c> static
+/// constructors from premature execution.
 /// </summary>
 internal sealed class JitReflectionKeys
 {
@@ -25,11 +26,13 @@ internal sealed class JitReflectionKeys
     private readonly Dictionary<Module, Guid> _moduleIds = new();
     private readonly Dictionary<string, List<Assembly>> _loaded = new(StringComparer.Ordinal);
     private readonly HashSet<string> _unavailable = new(StringComparer.Ordinal);
+    private readonly HashSet<(string Name, Guid Mvid)> _mismatchedMvids = new();
     private readonly HashSet<string> _excludedAssemblies;
-    private readonly bool _allowEmptyLocation;
+    private readonly Func<int>? _assemblyLoadGeneration;
     private int _knownAssemblyCount = -1;
+    private int _knownGeneration = int.MinValue;
 
-    internal JitReflectionKeys(IEnumerable<string>? excludedAssemblies = null, bool allowEmptyLocation = false)
+    internal JitReflectionKeys(IEnumerable<string>? excludedAssemblies = null, Func<int>? assemblyLoadGeneration = null)
     {
         _excludedAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (excludedAssemblies != null)
@@ -40,7 +43,7 @@ internal sealed class JitReflectionKeys
                     _excludedAssemblies.Add(name);
             }
         }
-        _allowEmptyLocation = allowEmptyLocation;
+        _assemblyLoadGeneration = assemblyLoadGeneration;
     }
 
     /// <summary>
@@ -76,10 +79,11 @@ internal sealed class JitReflectionKeys
 
         MethodImplAttributes impl = method.GetMethodImplementationFlags();
         return (impl & MethodImplAttributes.InternalCall) == 0
+            && (impl & MethodImplAttributes.ManagedMask) == MethodImplAttributes.Managed
             && (impl & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.IL;
     }
 
-    /// <summary>Builds a stable key for a closed, disk-backed method.</summary>
+    /// <summary>Builds a stable key for a closed, non-dynamic method.</summary>
     /// <exception cref="NotSupportedException">The method has no stable build-independent identity.</exception>
     internal JitMethodKey KeyOf(MethodBase method)
     {
@@ -87,6 +91,10 @@ internal sealed class JitReflectionKeys
             throw new ArgumentNullException(nameof(method));
         if (method is DynamicMethod)
             throw new NotSupportedException("The method is a dynamic method.");
+
+        Type? declaring = method.DeclaringType;
+        if (declaring == null)
+            throw new NotSupportedException("Global <Module> methods without a declaring type are not prewarmed.");
 
         int token;
         try
@@ -112,21 +120,15 @@ internal sealed class JitReflectionKeys
         }
 
         Assembly assembly = module.Assembly;
-        ValidateKeyableAssembly(assembly, module);
-
         string assemblyName = AssemblyNameOf(assembly);
-        if (string.IsNullOrEmpty(assemblyName))
-            throw new NotSupportedException("The method's assembly has no simple name.");
-        if (_excludedAssemblies.Contains(assemblyName))
-            throw new NotSupportedException("The method belongs to an excluded assembly.");
+        ValidateKeyableAssembly(assembly, module, assemblyName);
 
-        Type? declaring = method.DeclaringType;
-        if (declaring != null && declaring.ContainsGenericParameters)
+        if (declaring.ContainsGenericParameters)
             throw new NotSupportedException("The declaring type contains open generic parameters.");
         if (method.ContainsGenericParameters)
             throw new NotSupportedException("The method contains open generic parameters.");
 
-        JitTypeKey[]? typeArguments = declaring != null && declaring.IsGenericType
+        JitTypeKey[]? typeArguments = declaring.IsGenericType
             ? KeysOf(declaring.GetGenericArguments())
             : null;
         JitTypeKey[]? methodArguments = method.IsGenericMethod
@@ -136,8 +138,8 @@ internal sealed class JitReflectionKeys
         return new JitMethodKey(assemblyName, ModuleIdOf(module), token, typeArguments, methodArguments);
     }
 
-    /// <summary>Builds a stable key for a closed, disk-backed type.</summary>
-    /// <exception cref="NotSupportedException">The type is open, dynamic, secondary-module, or ephemeral.</exception>
+    /// <summary>Builds a stable key for a closed, non-dynamic type.</summary>
+    /// <exception cref="NotSupportedException">The type is open, dynamic, secondary-module, or belongs to an excluded assembly.</exception>
     internal JitTypeKey KeyOf(Type type)
     {
         if (type == null)
@@ -183,11 +185,8 @@ internal sealed class JitReflectionKeys
 
         Module module = definition.Module;
         Assembly assembly = module.Assembly;
-        ValidateKeyableAssembly(assembly, module);
-
         string assemblyName = AssemblyNameOf(assembly);
-        if (string.IsNullOrEmpty(assemblyName))
-            throw new NotSupportedException("The type's assembly has no simple name.");
+        ValidateKeyableAssembly(assembly, module, assemblyName);
 
         JitTypeKey[]? arguments = type.IsGenericType ? KeysOf(type.GetGenericArguments()) : null;
         return JitTypeKey.Definition(assemblyName, ModuleIdOf(module), token, arguments);
@@ -235,12 +234,11 @@ internal sealed class JitReflectionKeys
             return JitResolveStatus.Unresolvable;
         }
 
-        // Reject keys that omitted generic arguments and resolved to an open generic definition.
         Type? declaring = method.DeclaringType;
-        if ((declaring != null && declaring.ContainsGenericParameters) || method.ContainsGenericParameters)
+        if (declaring == null || declaring.ContainsGenericParameters || method.ContainsGenericParameters)
         {
             method = null;
-            detail = "resolved method still contains open generic parameters";
+            detail = "resolved method is global or contains open generic parameters";
             return JitResolveStatus.Unresolvable;
         }
 
@@ -259,7 +257,6 @@ internal sealed class JitReflectionKeys
 
         if (key.Kind != JitTypeKeyKind.Definition)
         {
-            // Iterative suffix unwind matching bounded MaxSuffixDepth.
             var wrappers = new Stack<JitTypeKey>(4);
             JitTypeKey root = key;
             while (root.Kind != JitTypeKeyKind.Definition)
@@ -364,29 +361,29 @@ internal sealed class JitReflectionKeys
         return method;
     }
 
-    private void ValidateKeyableAssembly(Assembly assembly, Module module)
+    private void ValidateKeyableAssembly(Assembly assembly, Module module, string assemblyName)
     {
         if (assembly.IsDynamic)
             throw new NotSupportedException("The member belongs to a dynamic assembly.");
 
+        if (assembly.ReflectionOnly)
+            throw new NotSupportedException("The member belongs to a ReflectionOnly assembly.");
+
         if (module != assembly.ManifestModule)
             throw new NotSupportedException("The member belongs to a secondary module.");
 
-        if (!_allowEmptyLocation)
-        {
-            string? location;
-            try
-            {
-                location = assembly.Location;
-            }
-            catch (NotSupportedException ex)
-            {
-                throw new NotSupportedException("The assembly has no disk location.", ex);
-            }
+        if (string.IsNullOrEmpty(assemblyName))
+            throw new NotSupportedException("The member's assembly has no simple name.");
 
-            if (string.IsNullOrEmpty(location))
-                throw new NotSupportedException("The member belongs to an in-memory assembly with no disk location.");
-        }
+        // Note: do NOT reject string.IsNullOrEmpty(assembly.Location). BepInEx.Preloader loads
+        // pre-patched Assembly-CSharp and UnityEngine.CoreModule via Assembly.Load(byte[]), leaving
+        // RuntimeAssembly.Location == "" on EFT's Unity Mono. Filter only ephemeral MonoMod Cecil DMD
+        // assemblies (which get a fresh random MVID every launch) and explicitly excluded assemblies.
+        if (assemblyName.StartsWith("DMDASM.", StringComparison.Ordinal))
+            throw new NotSupportedException("The member belongs to an ephemeral MonoMod DMD assembly.");
+
+        if (_excludedAssemblies.Contains(assemblyName))
+            throw new NotSupportedException("The member belongs to an excluded assembly.");
     }
 
     private JitTypeKey[] KeysOf(Type[] types)
@@ -443,6 +440,23 @@ internal sealed class JitReflectionKeys
     {
         module = null;
         detail = null;
+
+        // Excluded assemblies (e.g. ODT-EngineFixes, FuckThisJIT) are never resolved or loaded;
+        // returning Unresolvable evicts any stray legacy entries referencing them cleanly.
+        if (_excludedAssemblies.Contains(assemblyName))
+        {
+            detail = "assembly '" + assemblyName + "' is excluded from JIT prewarming";
+            return JitResolveStatus.Unresolvable;
+        }
+
+        RefreshLoadedIfChanged();
+
+        if (_mismatchedMvids.Contains((assemblyName, mvid)))
+        {
+            detail = "assembly '" + assemblyName + "' has a different module version id";
+            return JitResolveStatus.MvidMismatch;
+        }
+
         List<Assembly>? candidates = FindAssemblies(assemblyName);
         if (candidates == null)
         {
@@ -453,12 +467,16 @@ internal sealed class JitReflectionKeys
         if (TryMatchMvid(candidates, mvid, out module))
             return JitResolveStatus.Resolved;
 
-        // Re-check loaded assemblies once in case a side-by-side copy of the same simple name was loaded after caching.
-        RefreshLoaded();
-        if (_loaded.TryGetValue(assemblyName, out List<Assembly>? refreshed)
-            && TryMatchMvid(refreshed, mvid, out module))
-            return JitResolveStatus.Resolved;
+        // Re-check loaded assemblies once when no generation callback is supplied (fallback for standalone tests).
+        if (_assemblyLoadGeneration == null)
+        {
+            RefreshLoaded(force: false);
+            if (_loaded.TryGetValue(assemblyName, out List<Assembly>? refreshed)
+                && TryMatchMvid(refreshed, mvid, out module))
+                return JitResolveStatus.Resolved;
+        }
 
+        _mismatchedMvids.Add((assemblyName, mvid));
         detail = "assembly '" + assemblyName + "' has a different module version id";
         return JitResolveStatus.MvidMismatch;
     }
@@ -484,9 +502,12 @@ internal sealed class JitReflectionKeys
         if (_loaded.TryGetValue(name, out List<Assembly>? list))
             return list;
 
-        RefreshLoaded();
-        if (_loaded.TryGetValue(name, out list))
-            return list;
+        if (_assemblyLoadGeneration == null)
+        {
+            RefreshLoaded(force: false);
+            if (_loaded.TryGetValue(name, out list))
+                return list;
+        }
 
         if (_unavailable.Contains(name))
             return null;
@@ -509,18 +530,40 @@ internal sealed class JitReflectionKeys
         return null;
     }
 
-    private void RefreshLoaded(bool force = false)
+    private void RefreshLoadedIfChanged()
+    {
+        if (_assemblyLoadGeneration != null)
+        {
+            int gen = _assemblyLoadGeneration();
+            if (gen == _knownGeneration)
+                return;
+            _knownGeneration = gen;
+            RefreshLoaded(force: true);
+        }
+        else if (_knownAssemblyCount < 0)
+        {
+            RefreshLoaded(force: true);
+        }
+    }
+
+    private void RefreshLoaded(bool force)
     {
         Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
         if (!force && assemblies.Length == _knownAssemblyCount)
             return;
 
         _knownAssemblyCount = assemblies.Length;
+        if (_assemblyLoadGeneration != null)
+            _knownGeneration = _assemblyLoadGeneration();
+
         _loaded.Clear();
+        _mismatchedMvids.Clear();
+        _unavailable.Clear();
+
         for (int i = 0; i < assemblies.Length; i++)
         {
             Assembly assembly = assemblies[i];
-            if (assembly.IsDynamic)
+            if (assembly.IsDynamic || assembly.ReflectionOnly)
                 continue;
 
             string name = AssemblyNameOf(assembly);

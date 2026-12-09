@@ -18,6 +18,24 @@ internal static class JitKeyText
         if (string.IsNullOrEmpty(value))
             return;
 
+        // Fast path: pure safe ASCII (nearly all assembly simple names) with zero byte[] allocation.
+        bool allSafe = true;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c > 0x7F || !IsSafeAscii((byte)c))
+            {
+                allSafe = false;
+                break;
+            }
+        }
+
+        if (allSafe)
+        {
+            builder.Append(value);
+            return;
+        }
+
         byte[] bytes = Encoding.UTF8.GetBytes(value);
         for (int i = 0; i < bytes.Length; i++)
         {
@@ -35,10 +53,10 @@ internal static class JitKeyText
         }
     }
 
-    internal static bool TryUnescape(string text, int start, int length, out string value)
+    internal static bool TryUnescape(string? text, int start, int length, out string value)
     {
         value = string.Empty;
-        if (length <= 0 || start < 0 || start + length > text.Length)
+        if (text == null || length <= 0 || start < 0 || start > text.Length || length > text.Length - start)
             return false;
 
         int end = start + length;
@@ -100,10 +118,10 @@ internal static class JitKeyText
 
     internal static void AppendMvid(StringBuilder builder, Guid mvid) => builder.Append(mvid.ToString("N"));
 
-    internal static bool TryParseMvid(string text, int start, int length, out Guid mvid)
+    internal static bool TryParseMvid(string? text, int start, int length, out Guid mvid)
     {
         mvid = Guid.Empty;
-        if (length != 32 || start < 0 || start + length > text.Length)
+        if (text == null || length != 32 || start < 0 || start > text.Length || length > text.Length - start)
             return false;
 
         for (int i = 0; i < 32; i++)
@@ -118,19 +136,22 @@ internal static class JitKeyText
     internal static void AppendToken(StringBuilder builder, int token)
         => builder.Append(unchecked((uint)token).ToString("x8", CultureInfo.InvariantCulture));
 
-    internal static bool TryParseToken(string text, int start, int length, out int token)
+    internal static bool TryParseToken(string? text, int start, int length, out int token)
     {
         token = 0;
-        if (length != 8 || start < 0 || start + length > text.Length)
+        if (text == null || length != 8 || start < 0 || start > text.Length || length > text.Length - start)
             return false;
 
+        uint parsed = 0u;
         for (int i = 0; i < 8; i++)
         {
-            if (HexValue(text[start + i]) < 0)
+            int d = HexValue(text[start + i]);
+            if (d < 0)
                 return false;
+            parsed = (parsed << 4) | (uint)d;
         }
 
-        if (!uint.TryParse(text.Substring(start, 8), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint parsed) || parsed == 0u)
+        if (parsed == 0u)
             return false;
 
         token = unchecked((int)parsed);
