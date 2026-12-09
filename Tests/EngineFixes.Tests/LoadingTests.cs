@@ -459,9 +459,9 @@ internal static class LoadingTests
         var grandChild = new FakePreset();
         var stranger = new FakePreset();
 
-        Check(!tracker.TryClaim(root), "a preset nobody committed is never claimed");
+        Check(!tracker.TryClaim(root) && !tracker.HasActive(), "a preset nobody committed is never claimed");
         tracker.Commit(root);
-        Check(tracker.TryClaim(root), "a committed preset is claimed");
+        Check(tracker.HasActive() && tracker.TryClaim(root), "a committed preset is claimed and active");
 
         // A child preset is created after the parent committed and added to the parent's list once it was created.
         Check(!tracker.TryClaim(child), "an unrelated preset is not claimed before it is registered as a child");
@@ -487,13 +487,27 @@ internal static class LoadingTests
         grandChild.Done = true;
         child.Done = true;
         root.Done = true;
-        Check(!tracker.TryClaim(root) && tracker.Count == 0, "finished presets are pruned");
+        Check(!tracker.HasActive() && !tracker.TryClaim(root) && tracker.Count == 0, "finished presets are pruned");
 
-        // Draining hands every tracked preset back (plugin shutdown clears their flags) and forgets them.
+        // Draining hands every live tracked preset back (plugin shutdown clears their flags) and forgets them.
         var open = new FakePreset();
         tracker.Commit(open);
         FakePreset[] drained = tracker.Drain();
         Check(drained.Length == 1 && ReferenceEquals(drained[0], open) && tracker.Count == 0 && !tracker.TryClaim(open), "drain empties the tracker");
+
+        // Weak references do not root completed or abandoned presets across raids.
+        static WeakReference CommitTransient(ParallelCommitTracker<FakePreset> t)
+        {
+            var transient = new FakePreset();
+            t.Commit(transient);
+            return new WeakReference(transient);
+        }
+
+        WeakReference weakRef = CommitTransient(tracker);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Check(!weakRef.IsAlive && !tracker.HasActive() && tracker.Count == 0, "tracker must not strongly root completed presets");
     }
 
     private sealed class ScopeFixture

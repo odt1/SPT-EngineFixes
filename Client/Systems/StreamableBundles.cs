@@ -358,8 +358,9 @@ internal static class StreamableBundles
     private static void StartIndexing(StreamableBundleIndex index, string indexPath)
     {
         var cancellation = new CancellationTokenSource();
+        CancellationToken token = cancellation.Token;
         _indexing = cancellation;
-        var thread = new Thread(() => RunIndexing(index, indexPath, cancellation.Token))
+        var thread = new Thread(() => RunIndexing(index, indexPath, token))
         {
             IsBackground = true,
             Priority = System.Threading.ThreadPriority.BelowNormal,

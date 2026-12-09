@@ -474,9 +474,9 @@ internal static class LoadingFixes
     private static void OnLeaseCompleted(Task task, object? state)
         => LoadingScope.Leave((LoadingLease)state!);
 
-    private static void GamePreparePostfix(bool __runOriginal, Task? __result)
+    private static void GamePreparePostfix(bool __runOriginal, bool isRaid, Task? __result)
     {
-        if (!__runOriginal || __result == null || !_hooksLive || !LoadingScope.IsLoading)
+        if (!__runOriginal || !isRaid || __result == null || !_hooksLive || !LoadingScope.IsLoading)
             return;
 
         try
@@ -493,7 +493,7 @@ internal static class LoadingFixes
 
     private static void OnPrepareCompleted(Task task)
     {
-        if (task.Status != TaskStatus.RanToCompletion || (task is Task<IResult> typed && !typed.Result.Succeed))
+        if (task.Status != TaskStatus.RanToCompletion || (task is Task<IResult> typed && (typed.Result == null || !typed.Result.Succeed)))
             LoadingScope.EndCurrent();
     }
 
@@ -547,8 +547,12 @@ internal static class LoadingFixes
 
         try
         {
-            if (IsCalledFromSpawnLoot())
+            if (IsCalledFromSpawnLoot(out int frameIndex, out int frameCount))
+            {
                 __state = LoadingScope.EnterLoot();
+                if (__state != null)
+                    LogLootMatch(frameIndex, frameCount);
+            }
         }
         catch (Exception ex)
         {
@@ -570,8 +574,10 @@ internal static class LoadingFixes
     /// Tells the local game's loot bundle request apart from the other raid-category bundle loads by looking for
     /// the <c>SpawnLoot</c> state machine on the stack. Runs only a few times per raid, while a loading attempt is open.
     /// </summary>
-    private static bool IsCalledFromSpawnLoot()
+    private static bool IsCalledFromSpawnLoot(out int frameIndex, out int frameCount)
     {
+        frameIndex = -1;
+        frameCount = 0;
         Type? stateMachine = _spawnLootStateMachine;
         if (stateMachine == null)
             return false;
@@ -583,7 +589,8 @@ internal static class LoadingFixes
             Type? declaring = trace.GetFrame(i)?.GetMethod()?.DeclaringType;
             if (declaring != null && declaring.IsGenericType && declaring.GetGenericTypeDefinition() == stateMachine)
             {
-                LogLootMatch(i, frames);
+                frameIndex = i;
+                frameCount = frames;
                 return true;
             }
         }

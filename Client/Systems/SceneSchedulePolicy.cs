@@ -212,7 +212,7 @@ internal static class SceneSchedulePolicy
 internal sealed class ParallelCommitTracker<T> where T : class
 {
     private readonly object _gate = new();
-    private readonly List<T> _committed = new();
+    private readonly List<WeakReference<T>> _committed = new();
     private readonly Func<T, T, bool> _isChildOf;
     private readonly Predicate<T> _isDone;
 
@@ -224,13 +224,26 @@ internal sealed class ParallelCommitTracker<T> where T : class
         _isDone = isDone;
     }
 
-    /// <summary>Number of operations currently tracked.</summary>
+    /// <summary>Number of live, active operations currently tracked.</summary>
     public int Count
     {
         get
         {
             lock (_gate)
+            {
+                PruneLocked();
                 return _committed.Count;
+            }
+        }
+    }
+
+    /// <summary>True while at least one committed parallel preset is still in progress.</summary>
+    public bool HasActive()
+    {
+        lock (_gate)
+        {
+            PruneLocked();
+            return _committed.Count > 0;
         }
     }
 
@@ -239,9 +252,9 @@ internal sealed class ParallelCommitTracker<T> where T : class
     {
         lock (_gate)
         {
-            _committed.RemoveAll(_isDone);
-            if (!_committed.Contains(operation))
-                _committed.Add(operation);
+            PruneLocked();
+            if (!ContainsLocked(operation))
+                _committed.Add(new WeakReference<T>(operation));
         }
     }
 
@@ -253,15 +266,15 @@ internal sealed class ParallelCommitTracker<T> where T : class
     {
         lock (_gate)
         {
-            _committed.RemoveAll(_isDone);
-            if (_committed.Contains(operation))
+            PruneLocked();
+            if (ContainsLocked(operation))
                 return true;
 
             for (int i = 0; i < _committed.Count; i++)
             {
-                if (_isChildOf(_committed[i], operation))
+                if (_committed[i].TryGetTarget(out T? parent) && _isChildOf(parent, operation))
                 {
-                    _committed.Add(operation);
+                    _committed.Add(new WeakReference<T>(operation));
                     return true;
                 }
             }
@@ -270,14 +283,40 @@ internal sealed class ParallelCommitTracker<T> where T : class
         }
     }
 
-    /// <summary>Returns every tracked operation and forgets them.</summary>
+    /// <summary>Returns every live tracked operation and forgets them.</summary>
     public T[] Drain()
     {
         lock (_gate)
         {
-            T[] all = _committed.ToArray();
+            var live = new List<T>(_committed.Count);
+            for (int i = 0; i < _committed.Count; i++)
+            {
+                if (_committed[i].TryGetTarget(out T? target) && !_isDone(target))
+                    live.Add(target);
+            }
+
             _committed.Clear();
-            return all;
+            return live.ToArray();
         }
+    }
+
+    private void PruneLocked()
+    {
+        for (int i = _committed.Count - 1; i >= 0; i--)
+        {
+            if (!_committed[i].TryGetTarget(out T? target) || _isDone(target))
+                _committed.RemoveAt(i);
+        }
+    }
+
+    private bool ContainsLocked(T operation)
+    {
+        for (int i = 0; i < _committed.Count; i++)
+        {
+            if (_committed[i].TryGetTarget(out T? target) && ReferenceEquals(target, operation))
+                return true;
+        }
+
+        return false;
     }
 }

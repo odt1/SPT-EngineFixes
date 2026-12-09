@@ -210,7 +210,7 @@ Almost every setting below can be toggled live in `F12` without restarting (chec
         - F-ThesePhysics
     - PARTIALLY:
         - F-ThisCulling: Turn **OFF** `2. ... -> Skip out-of-range hidden shadow meshes`.
-        - F-ThisLoadingScreen: Its loading, bot-spawn and texture features now ship in EngineFixes (sections 3 and 8). If F-ThisLoadingScreen is detected, EngineFixes logs an error, shows a warning and aborts with zero patches installed; remove F-ThisLoadingScreen.
+        - F-ThisLoadingScreen: Its loading, bot-spawn and texture features now ship in EngineFixes (sections 3 and 8). If standalone F-ThisLoadingScreen is still installed, EngineFixes automatically disables and unpatches it at startup so EngineFixes' updated code runs cleanly (failing closed if teardown fails); you can safely delete `BepInEx/plugins/FuckThisLoadingScreen`.
         - F-TheseFX: Disable `3. ... -> Skip inactive screen effects and finished shadow blends` and `2. ... -> Pause distant terrain shadow redraws when still`.
 - **Other Optimization Mods**: if you see anything else mentioning `culling, shadow, physics, allocation, garbage-collection, etc`, they are _LIKELY_ not compatible. Every mod in this category will need a manual code audit to determine compatibility, the list will be updated.
 - **Smoothie**: `ODT-EngineFixes` supersedes `Smoothie`. If `Smoothie` is detected in `BepInEx/plugins/`, EngineFixes logs an error, displays a warning notification, and aborts initialization with zero patches installed. Remove `Smoothie` before running EngineFixes.

@@ -66,44 +66,6 @@ internal static class BotAndAudioTests
         Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Unknown, active: false), "an unprobed file loads while inactive");
     }
 
-    internal static void TestClipLayoutCheck()
-    {
-        // Clips with preloadAudioData on and off, both options agreeing with the native bytes: trusted after enough varied samples.
-        var check = new ClipLayoutCheck();
-        for (int i = 0; i < ClipLayoutCheck.SamplesRequired - 1; i++)
-        {
-            ClipLayoutState state = check.Sample(0, (byte)(i % 2), managedBackground: false, managedPreload: i % 2 == 1);
-            Check(state == ClipLayoutState.Pending, "not trusted before the required sample count");
-        }
-
-        Check(check.Sample(0, 1, managedBackground: false, managedPreload: true) == ClipLayoutState.Verified, "trusted after the required varied samples");
-        Check(check.Sample(7, 7, managedBackground: false, managedPreload: false) == ClipLayoutState.Verified, "a verified layout stays verified");
-
-        // A layout that only ever reads zeros agrees with every clip that has the options off: never enough.
-        var zeros = new ClipLayoutCheck();
-        for (int i = 0; i < ClipLayoutCheck.SamplesRequired * 4; i++)
-            Check(zeros.Sample(0, 0, managedBackground: false, managedPreload: false) == ClipLayoutState.Pending, "uniform samples must never verify");
-        var ones = new ClipLayoutCheck();
-        for (int i = 0; i < ClipLayoutCheck.SamplesRequired * 4; i++)
-            Check(ones.Sample(1, 1, managedBackground: true, managedPreload: true) == ClipLayoutState.Pending, "samples without an unpreloaded clip must never verify");
-
-        // Any contradiction between the native bytes and the managed getters ends the check, whatever came before.
-        var late = new ClipLayoutCheck();
-        for (int i = 0; i < ClipLayoutCheck.SamplesRequired - 1; i++)
-            late.Sample(0, (byte)(i % 2), false, i % 2 == 1);
-        Check(late.Sample(0, 1, managedBackground: false, managedPreload: false) == ClipLayoutState.Mismatch, "a preload byte that disagrees with the getter is a mismatch");
-        Check(late.Sample(0, 1, managedBackground: false, managedPreload: true) == ClipLayoutState.Mismatch, "a mismatch is final");
-        Check(new ClipLayoutCheck().Sample(1, 0, managedBackground: false, managedPreload: false) == ClipLayoutState.Mismatch, "a loadInBackground byte that disagrees is a mismatch");
-
-        // The flag bytes are booleans: anything else is not the layout the offsets were verified against.
-        Check(new ClipLayoutCheck().Sample(2, 0, managedBackground: true, managedPreload: false) == ClipLayoutState.Mismatch, "a non-boolean loadInBackground byte is a mismatch");
-        Check(new ClipLayoutCheck().Sample(0, 0x80, managedBackground: false, managedPreload: true) == ClipLayoutState.Mismatch, "a non-boolean preload byte is a mismatch");
-
-        // Reset forgets the samples (a new session on a different build starts from nothing).
-        late.Reset();
-        Check(late.Sample(0, 1, managedBackground: false, managedPreload: true) == ClipLayoutState.Pending, "reset starts the check over");
-    }
-
     private static int CountYields(int iterations, int batchSize)
     {
         int yields = 0;

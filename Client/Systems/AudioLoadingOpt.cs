@@ -21,13 +21,12 @@ namespace EngineFixes.Systems;
 /// <item><description><b>Reader batch size</b> (<see cref="Settings.AudioLoadingBatchSize"/>): the single <c>% 300</c> in
 /// <c>AudioBakeDataReader.HasReachedMaxIterationsPerFrame</c> uses the configured batch size, only while a map loads.</description></item>
 /// <item><description><b>Background clip loading</b> (<see cref="Settings.SoundClipLoading"/>): a play of an audio clip whose data
-/// is not loaded makes Unity load and decode the clip on the main thread. The native <c>SampleClip+0x5d</c> byte behind
-/// <c>AudioClip.loadInBackground</c> is written right before the play, so the load the play triggers takes Unity's
-/// asynchronous path. Prefixes on the three <c>AudioSource</c> play internal calls cover every managed entry point. Only clips
-/// whose state is <c>Unloaded</c> are ever written (a loaded, loading or procedural clip has nothing left to load), only on the
-/// main thread, and only after the native layout was cross-checked against several clips. An explicit
-/// <c>AudioClip.LoadAudioData()</c> from another caller still loads synchronously: that is the caller's contract, so the flag
-/// this system set is lifted for the duration of that call.</description></item>
+/// is not loaded makes Unity load and decode the clip on the main thread. On the verified <c>UnityPlayer.dll</c> build, the
+/// native <c>SampleClip+0x5d</c> byte behind <c>AudioClip.loadInBackground</c> is written right before the play, so the load
+/// the play triggers takes Unity's asynchronous path. Prefixes on the three <c>AudioSource</c> play internal calls cover every
+/// managed entry point. Only clips whose state is <c>Unloaded</c> are ever written (a loaded, loading or procedural clip has
+/// nothing left to load) and only on the main thread. An explicit <c>AudioClip.LoadAudioData()</c> from another caller still
+/// loads synchronously: that is the caller's contract, so the flag this system set is lifted for the duration of that call.</description></item>
 /// <item><description><b>Weapon sound preload</b> (<see cref="SoundClipLoadingMode.BackgroundAndWeaponPreload"/>): the sounds of a
 /// weapon are queued for background loading when its <c>WeaponSoundPlayer</c> is initialised, so the first shots do not meet
 /// unloaded clips. Only clips that background loading accepted are loaded (an unflagged explicit load would be synchronous).
@@ -41,9 +40,6 @@ internal static class AudioLoadingOpt
 {
     /// <summary>Native <c>SampleClip</c> byte behind <c>AudioClip.loadInBackground</c>; <c>CalculateFMODMode</c> adds <c>FMOD_NONBLOCKING</c> when set.</summary>
     private const int LoadInBackgroundOffset = 0x5d;
-
-    /// <summary>Native <c>SampleClip</c> byte behind <c>AudioClip.preloadAudioData</c>; only read, to cross-check the layout.</summary>
-    private const int PreloadAudioDataOffset = 0x5c;
 
     /// <summary>
     /// Native <c>SampleClip</c> byte that marks a tracked music file. <c>CalculateFMODMode</c> ignores <c>+0x5d</c> for those
@@ -73,9 +69,7 @@ internal static class AudioLoadingOpt
     private static volatile bool _preloadOn;
 
     private static bool _clipsFaulted;
-    private static bool _layoutVerified;
     private static bool _writeVerified;
-    private static readonly ClipLayoutCheck LayoutCheck = new();
 
     // True only while the weapon preload runs its own LoadAudioData, so that call keeps the flag. Main thread only.
     private static bool _ownLoad;
@@ -181,9 +175,7 @@ internal static class AudioLoadingOpt
         _clipsOn = false;
         _preloadOn = false;
         RestoreFlags();
-        _layoutVerified = false;
         _writeVerified = false;
-        LayoutCheck.Reset();
         _ownLoad = false;
         _pruneAt = PruneMinimum;
         _clipsFaulted = false;
@@ -226,24 +218,30 @@ internal static class AudioLoadingOpt
             throw new MissingMethodException("extern bool UnityEngine.AudioClip.LoadAudioData()");
 
         _cachedPtr = cachedPtr;
+        var patched = new List<MethodBase>(4);
         try
         {
             harmony.Patch(play, prefix: new HarmonyMethod(typeof(AudioLoadingOpt), nameof(PlayPrefix)));
+            patched.Add(play);
             harmony.Patch(playHelper, prefix: new HarmonyMethod(typeof(AudioLoadingOpt), nameof(PlayHelperPrefix)));
+            patched.Add(playHelper);
             harmony.Patch(playOneShot, prefix: new HarmonyMethod(typeof(AudioLoadingOpt), nameof(PlayOneShotPrefix)));
+            patched.Add(playOneShot);
             harmony.Patch(
                 loadAudioData,
                 prefix: new HarmonyMethod(typeof(AudioLoadingOpt), nameof(LoadAudioDataPrefix)),
                 finalizer: new HarmonyMethod(typeof(AudioLoadingOpt), nameof(LoadAudioDataFinalizer)));
+            patched.Add(loadAudioData);
         }
         catch
         {
-            // No half-installed feature: only this system patches these four methods under this Harmony id.
+            // Roll back only methods that actually patched so unpatched InternalCalls do not get empty detours.
             _cachedPtr = null;
-            harmony.Unpatch(play, HarmonyPatchType.All, harmony.Id);
-            harmony.Unpatch(playHelper, HarmonyPatchType.All, harmony.Id);
-            harmony.Unpatch(playOneShot, HarmonyPatchType.All, harmony.Id);
-            harmony.Unpatch(loadAudioData, HarmonyPatchType.All, harmony.Id);
+            for (int i = patched.Count - 1; i >= 0; i--)
+            {
+                try { harmony.Unpatch(patched[i], HarmonyPatchType.All, harmony.Id); } catch { }
+            }
+
             throw;
         }
     }
@@ -260,16 +258,21 @@ internal static class AudioLoadingOpt
         if (setSilenced.IsStatic || setSilenced.DeclaringType != typeof(WeaponSoundPlayer))
             throw new MissingMethodException("override void WeaponSoundPlayer.set_IsSilenced(bool)");
 
+        var patched = new List<MethodBase>(2);
         try
         {
             harmony.Patch(init, postfix: new HarmonyMethod(typeof(AudioLoadingOpt), nameof(WeaponSoundInitPostfix)));
+            patched.Add(init);
             harmony.Patch(setSilenced, postfix: new HarmonyMethod(typeof(AudioLoadingOpt), nameof(WeaponSoundSilencedPostfix)));
+            patched.Add(setSilenced);
         }
         catch
         {
-            // No half-installed preload: only this system patches these two methods under this Harmony id.
-            harmony.Unpatch(init, HarmonyPatchType.All, harmony.Id);
-            harmony.Unpatch(setSilenced, HarmonyPatchType.All, harmony.Id);
+            for (int i = patched.Count - 1; i >= 0; i--)
+            {
+                try { harmony.Unpatch(patched[i], HarmonyPatchType.All, harmony.Id); } catch { }
+            }
+
             throw;
         }
     }
@@ -313,8 +316,9 @@ internal static class AudioLoadingOpt
     /// <summary>
     /// Sets the background-load flag of <paramref name="clip"/> so the load that starts after this call is asynchronous. Returns
     /// true when the clip is <c>Unloaded</c> and carries the flag (set now or already): a live native clip that is not a tracked
-    /// music file. Clips that are loaded, loading or procedural are never written, and nothing is written off the main thread
-    /// or before the native layout is verified. Allocation-free except for the first flag of a clip.
+    /// music file. Clips that are loaded, loading or procedural are never written, and nothing is written off the main thread.
+    /// Offsets are guaranteed by <see cref="BuildVerifier.UnityPlayerMatched"/> and cross-checked once on the first write.
+    /// Allocation-free except for the first flag of a clip.
     /// </summary>
     private static bool Prepare(AudioClip? clip)
     {
@@ -324,8 +328,6 @@ internal static class AudioLoadingOpt
 
         IntPtr native = cachedPtr(clip);
         if (native == IntPtr.Zero)
-            return false;
-        if (!_layoutVerified && !VerifyLayout(clip, native))
             return false;
         if (clip.loadState != AudioDataLoadState.Unloaded)
             return false;
@@ -340,30 +342,6 @@ internal static class AudioLoadingOpt
 
         Track(clip);
         return true;
-    }
-
-    /// <summary>
-    /// Cross-checks the native layout on the first clips of the session (see <see cref="ClipLayoutCheck"/>): the managed
-    /// <c>loadInBackground</c> and <c>preloadAudioData</c> getters read the two native bytes, so each must agree with a raw read
-    /// at the offsets. A disagreement means the native layout differs from the one the offsets were verified against; the
-    /// feature then switches itself off before it writes anything. Returns true once the layout is verified.
-    /// </summary>
-    private static bool VerifyLayout(AudioClip clip, IntPtr native)
-    {
-        byte background = Marshal.ReadByte(native, LoadInBackgroundOffset);
-        byte preload = Marshal.ReadByte(native, PreloadAudioDataOffset);
-        switch (LayoutCheck.Sample(background, preload, clip.loadInBackground, clip.preloadAudioData))
-        {
-            case ClipLayoutState.Verified:
-                _layoutVerified = true;
-                return true;
-            case ClipLayoutState.Mismatch:
-                Fault("the native AudioClip layout does not match the verified offsets (loadInBackground "
-                    + background + " vs " + clip.loadInBackground + ", preloadAudioData " + preload + " vs " + clip.preloadAudioData + ")");
-                return false;
-            default:
-                return false;
-        }
     }
 
     /// <summary>Once per session, after the first write: the managed getter must now report the flag; otherwise the byte is restored and the feature stops.</summary>
@@ -680,18 +658,22 @@ internal static class AudioLoadingOpt
     }
 
     /// <summary>
-    /// A clip that is unloaded and that background loading accepted gets its load queued; the flag makes that load
-    /// asynchronous, exactly as the first play of the clip would trigger it. Loaded and loading clips are left alone.
+    /// A clip that is unloaded and background-loadable (natively or flagged by <see cref="Prepare"/>) gets its load queued
+    /// asynchronously, exactly as the first play of the clip would trigger it. Loaded and loading clips are left alone.
     /// </summary>
     private static void PreloadClip(AudioClip? clip)
     {
-        if (!Prepare(clip))
+        if (clip == null || !_preloadOn || !RuntimeGate.IsMainThread)
+            return;
+        if (clip.loadState != AudioDataLoadState.Unloaded)
+            return;
+        if (!clip.loadInBackground && !Prepare(clip))
             return;
 
         _ownLoad = true;
         try
         {
-            clip!.LoadAudioData();
+            clip.LoadAudioData();
         }
         finally
         {

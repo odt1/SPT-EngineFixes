@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Bootstrap;
 using BepInEx.Configuration;
@@ -57,17 +58,25 @@ public sealed class Plugin : BaseUnityPlugin
             return;
         }
 
-        if (Chainloader.PluginInfos.ContainsKey(FuckThisLoadingScreenGuid))
+        string? ejectedFtlsWarning = null;
+        if (Chainloader.PluginInfos.TryGetValue(FuckThisLoadingScreenGuid, out PluginInfo? ftlsInfo))
         {
-            _abortedForConflict = true;
-            const string conflictMsg =
-                "EngineFixes includes FuckThisLoadingScreen (sections 3 and 8) and cannot run alongside it: both patch the same loading and MipStreaming methods. " +
-                "Remove BepInEx/plugins/FuckThisLoadingScreen and restart. " +
-                "EngineFixes aborted initialization with zero patches installed.";
-            Logger.LogError(conflictMsg);
-            RuntimeGate.Init(Logger);
-            RuntimeGate.QueueWarning("EngineFixes disabled: remove FuckThisLoadingScreen and restart.");
-            return;
+            if (!TryEjectSupersededPlugin(ftlsInfo, FuckThisLoadingScreenGuid, "FuckThisLoadingScreen", out string? failureReason))
+            {
+                _abortedForConflict = true;
+                Logger.LogError(
+                    $"EngineFixes includes FuckThisLoadingScreen (sections 3 and 8) and could not cleanly disable the standalone copy ({failureReason}). " +
+                    "Remove BepInEx/plugins/FuckThisLoadingScreen and restart. EngineFixes aborted initialization with zero patches installed.");
+                RuntimeGate.Init(Logger);
+                RuntimeGate.QueueWarning("EngineFixes disabled: remove FuckThisLoadingScreen and restart.");
+                return;
+            }
+
+            string ftlsVer = ftlsInfo.Metadata?.Version?.ToString() ?? "unknown";
+            Logger.LogWarning(
+                $"EngineFixes includes FuckThisLoadingScreen (sections 3 and 8) and automatically disabled standalone FuckThisLoadingScreen {ftlsVer} " +
+                "(all Harmony patches removed) so EngineFixes' updated code runs cleanly. You can safely delete BepInEx/plugins/FuckThisLoadingScreen.");
+            ejectedFtlsWarning = "EngineFixes auto-disabled standalone FuckThisLoadingScreen; you can safely delete it.";
         }
 
         Settings.Init(Config);
@@ -79,6 +88,8 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         RuntimeGate.Init(Logger);
+        if (ejectedFtlsWarning != null)
+            RuntimeGate.QueueWarning(ejectedFtlsWarning);
         try
         {
             bool fikaInstalled = Chainloader.PluginInfos.ContainsKey(FikaCoreGuid)
@@ -718,5 +729,87 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         RuntimeGate.ResetAll();
+    }
+
+    /// <summary>
+    /// Cleanly disables and removes a superseded standalone plugin that supports symmetric <c>OnDisable</c>/<c>OnDestroy</c>
+    /// teardown (e.g. FuckThisLoadingScreen), sweeps any leftover Harmony patch owners under its GUID prefix, and verifies
+    /// zero patches remain before returning true. Fails closed (returns false) if any step fails or patches remain.
+    /// </summary>
+    private static bool TryEjectSupersededPlugin(PluginInfo pluginInfo, string guid, string displayName, out string? failureReason)
+    {
+        failureReason = null;
+        try
+        {
+            BaseUnityPlugin? instance = pluginInfo.Instance;
+            if (instance != null)
+            {
+                // Setting enabled = false synchronously invokes OnDisable() -> Cleanup() before EngineFixes patches anything.
+                instance.enabled = false;
+                UnityEngine.Object.Destroy(instance);
+            }
+
+            // Belt-and-suspenders sweep for older releases or any sub-Harmony ID not unpatched in OnDisable().
+            HashSet<string> leftoverOwners = CollectMatchingHarmonyOwners(guid);
+            foreach (string owner in leftoverOwners)
+            {
+                Harmony.UnpatchID(owner);
+            }
+
+            HashSet<string> remaining = CollectMatchingHarmonyOwners(guid);
+            if (remaining.Count > 0)
+            {
+                failureReason = $"leftover Harmony patch owners for {displayName}: {string.Join(", ", remaining)}";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static HashSet<string> CollectMatchingHarmonyOwners(string guid)
+    {
+        var owners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string dottedPrefix = guid + ".";
+        foreach (MethodBase method in Harmony.GetAllPatchedMethods())
+        {
+            Patches? info = Harmony.GetPatchInfo(method);
+            if (info == null)
+                continue;
+
+            AddMatchingOwners(info.Prefixes, guid, dottedPrefix, owners);
+            AddMatchingOwners(info.Postfixes, guid, dottedPrefix, owners);
+            AddMatchingOwners(info.Transpilers, guid, dottedPrefix, owners);
+            AddMatchingOwners(info.Finalizers, guid, dottedPrefix, owners);
+            AddMatchingOwners(info.ILManipulators, guid, dottedPrefix, owners);
+        }
+
+        return owners;
+    }
+
+    private static void AddMatchingOwners(
+        IReadOnlyList<Patch>? patches,
+        string guid,
+        string dottedPrefix,
+        HashSet<string> owners)
+    {
+        if (patches == null)
+            return;
+
+        for (int i = 0; i < patches.Count; i++)
+        {
+            string? owner = patches[i]?.owner;
+            if (owner != null
+                && (owner.Equals(guid, StringComparison.OrdinalIgnoreCase)
+                    || owner.StartsWith(dottedPrefix, StringComparison.OrdinalIgnoreCase)))
+            {
+                owners.Add(owner);
+            }
+        }
     }
 }

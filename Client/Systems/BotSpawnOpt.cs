@@ -226,6 +226,7 @@ internal static class BotSpawnOpt
         if (!ManipulatorInstaller.Patch(harmony, markerCreate, typeof(BotSpawnOpt), nameof(MarkerCreateManipulator), () => _markerMatched))
             throw new MissingMethodException("SpawnPointMarker.Create: expected exactly one BotZone discovery call");
 
+        var patched = new List<MethodBase>(3) { markerCreate };
         try
         {
             harmony.Patch(
@@ -233,19 +234,23 @@ internal static class BotSpawnOpt
                 prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPrefix)) { priority = Priority.Last },
                 postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPostfix)) { priority = Priority.First },
                 finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionFinalizer)) { priority = Priority.First });
+            patched.Add(create);
             harmony.Patch(
                 fix,
                 prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPrefix)) { priority = Priority.Last },
                 postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPostfix)) { priority = Priority.First },
                 finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsFinalizer)) { priority = Priority.First });
+            patched.Add(fix);
         }
         catch
         {
-            // No half-installed part: only this part patches these three methods under this Harmony id.
+            // Roll back only methods that were actually patched so untouched methods do not get empty detours.
             _markerMatched = false;
-            harmony.Unpatch(markerCreate, HarmonyPatchType.All, harmony.Id);
-            harmony.Unpatch(create, HarmonyPatchType.All, harmony.Id);
-            harmony.Unpatch(fix, HarmonyPatchType.All, harmony.Id);
+            for (int i = patched.Count - 1; i >= 0; i--)
+            {
+                try { harmony.Unpatch(patched[i], HarmonyPatchType.All, harmony.Id); } catch { }
+            }
+
             throw;
         }
     }

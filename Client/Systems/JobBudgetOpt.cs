@@ -117,10 +117,7 @@ internal static class JobBudgetOpt
         _loopRef = AccessTools.FieldRefAccess<JobScheduler, Stopwatch>("_loop");
 
         _matched = false;
-        harmony.Patch(
-            execute,
-            ilmanipulator: new HarmonyMethod(typeof(JobBudgetOpt), nameof(SpinManipulator)) { priority = Priority.Normal });
-        if (!_matched)
+        if (!ManipulatorInstaller.Patch(harmony, execute, typeof(JobBudgetOpt), nameof(SpinManipulator), () => _matched))
             throw new MissingMethodException("JobScheduler.ExecuteContinuations: expected exactly one HasLoopTicks call site");
     }
 

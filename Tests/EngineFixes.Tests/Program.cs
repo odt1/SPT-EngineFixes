@@ -131,7 +131,6 @@ internal static class Program
         Run("JobBudgetIlPatcher replaces only the single HasLoopTicks call & matches live game IL", JobBudgetTests.TestJobBudgetIlManipulator);
 #endif
         Run("AudioLoadingMath batch size sentinel, clamp & map-loading gate", BotAndAudioTests.TestAudioBatchSizeMapping);
-        Run("ClipLayoutCheck trusts the native clip layout only after varied agreeing samples", BotAndAudioTests.TestClipLayoutCheck);
         Run("BotSpawnPolicy profile delay constant & missing debug file cache", BotAndAudioTests.TestBotSpawnWaitDecisions);
 #if HAS_MONOMOD
         Run("BotAudioIlPatcher manipulators fail closed on foreign shapes & match live game IL", BotAndAudioTests.TestBotAudioIlManipulators);
@@ -2537,6 +2536,7 @@ internal static class Program
         CheckM(asmCSharp, "DebugBotData", "Load", 0);
         CheckM(asmCSharp, "Audio.SpatialSystem.AudioBakeDataReader", "get_HasReachedMaxIterationsPerFrame", 0);
         CheckM(asmCSharp, "WeaponSoundPlayer", "Init", 1);
+        CheckM(asmCSharp, "WeaponSoundPlayer", "set_IsSilenced", 1);
         CheckF(asmCSharp, "WeaponSoundPlayer", "_aimingSoundsBank");
         CheckF(asmCSharp, "WeaponSoundPlayer", "_verticalMountSounds");
         CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "ExecuteContinuations", 0);
@@ -2545,12 +2545,16 @@ internal static class Program
         CheckM(unityAudio, "UnityEngine.AudioSource", "Play", 1);
         CheckM(unityAudio, "UnityEngine.AudioSource", "PlayHelper", 2, new[] { "source", null! });
         CheckM(unityAudio, "UnityEngine.AudioSource", "PlayOneShotHelper", 3, new[] { "source", "clip", null! });
+        CheckM(unityAudio, "UnityEngine.AudioClip", "LoadAudioData", 0);
 
         // LoadingFixes, SceneLoadOpt
         CheckM(asmCSharp, "EFT.TarkovApplication", "LocalGameMatching", 2, new[] { "timeAndWeather", "inTransition" });
         CheckM(asmCSharp, "EFT.TarkovApplication", "NetworkGameMatching", 2);
         CheckM(asmCSharp, "EFT.TarkovApplication", "GameReconnect", 5);
         CheckM(asmCSharp, "EFT.TarkovApplication", "LoadMapAndData", 4);
+        CheckM(asmCSharp, "EFT.TarkovApplication", "GamePrepare", 1, new[] { "isRaid" });
+        CheckM(asmCSharp, "EFT.TarkovApplication", "NetworkGameCreateJob", 4);
+        CheckM(asmCSharp, "EFT.TarkovApplication", "ComebackToMainMenu", 0);
         CheckM(asmCSharp, "EFT.Utilities.ClientMetricsEvents", "SetGameStarted", 0);
         CheckM(asmCSharp, "EFT.ObjectsFactory", "LoadBundlesAndCreatePools", 6, new[] { "pools" });
         CheckM(asmCSharp, "EFT.BaseLocalGame`1", "SpawnLoot", 1);
@@ -2560,6 +2564,8 @@ internal static class Program
         CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_allowSceneActivation");
         CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_cancellationToken");
         CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_loadSceneOperations");
+        CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_subPresetsOperations");
+        CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_loadParallel");
         CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_assetsManager");
         CheckM(asmCSharp, "EFT.AssetsManager.AssetsManager", "LoadScene", 5, new[] { null!, null!, null!, "allowSceneActivation" });
         CheckM(asmCSharp, "EFT.AssetsManager.AssetsManager+LoadSceneOperation", "Coroutine", 6);

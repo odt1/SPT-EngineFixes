@@ -219,6 +219,13 @@ internal static class SceneLoadOpt
                 _pendingParallelCommits++;
                 __state = true;
             }
+            else if (loadInParallelMode && allowSceneActivation && ParallelPresets.HasActive())
+            {
+                // A child preset inherits _loadParallel = true from its committed parent and can reach
+                // ParallelLoadCoroutine synchronously inside Execute before parent._subPresetsOperations.Add(child) runs.
+                _pendingParallelCommits++;
+                __state = true;
+            }
         }
         catch (Exception ex)
         {
@@ -340,7 +347,7 @@ internal static class SceneLoadOpt
     private static void ParallelPrefix(bool __runOriginal, LoadScenesFromPresetOperation __instance, out bool __state)
     {
         __state = false;
-        if (!__runOriginal)
+        if (!__runOriginal || !__instance._allowSceneActivation)
             return;
 
         try

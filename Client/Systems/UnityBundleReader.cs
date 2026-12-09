@@ -617,8 +617,12 @@ internal static class UnityBundleReader
             if (length < 0 || length > reader.Remaining)
                 throw new InvalidDataException("Array length is invalid.");
             TypeTreeNode elementNode = tree.Nodes[element];
-            if (tree.SubtreeEnd[element] == element + 1 && elementNode.ByteSize > 0)
+            if (tree.SubtreeEnd[element] == element + 1
+                && elementNode.ByteSize > 0
+                && (elementNode.MetaFlags & MetaFlagAlign) == 0)
             {
+                if (length > reader.Remaining / elementNode.ByteSize)
+                    throw new InvalidDataException("Array payload exceeds remaining object bytes.");
                 reader.Skip(length * elementNode.ByteSize);
             }
             else
