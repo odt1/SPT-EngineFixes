@@ -15,6 +15,36 @@ public enum OpaqueSortTarget
     GPU = 1,
 }
 
+public enum LoadingPriorityMode
+{
+    [Description("Vanilla")]
+    Vanilla = 0,
+
+    [Description("Normal (map only)")]
+    NormalMapOnly = 1,
+
+    [Description("Normal (map and loot)")]
+    NormalMapAndLoot = 2,
+
+    [Description("High (map only)")]
+    HighMapOnly = 3,
+
+    [Description("High (map and loot)")]
+    HighMapAndLoot = 4,
+}
+
+public enum SoundClipLoadingMode
+{
+    [Description("Vanilla")]
+    Vanilla = 0,
+
+    [Description("Background")]
+    Background = 1,
+
+    [Description("Background and weapon preload")]
+    BackgroundAndWeaponPreload = 2,
+}
+
 internal static class Settings
 {
     public const string SectionNative = "1. Engine Core Optimizations";
@@ -24,6 +54,7 @@ internal static class Settings
     public const string SectionMemory = "5. Memory and Stutter Reduction";
     public const string SectionMenuUi = "6. Menu and UI Performance";
     public const string SectionDiagnostics = "7. Troubleshooting and Benchmarks";
+    public const string SectionLoading = "8. Raid Loading and Bot Spawns";
 
     // Section 1: Engine Core Optimizations
     public static ConfigEntry<bool> EnableNativePatches = null!;
@@ -73,6 +104,9 @@ internal static class Settings
     public static ConfigEntry<OpaqueSortTarget> SortOpaqueByMaterial = null!;
     public static ConfigEntry<bool> DisableOtherMuzzleShadows = null!;
     public static ConfigEntry<bool> CacheCloudCommandBuffers = null!;
+    public static ConfigEntry<bool> FixDecalArraysAndIconRenders = null!;
+    public static ConfigEntry<bool> MipLimitFromTextureQuality = null!;
+    public static ConfigEntry<bool> MarkItemTexturesStreamable = null!;
 
     // Section 4: Physics and Movement
     public static ConfigEntry<bool> EnablePhysicsAndMovement = null!;
@@ -109,6 +143,18 @@ internal static class Settings
     // Section 7: Troubleshooting and Benchmarks
     public static ConfigEntry<bool> DisableAllFixes = null!;
     public static ConfigEntry<bool> DetailedPatchLogging = null!;
+
+    // Section 8: Raid Loading and Bot Spawns
+    public static ConfigEntry<bool> EnableLoadingAndSpawnOpt = null!;
+    public static ConfigEntry<float> RaidJobSchedulerBudgetMs = null!;
+    public static ConfigEntry<LoadingPriorityMode> LoadingPriority = null!;
+    public static ConfigEntry<int> LoadingFrameLimit = null!;
+    public static ConfigEntry<int> ExtraSceneLoadsInFlight = null!;
+    public static ConfigEntry<bool> ParallelSceneLoading = null!;
+    public static ConfigEntry<bool> SkipRedundantLoadingWork = null!;
+    public static ConfigEntry<bool> RemoveBotSpawnWaits = null!;
+    public static ConfigEntry<int> AudioLoadingBatchSize = null!;
+    public static ConfigEntry<SoundClipLoadingMode> SoundClipLoading = null!;
 
     public static void Init(ConfigFile config)
     {
@@ -474,6 +520,31 @@ internal static class Settings
             + "Safety: Lossless (safe with cloud/weather mods). Default: ON. Recommended: Keep ON.",
             40);
 
+        FixDecalArraysAndIconRenders = BindAdvanced(config, SectionRendering,
+            "Fix stuck decal textures and failed item icon renders", true,
+            "Fixes two MipStreaming bugs: wall and floor decals (blood, bullet holes, grime) that were copied into their shared texture arrays while still low-res stay blurry or solid-colored for the whole raid, and an item icon whose render fails or times out stays a permanent loading icon until restart.\n"
+            + "What it changes: Re-copies a decal array slice once its full-resolution texture is loaded, and clears the failed icon from the icon cache so the next request renders it again.\n"
+            + "Impact: Visual correctness (sharp decals, no stuck item icons). Only active while MipStreaming is ON.\n"
+            + "Safety: Lossless bug fixes. Default: ON. Recommended: Keep ON.",
+            49);
+
+        MipLimitFromTextureQuality = BindAdvanced(config, SectionRendering,
+            "Apply texture quality as a mipmap limit while MipStreaming is on", true,
+            "With MipStreaming ON, vanilla drops the game's texture quality limit to full resolution, so Medium and Low texture quality no longer shrink textures that cannot stream (~5 GB on Streets).\n"
+            + "What it changes: Keeps the game's own texture quality limit (Medium drops one detail level, Low drops two) with MipStreaming ON, so textures that cannot stream are reduced exactly as with MipStreaming OFF. Streaming textures already follow texture quality and are unchanged.\n"
+            + "Impact: VRAM (measured on Streets: Medium 15 GB -> 10.8 GB peak). No effect on High texture quality.\n"
+            + "Safety: High (live-switchable). Default: ON. Recommended: Keep ON.",
+            48);
+
+        MarkItemTexturesStreamable = BindAdvanced(config, SectionRendering,
+            "Mark item and weapon textures as streamable (restart required)", true,
+            "Many item and weapon files ship their textures with streaming turned off, so every loaded item keeps full-resolution textures in VRAM even with MipStreaming ON.\n"
+            + "What it changes: While the game loads an item or weapon file, EngineFixes flags its eligible textures as streamable in memory (files on disk are never modified). A small index is built in the background on first launch and after game updates (BepInEx/cache/ODT-EngineFixes); files not indexed yet load normally.\n"
+            + "Impact: VRAM (measured on Streets with High textures: 14.5 GB -> 13.6 GB peak).\n"
+            + "What to know: Requires a game restart after changing, and after turning MipStreaming ON in the game's Graphics settings.\n"
+            + "Safety: High (any file that cannot be read safely loads exactly as vanilla). Default: ON. Recommended: Keep ON.",
+            47);
+
         // =====================================================================
         // Section 4: Physics and Movement
         // =====================================================================
@@ -706,6 +777,86 @@ internal static class Settings
             + "Impact: None on FPS (only logs during startup and major transitions).\n"
             + "Safety: Lossless. Default: OFF. Recommended: Leave OFF unless requested for a bug report.",
             90);
+
+        // =====================================================================
+        // Section 8: Raid Loading and Bot Spawns
+        // =====================================================================
+
+        EnableLoadingAndSpawnOpt = BindStandard(config, SectionLoading,
+            "Enable raid loading and bot spawn speedups", true,
+            "Master switch for removing avoidable waiting and repeated work while a raid loads, and for bot spawn stutter fixes during the raid.\n"
+            + "Impact: Loading time + CPU (shorter raid loading and fewer frame spikes while bots spawn).\n"
+            + "Safety: High (every change restores vanilla behavior when switched off, including in the middle of a load).\n"
+            + "Default: ON. Recommended: Keep ON.",
+            100);
+
+        RaidJobSchedulerBudgetMs = BindStandard(config, SectionLoading,
+            "Raid job scheduler budget (ms per frame, 0 for vanilla)", 1.0f,
+            "While a bot spawns, the game's internal job scheduler spends up to half a frame (4 ms at 120 FPS) every frame for seconds, mostly re-checking whether the bot's files have finished loading.\n"
+            + "What it changes: Limits that scheduler to this many milliseconds per frame during the raid (not while loading). Values between 0 and 0.25 use 0.25.\n"
+            + "Impact: CPU (measured: scheduler cost per frame during bot spawns 3.4-8.6 ms -> 0.2-0.4 ms; bot waves finish slightly later).\n"
+            + "Safety: High (live-switchable). Default: 1.0 ms. Recommended: 1.0 ms (0 restores vanilla).",
+            95, new AcceptableValueRange<float>(0f, 4f));
+
+        LoadingPriority = BindAdvanced(config, SectionLoading,
+            "Background loading priority during raid load", LoadingPriorityMode.HighMapAndLoot,
+            "Temporarily raises Unity's background loading priority while the map loads (and optionally while loot files load), then restores the previous priority.\n"
+            + "Impact: Loading time (more of each loading frame goes to integrating loaded assets).\n"
+            + "Safety: High (the previous priority is restored when loading ends, fails, or is cancelled). Default: High (map and loot). Recommended: High (map and loot).",
+            90);
+
+        LoadingFrameLimit = BindAdvanced(config, SectionLoading,
+            "Raid loading frame limit (FPS, 0 for vanilla)", 240,
+            "Turns VSync off and sets this frame limit while the map loads, then restores your own frame limit and VSync. Values between 1 and 59 use 60.\n"
+            + "Impact: Loading time (the game's loading work runs once per frame, so a low frame cap slows loading).\n"
+            + "Safety: High (your settings are restored when loading ends; settings you change during loading are kept). Default: 240. Recommended: 240 (0 restores vanilla).",
+            85, new AcceptableValueRange<int>(0, 360));
+
+        ExtraSceneLoadsInFlight = BindAdvanced(config, SectionLoading,
+            "Extra map scenes loading at once (0 for vanilla)", 2,
+            "Vanilla loads the scenes of each map part strictly one after another. This lets up to this many additional scenes load at the same time and activates each one as soon as it is ready, keeping the original order for the first scene.\n"
+            + "Impact: Loading time.\n"
+            + "Safety: High. Default: 2. Recommended: 2 (0 restores vanilla).",
+            80, new AcceptableValueRange<int>(0, 4));
+
+        ParallelSceneLoading = BindAdvanced(config, SectionLoading,
+            "Use unbounded parallel scene loading (experimental)", false,
+            "Experimental: Switches on the game's own unused parallel scene loader, which starts all scenes of a map part at once. Only used when Extra map scenes loading at once is 0.\n"
+            + "Impact: Loading time (unmeasured).\n"
+            + "What to know: Changes the order in which scenes activate; meant for testing only.\n"
+            + "Safety: Medium. Default: OFF. Recommended: Keep OFF.",
+            75);
+
+        SkipRedundantLoadingWork = BindAdvanced(config, SectionLoading,
+            "Skip redundant raid loading work", true,
+            "Removes three kinds of wasted work during raid loading: requests for scene files that are built into the game and do not exist as separate files, repeated whole-map searches for bot zones while spawn points are created, and a forced memory cleanup inside the game's loading memory diagnostics.\n"
+            + "Impact: Loading time + CPU.\n"
+            + "Safety: Lossless (identical scenes, spawn points, and loading cleanups; the diagnostic reports memory without forcing a cleanup). Default: ON. Recommended: Keep ON.",
+            70);
+
+        RemoveBotSpawnWaits = BindAdvanced(config, SectionLoading,
+            "Remove bot spawn waits and disk checks", true,
+            "Removes two bot spawn delays: the fixed 500 ms wait between each initial batch of bot profiles while the raid starts (now 1 ms; requests stay in order), and a disk check for a developer-only DebugBotData.txt file on every bot hostility check (1-3 ms per spawn).\n"
+            + "Impact: Loading time + CPU (shorter raid start, fewer bot spawn spikes).\n"
+            + "What to know: The missing debug file is remembered until the game restarts or this setting is switched off.\n"
+            + "Safety: Lossless. Default: ON. Recommended: Keep ON.",
+            65);
+
+        AudioLoadingBatchSize = BindAdvanced(config, SectionLoading,
+            "Audio loading batch size (300 for vanilla)", 1200,
+            "Number of baked audio records the game reads per frame while the map loads. Vanilla reads 300 and then waits for the next frame.\n"
+            + "Impact: Loading time.\n"
+            + "Safety: Lossless (identical audio data and order; only used while the map loads). Default: 1200. Recommended: 1200 (300 restores vanilla).",
+            60, new AcceptableValueRange<int>(300, 4800));
+
+        SoundClipLoading = BindAdvanced(config, SectionLoading,
+            "Sound clip loading", SoundClipLoadingMode.BackgroundAndWeaponPreload,
+            "Vanilla loads many sound clips the first time they play, which stalls the frame (for example the first shot of each weapon).\n"
+            + "Background: Loads those clips on Unity's background loading thread instead.\n"
+            + "Background and weapon preload (default): Also starts loading a weapon's sounds when the weapon is first set up, before the first shot.\n"
+            + "Impact: CPU + stutters (fewer first-play hitches). Weapon preload uses some extra RAM for loaded weapon sounds.\n"
+            + "Safety: High. Default: Background and weapon preload. Recommended: Background and weapon preload.",
+            55);
     }
 
     private static ConfigEntry<T> BindStandard<T>(

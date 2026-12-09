@@ -19,6 +19,14 @@
     <Compile Include="..\..\Client\Systems\RaidGcMath.cs" Link="Shared\RaidGcMath.cs" />
     <Compile Include="..\..\Client\Systems\VolumetricLightMath.cs" Link="Shared\VolumetricLightMath.cs" />
     <Compile Include="..\..\Client\Systems\MipStreamingMath.cs" Link="Shared\MipStreamingMath.cs" />
+    <Compile Include="..\..\Client\Systems\JobBudgetMath.cs" Link="Shared\JobBudgetMath.cs" />
+    <Compile Include="..\..\Client\Systems\AudioLoadingMath.cs" Link="Shared\AudioLoadingMath.cs" />
+    <Compile Include="..\..\Client\Systems\BotSpawnPolicy.cs" Link="Shared\BotSpawnPolicy.cs" />
+    <Compile Include="..\..\Client\Systems\FrameCapPolicy.cs" Link="Shared\FrameCapPolicy.cs" />
+    <Compile Include="..\..\Client\Systems\SceneSchedulePolicy.cs" Link="Shared\SceneSchedulePolicy.cs" />
+    <Compile Include="..\..\Client\Systems\UnityBundleReader.cs" Link="Shared\UnityBundleReader.cs" />
+    <Compile Include="..\..\Client\Systems\FlagPatchStream.cs" Link="Shared\FlagPatchStream.cs" />
+    <Compile Include="..\..\Client\Systems\StreamableBundleIndex.cs" Link="Shared\StreamableBundleIndex.cs" />
   </ItemGroup>
 
   <PropertyGroup Condition="Exists('$(SptRoot)BepInEx\core\Mono.Cecil.dll') and Exists('$(SptRoot)BepInEx\core\MonoMod.Utils.dll')">
@@ -29,6 +37,8 @@
     <Reference Include="$(SptRoot)BepInEx\core\Mono.Cecil.dll" />
     <Reference Include="$(SptRoot)BepInEx\core\MonoMod.Utils.dll" />
     <Compile Include="..\..\Client\Systems\MipStreamingIlPatcher.cs" Link="Shared\MipStreamingIlPatcher.cs" />
+    <Compile Include="..\..\Client\Systems\BotAudioIlPatcher.cs" Link="Shared\BotAudioIlPatcher.cs" />
+    <Compile Include="..\..\Client\Systems\SceneProbeIlPatcher.cs" Link="Shared\SceneProbeIlPatcher.cs" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(SptRoot)' != ''">

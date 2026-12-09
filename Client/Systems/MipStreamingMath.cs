@@ -425,6 +425,24 @@ internal static class MipStreamingMath
         return mip;
     }
 
+    /// <summary>Longest a decal slice resync may keep its source texture's mip request pinned (unscaled seconds).</summary>
+    public const float DecalResyncTimeoutSec = 10f;
+
+    /// <summary>True once a decal resync has waited at least <paramref name="timeoutSec"/> since it was queued.</summary>
+    public static bool HasDecalResyncExpired(float queuedAt, float now, float timeoutSec)
+    {
+        return now - queuedAt >= timeoutSec;
+    }
+
+    /// <summary>
+    /// An expired resync still recopies the slice when the source's loaded mip got sharper than when the array
+    /// was built (a lower index is a larger texture); otherwise the copy would not change the slice.
+    /// </summary>
+    public static bool ShouldCopyExpiredDecalSlice(int loadedMipNow, int loadedMipAtQueue)
+    {
+        return loadedMipNow < loadedMipAtQueue;
+    }
+
     /// <summary>
     /// Computes QualitySettings.asyncUploadBufferSize (CPU RAM staging ring buffer in MB),
     /// completely overriding EFT's 16-64 MB menu slider while MipStreamingFix is active.
@@ -548,6 +566,75 @@ internal static class MipStreamingMath
         else if (mip > maxMip)
             mip = maxMip;
         return mip;
+    }
+
+    /// <summary>
+    /// Mip level a pin (held gear, icon render, decal resync) must request to be fully resident: the
+    /// texture's active mipmap limit, because level 0 can never load while a global limit is in force.
+    /// Pass 0 as <paramref name="activeMipmapLimit"/> when the quality mip-limit mode is off.
+    /// </summary>
+    public static int ComputePinTargetMip(int activeMipmapLimit, int mipmapCount)
+    {
+        if (mipmapCount <= 1 || activeMipmapLimit <= 0)
+            return 0;
+
+        int maxMip = mipmapCount - 1;
+        return activeMipmapLimit > maxMip ? maxMip : activeMipmapLimit;
+    }
+
+    /// <summary>
+    /// True once a streamed texture's loaded mip is at least as sharp as the pin target
+    /// (a lower mip index means a larger texture).
+    /// </summary>
+    public static bool IsMipResident(int loadedMipmapLevel, int targetMip)
+    {
+        return loadedMipmapLevel <= targetMip;
+    }
+
+    /// <summary>
+    /// True when an existing request must be re-asserted to keep a pending texture pinned: the request
+    /// was cleared (negative) or is blurrier than the target. A sharper request is left alone so the
+    /// decal quad tree's own writes do not flap.
+    /// </summary>
+    public static bool ShouldReassertMipRequest(int currentRequestedMip, int targetMip)
+    {
+        return currentRequestedMip < 0 || currentRequestedMip > targetMip;
+    }
+
+    /// <summary>
+    /// Mirrors StaticDeferredDecalDrawInstance.CreateTextureArray: a slice is copied with a single
+    /// CopyTexture call only without a global mipmap limit and when source and array mip counts match;
+    /// otherwise mips are copied one by one (<see cref="ComputeDecalSliceCopyMipCount"/>).
+    /// </summary>
+    public static bool ShouldCopyDecalSliceAtOnce(int globalMipmapLimit, int textureMipCount, int arrayMipCount)
+    {
+        return globalMipmapLimit == 0 && textureMipCount == arrayMipCount;
+    }
+
+    /// <summary>Number of mips the per-mip decal slice copy covers: min(source mips, array mips).</summary>
+    public static int ComputeDecalSliceCopyMipCount(int textureMipCount, int arrayMipCount)
+    {
+        return textureMipCount < arrayMipCount ? textureMipCount : arrayMipCount;
+    }
+
+    /// <summary>
+    /// An ItemIconCreator's in-flight render tracking is complete once the creator was seen idle: nothing
+    /// in flight and the capture flag clear. Until then a render that predates the hook may be unknown.
+    /// </summary>
+    public static bool IsIconRenderTrackingTrusted(bool alreadyTrusted, int rendersInFlight, bool captureFlagSet)
+    {
+        return alreadyTrusted || (rendersInFlight == 0 && !captureFlagSet);
+    }
+
+    /// <summary>
+    /// Whether a faulted icon render may clear the creator's capture flag (IconCreatorBase._isIconCreating).
+    /// Only FillIconWithNewSpriteAsync renders set that flag, so with complete tracking, no other render in
+    /// flight and the flag still set, nobody can own it: it is stuck. With incomplete tracking, or while any
+    /// other render runs (it may hold the flag as the only mutual exclusion around the capture), never clear.
+    /// </summary>
+    public static bool ShouldReleaseIconCaptureFlag(bool renderFaulted, bool trackingTrusted, int otherRendersInFlight, bool captureFlagSet)
+    {
+        return renderFaulted && trackingTrusted && otherRendersInFlight == 0 && captureFlagSet;
     }
 
     /// <summary>

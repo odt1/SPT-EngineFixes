@@ -1,0 +1,514 @@
+using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using BepInEx.Configuration;
+using BepInEx.Logging;
+using EFT;
+using EFT.Utilities;
+using EngineFixes.Config;
+using EngineFixes.Core;
+using HarmonyLib;
+using UnityEngine;
+
+namespace EngineFixes.Systems;
+
+/// <summary>
+/// Raid loading scope and its two pacing effects: Unity's background loading priority (map load, optionally
+/// the loot bundle phase) and a temporary frame limit with VSync off while a map loads. The scope itself lives
+/// in <see cref="LoadingScope"/>; this class hooks the game entry points that open and close it, and reconciles
+/// the effects against it. Both effects are level-triggered, so turning a feature, the master, or the kill
+/// switch off restores the player's settings at once, even in the middle of a load, and turning one on applies
+/// it to an already open map scope. A setting is restored only while it still holds the value written here.
+/// </summary>
+internal static class LoadingFixes
+{
+    private static LoadingScope.Attempt? _lootLoggedAttempt;
+
+    private static ManualLogSource? _log;
+    private static bool _initialized;
+    private static volatile bool _hooksLive;
+    private static Type? _spawnLootStateMachine;
+
+    private static IntLease _priority;
+    private static IntLease _vSync;
+    private static IntLease _frameRate;
+
+    public static void Init(Harmony harmony, ManualLogSource log)
+    {
+        if (_initialized)
+            return;
+        _initialized = true;
+        _log = log;
+
+        LoadingScope.Start();
+        LoadingScope.Changed = Reconcile;
+        InstallScopeHooks(harmony);
+
+        if (Settings.DetailedPatchLogging.Value)
+            log.LogInfo($"[LoadingFixes] Initialized (scope hooks live={_hooksLive}, loot priority hook={_spawnLootStateMachine != null}).");
+    }
+
+    /// <summary>Main thread. Re-evaluates both effects after a settings change or kill-switch flip.</summary>
+    public static void Apply()
+    {
+        if (_initialized)
+            Reconcile();
+    }
+
+    /// <summary>Main thread, every frame. Drains scope events queued by worker threads and enforces the load timeout.</summary>
+    public static void Tick()
+    {
+        if (_initialized)
+            LoadingScope.Tick();
+    }
+
+    /// <summary>Main thread. The game world started: the loading attempt is over.</summary>
+    public static void OnRaidStart()
+    {
+        if (_initialized)
+            LoadingScope.EndCurrent();
+    }
+
+    /// <summary>Main thread. Ends any attempt and restores priority, VSync and frame limit unconditionally.</summary>
+    public static void Shutdown()
+    {
+        if (!_initialized)
+            return;
+
+        _hooksLive = false;
+        LoadingScope.Changed = null;
+        LoadingScope.Shutdown();
+        Reconcile(forceOff: true);
+        _initialized = false;
+    }
+
+    /// <summary>
+    /// True when a Section 8 feature should act: the kill switch is off, the section master is on and neither
+    /// the master nor the feature failed or is unavailable. Main thread.
+    /// </summary>
+    internal static bool IsFeatureLive(ConfigEntryBase feature)
+    {
+        if (RuntimeGate.DisabledAll)
+            return false;
+
+        ConfigEntry<bool> master = Settings.EnableLoadingAndSpawnOpt;
+        if (!master.Value || RuntimeGate.IsFailed(master) || RuntimeGate.IsUnavailable(master))
+            return false;
+
+        return !RuntimeGate.IsFailed(feature) && !RuntimeGate.IsUnavailable(feature);
+    }
+
+    // -------------------------------------------------------------------------
+    // Reconcile
+    // -------------------------------------------------------------------------
+
+    private static void Reconcile() => Reconcile(forceOff: false);
+
+    private static void Reconcile(bool forceOff)
+    {
+        ReconcilePriority(forceOff);
+        ReconcileFrameCap(forceOff);
+    }
+
+    private static void ReconcilePriority(bool forceOff)
+    {
+        LoadingPriorityMode mode = !forceOff && IsFeatureLive(Settings.LoadingPriority)
+            ? Settings.LoadingPriority.Value
+            : LoadingPriorityMode.Vanilla;
+        bool wanted = mode != LoadingPriorityMode.Vanilla
+            && FrameCapPolicy.WantsPriority(LoadingScope.MapLeaseCount, LoadingScope.LootLeaseCount, IncludesLoot(mode));
+        if (!wanted && !_priority.Active)
+            return;
+
+        try
+        {
+            int desired = (int)(IsHigh(mode) ? UnityEngine.ThreadPriority.High : UnityEngine.ThreadPriority.Normal);
+            switch (_priority.Step(wanted, desired, (int)Application.backgroundLoadingPriority))
+            {
+                case LeaseStep.Write:
+                    Application.backgroundLoadingPriority = (UnityEngine.ThreadPriority)_priority.Applied;
+                    break;
+                case LeaseStep.Restore:
+                    Application.backgroundLoadingPriority = (UnityEngine.ThreadPriority)_priority.Prior;
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.LoadingPriority, ex, nameof(ReconcilePriority));
+        }
+    }
+
+    private static void ReconcileFrameCap(bool forceOff)
+    {
+        int limit = !forceOff && IsFeatureLive(Settings.LoadingFrameLimit)
+            ? FrameCapPolicy.ResolveLimit(Settings.LoadingFrameLimit.Value)
+            : 0;
+        bool wanted = FrameCapPolicy.WantsFrameCap(LoadingScope.MapLeaseCount, limit);
+        if (!wanted && !_vSync.Active && !_frameRate.Active)
+            return;
+
+        try
+        {
+            if (wanted)
+            {
+                // Same order as the game's own loading: VSync off first so the limit can take effect.
+                if (_vSync.Step(true, 0, QualitySettings.vSyncCount) == LeaseStep.Write)
+                    QualitySettings.vSyncCount = _vSync.Applied;
+                if (_frameRate.Step(true, limit, Application.targetFrameRate) == LeaseStep.Write)
+                    Application.targetFrameRate = _frameRate.Applied;
+                return;
+            }
+
+            if (_frameRate.Step(false, 0, Application.targetFrameRate) == LeaseStep.Restore)
+                Application.targetFrameRate = _frameRate.Prior;
+            if (_vSync.Step(false, 0, QualitySettings.vSyncCount) == LeaseStep.Restore)
+                QualitySettings.vSyncCount = _vSync.Prior;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.LoadingFrameLimit, ex, nameof(ReconcileFrameCap));
+        }
+    }
+
+    private static bool IncludesLoot(LoadingPriorityMode mode)
+        => mode == LoadingPriorityMode.NormalMapAndLoot || mode == LoadingPriorityMode.HighMapAndLoot;
+
+    private static bool IsHigh(LoadingPriorityMode mode)
+        => mode == LoadingPriorityMode.HighMapOnly || mode == LoadingPriorityMode.HighMapAndLoot;
+
+    // -------------------------------------------------------------------------
+    // Hook installation
+    // -------------------------------------------------------------------------
+
+    private static void InstallScopeHooks(Harmony harmony)
+    {
+        MethodInfo? local;
+        MethodInfo? network;
+        MethodInfo? reconnect;
+        MethodInfo? map;
+        MethodInfo? gameStarted;
+        try
+        {
+            Type app = typeof(TarkovApplication);
+            local = FindTask(app, "LocalGameMatching", "TimeAndWeatherSettings", "Boolean");
+            network = FindTask(app, "NetworkGameMatching", "String", "EMatchingType");
+            reconnect = FindTask(app, "GameReconnect", "String", "Boolean", "Profile", "Boolean", "Boolean");
+            map = FindTask(app, "LoadMapAndData", "ScenePresetLoadConfig", "CancellationToken", "Boolean", "Boolean");
+            gameStarted = AccessTools.DeclaredMethod(typeof(ClientMetricsEvents), "SetGameStarted", Type.EmptyTypes);
+        }
+        catch (Exception ex)
+        {
+            MarkScopeUnavailable($"scope hooks could not be resolved ({ex.Message})");
+            return;
+        }
+
+        ConstructorInfo? ctor = AccessTools.GetDeclaredConstructors(typeof(ClientMetricsEvents))
+            .SingleOrDefault(c => !c.IsStatic);
+        if (local == null || network == null || reconnect == null || map == null || ctor == null || gameStarted == null)
+        {
+            MarkScopeUnavailable(
+                $"TarkovApplication matching/map entry points or ClientMetricsEvents not found (local={local != null}, network={network != null}, "
+                + $"reconnect={reconnect != null}, map={map != null}, metrics={ctor != null && gameStarted != null})");
+            return;
+        }
+
+        MethodInfo? loot = FindLootBundles();
+        Type? spawnLootStateMachine = loot != null ? ResolveSpawnLootStateMachine() : null;
+
+        const int first = Priority.First;
+        const int last = Priority.Last;
+        try
+        {
+            foreach (MethodInfo root in new[] { local, network, reconnect })
+            {
+                harmony.Patch(
+                    root,
+                    prefix: Hook(nameof(RootPrefix), first),
+                    postfix: Hook(nameof(RootPostfix), last),
+                    finalizer: Hook(nameof(RootFinalizer), last));
+            }
+
+            harmony.Patch(
+                map,
+                prefix: Hook(nameof(MapPrefix), first),
+                postfix: Hook(nameof(MapPostfix), last),
+                finalizer: Hook(nameof(MapFinalizer), last));
+            harmony.Patch(ctor, postfix: Hook(nameof(MetricsCreatedPostfix), last));
+            harmony.Patch(gameStarted, postfix: Hook(nameof(GameStartedPostfix), last));
+
+            if (loot != null && spawnLootStateMachine != null)
+            {
+                _spawnLootStateMachine = spawnLootStateMachine;
+                harmony.Patch(
+                    loot,
+                    prefix: Hook(nameof(LootPrefix), first),
+                    postfix: Hook(nameof(LootPostfix), last),
+                    finalizer: Hook(nameof(LootFinalizer), last));
+            }
+            else
+            {
+                _log?.LogWarning("[LoadingFixes] Loot bundle priority extension disabled: ObjectsFactory.LoadBundlesAndCreatePools or BaseLocalGame.SpawnLoot not found.");
+            }
+        }
+        catch (Exception ex)
+        {
+            // Handlers stay inert until _hooksLive is set; any hook already installed is harmless.
+            _spawnLootStateMachine = null;
+            MarkScopeUnavailable($"scope hooks could not be installed ({ex.Message})");
+            return;
+        }
+
+        _hooksLive = true;
+    }
+
+    private static void MarkScopeUnavailable(string detail)
+    {
+        string reason = $"disabled: {detail}";
+        RuntimeGate.MarkUnavailable(Settings.LoadingPriority, reason);
+        RuntimeGate.MarkUnavailable(Settings.LoadingFrameLimit, reason);
+    }
+
+    private static HarmonyMethod Hook(string name, int priority)
+        => new(typeof(LoadingFixes), name) { priority = priority };
+
+    /// <summary>Finds a declared <c>Task</c>-returning method by name and parameter type names.</summary>
+    private static MethodInfo? FindTask(Type owner, string name, params string[] parameterTypeNames)
+    {
+        return AccessTools.GetDeclaredMethods(owner).SingleOrDefault(m =>
+            m.Name == name
+            && !m.IsAbstract
+            && typeof(Task).IsAssignableFrom(m.ReturnType)
+            && m.GetParameters().Select(p => p.ParameterType.Name).SequenceEqual(parameterTypeNames));
+    }
+
+    /// <summary>
+    /// The pools overload of <c>ObjectsFactory.LoadBundlesAndCreatePools</c>, which every other overload ends in.
+    /// </summary>
+    private static MethodInfo? FindLootBundles()
+    {
+        MethodInfo[] candidates = AccessTools.GetDeclaredMethods(typeof(ObjectsFactory))
+            .Where(m => m.Name == "LoadBundlesAndCreatePools"
+                && m.ReturnType == typeof(Task)
+                && m.GetParameters().Length == 6
+                && m.GetParameters()[0].Name == "pools")
+            .ToArray();
+        return candidates.Length == 1 ? candidates[0] : null;
+    }
+
+    /// <summary>
+    /// The async state machine type of <c>BaseLocalGame&lt;T&gt;.SpawnLoot</c>. Only its identity is read: patching
+    /// <c>SpawnLoot</c> itself would patch the body Mono shares between the raid and hideout instantiations.
+    /// </summary>
+    private static Type? ResolveSpawnLootStateMachine()
+    {
+        MethodInfo? spawn = AccessTools.GetDeclaredMethods(typeof(BaseLocalGame<>))
+            .SingleOrDefault(m => m.Name == "SpawnLoot" && m.GetParameters().Length == 1 && m.ReturnType == typeof(Task));
+        return spawn?.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
+    }
+
+    // -------------------------------------------------------------------------
+    // Root, map and metrics hooks
+    // -------------------------------------------------------------------------
+
+    private static void RootPrefix(bool __runOriginal, out LoadingScope.Attempt? __state)
+    {
+        __state = null;
+        if (!__runOriginal || !_hooksLive)
+            return;
+
+        try
+        {
+            __state = LoadingScope.Begin();
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(RootPrefix));
+        }
+    }
+
+    private static void RootPostfix(bool __runOriginal, Task? __result, LoadingScope.Attempt? __state)
+    {
+        if (__state == null)
+            return;
+
+        try
+        {
+            if (!__runOriginal || __result == null)
+            {
+                LoadingScope.RootFinished(__state, failed: true);
+                return;
+            }
+
+            __result.ContinueWith(
+                OnRootCompleted, __state, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(RootPostfix));
+        }
+    }
+
+    private static Exception? RootFinalizer(Exception? __exception, LoadingScope.Attempt? __state)
+    {
+        if (__exception != null && __state != null)
+            LoadingScope.RootFinished(__state, failed: true);
+        return __exception;
+    }
+
+    private static void OnRootCompleted(Task task, object? state)
+        => LoadingScope.RootFinished((LoadingScope.Attempt)state!, task.IsCanceled || task.IsFaulted);
+
+    private static void MapPrefix(bool __runOriginal, out LoadingScope.Lease? __state)
+    {
+        __state = null;
+        if (!__runOriginal || !_hooksLive)
+            return;
+
+        try
+        {
+            __state = LoadingScope.EnterMap();
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(MapPrefix));
+        }
+    }
+
+    private static void MapPostfix(bool __runOriginal, Task? __result, LoadingScope.Lease? __state)
+        => LeavePostfix(__runOriginal, __result, __state, nameof(MapPostfix));
+
+    private static Exception? MapFinalizer(Exception? __exception, LoadingScope.Lease? __state)
+    {
+        if (__exception != null)
+            LoadingScope.Leave(__state);
+        return __exception;
+    }
+
+    private static void MetricsCreatedPostfix(bool __runOriginal, object __instance)
+    {
+        if (!__runOriginal || !_hooksLive)
+            return;
+
+        try
+        {
+            LoadingScope.AttachMetrics(__instance);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(MetricsCreatedPostfix));
+        }
+    }
+
+    private static void GameStartedPostfix(bool __runOriginal, object __instance)
+    {
+        if (!__runOriginal || !_hooksLive)
+            return;
+
+        try
+        {
+            LoadingScope.GameStarted(__instance);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(GameStartedPostfix));
+        }
+    }
+
+    private static void LeavePostfix(bool __runOriginal, Task? result, LoadingScope.Lease? state, string handler)
+    {
+        if (state == null)
+            return;
+
+        try
+        {
+            if (!__runOriginal || result == null)
+            {
+                LoadingScope.Leave(state);
+                return;
+            }
+
+            result.ContinueWith(
+                OnLeaseCompleted, state, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, handler);
+        }
+    }
+
+    private static void OnLeaseCompleted(Task task, object? state)
+        => LoadingScope.Leave((LoadingScope.Lease)state!);
+
+    // -------------------------------------------------------------------------
+    // Loot bundle hooks
+    // -------------------------------------------------------------------------
+
+    private static void LootPrefix(bool __runOriginal, out LoadingScope.Lease? __state)
+    {
+        __state = null;
+        if (!__runOriginal || !_hooksLive || !LoadingScope.IsLoading)
+            return;
+
+        try
+        {
+            if (IsCalledFromSpawnLoot())
+                __state = LoadingScope.EnterLoot();
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.LoadingPriority, ex, nameof(LootPrefix));
+        }
+    }
+
+    private static void LootPostfix(bool __runOriginal, Task? __result, LoadingScope.Lease? __state)
+        => LeavePostfix(__runOriginal, __result, __state, nameof(LootPostfix));
+
+    private static Exception? LootFinalizer(Exception? __exception, LoadingScope.Lease? __state)
+    {
+        if (__exception != null)
+            LoadingScope.Leave(__state);
+        return __exception;
+    }
+
+    /// <summary>
+    /// Tells the local game's loot bundle request apart from the other raid-category bundle loads by looking for
+    /// the <c>SpawnLoot</c> state machine on the stack. Runs only a few times per raid, while a loading attempt is open.
+    /// </summary>
+    private static bool IsCalledFromSpawnLoot()
+    {
+        Type? stateMachine = _spawnLootStateMachine;
+        if (stateMachine == null)
+            return false;
+
+        var trace = new StackTrace(1, false);
+        int frames = trace.FrameCount;
+        for (int i = 0; i < frames; i++)
+        {
+            Type? declaring = trace.GetFrame(i)?.GetMethod()?.DeclaringType;
+            if (declaring != null && declaring.IsGenericType && declaring.GetGenericTypeDefinition() == stateMachine)
+            {
+                LogLootMatch(i, frames);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>One line per loading attempt, so loot detection can be confirmed in game.</summary>
+    private static void LogLootMatch(int frameIndex, int frameCount)
+    {
+        LoadingScope.Attempt? attempt = LoadingScope.Current;
+        if (attempt == null || ReferenceEquals(attempt, _lootLoggedAttempt))
+            return;
+
+        _lootLoggedAttempt = attempt;
+        if (Settings.DetailedPatchLogging.Value)
+            _log?.LogInfo($"[LoadingFixes] Loot bundle load detected from SpawnLoot (stack frame {frameIndex} of {frameCount}); loot priority scope opened.");
+    }
+}

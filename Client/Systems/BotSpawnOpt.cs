@@ -1,0 +1,467 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
+using BepInEx.Configuration;
+using BepInEx.Logging;
+using EFT;
+using EFT.Game.Spawning;
+using EngineFixes.Config;
+using EngineFixes.Core;
+using HarmonyLib;
+using MonoMod.Cil;
+
+namespace EngineFixes.Systems;
+
+/// <summary>
+/// Removes avoidable waiting and repeated work around bot spawns, ported from FuckThisLoadingScreen.
+/// <list type="number">
+/// <item><description><b>Scoped spawn zone lookup</b> (<see cref="Settings.SkipRedundantLoadingWork"/>): while
+/// <c>SpawnPointsCollection.CreateFromScene</c> runs <c>FixSpawns</c>, the single whole-map
+/// <c>FindUnityObjectsOfType&lt;BotZone&gt;</c> inside <c>SpawnPointMarker.Create(params, GameObject)</c> reuses the zone array
+/// that <c>CreateFromScene</c> just discovered, as long as every zone in it is still live.</description></item>
+/// <item><description><b>Non-collecting diagnostic memory measurement</b> (<see cref="Settings.SkipRedundantLoadingWork"/>): the
+/// two <c>GetTotalAllocatedMemoryGB</c> calls in <c>InGameMemoryManagement.Collect(5)</c> (which force a full collection to
+/// read the heap size) become <c>GC.GetTotalMemory(false)</c> while a raid loads. EFT's units (MiB) are kept.</description></item>
+/// <item><description><b>Bot profile preload delay</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): the single
+/// <c>Task.Delay(500)</c> in <c>BotProfileClient.LoadBots</c> becomes 1 ms while a raid loads.</description></item>
+/// <item><description><b>Missing <c>DebugBotData.txt</c> cache</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): a skipping
+/// prefix on <c>DebugBotData.Load</c> remembers that the developer file is absent instead of running
+/// <c>File.Exists</c> on every bot hostility check.</description></item>
+/// </list>
+/// Every part is gated live and holds no state that outlives its gate.
+/// </summary>
+internal static class BotSpawnOpt
+{
+    private const string DebugDataFileName = "DebugBotData.txt";
+
+    private sealed class ReconciliationWindow
+    {
+        public ReconciliationWindow? Previous;
+        public bool Closed;
+
+        public void Close()
+        {
+            if (Closed)
+                return;
+            Closed = true;
+            if (ReferenceEquals(_window, this))
+                _window = Previous;
+            Previous = null;
+        }
+    }
+
+    private sealed class ZoneScope
+    {
+        public ZoneScope? Previous;
+        public BotZone[]? Zones;
+        public bool Closed;
+        public bool Invalidated;
+
+        public void Close()
+        {
+            if (Closed)
+                return;
+            Closed = true;
+            if (ReferenceEquals(_scope, this))
+                _scope = Previous;
+            Previous = null;
+            Zones = null;
+        }
+    }
+
+    // Both scopes are synchronous on the main thread and normally close before control returns to Unity.
+    [ThreadStatic]
+    private static ReconciliationWindow? _window;
+
+    [ThreadStatic]
+    private static ZoneScope? _scope;
+
+    // Whether each IL manipulator found its exact expected call site (they run inside harmony.Patch).
+    private static bool _markerMatched;
+    private static bool _memoryMatched;
+    private static bool _delayMatched;
+
+    private static ManualLogSource? _log;
+    private static bool _initialized;
+
+    // Which parts installed (their targets matched the verified signatures).
+    private static bool _zonesPatched;
+    private static bool _memoryPatched;
+    private static bool _delayPatched;
+    private static bool _debugCachePatched;
+
+    // Live gates, recomputed by Apply() and cleared by a failing handler.
+    private static volatile bool _zonesOn;
+    private static volatile bool _memoryOn;
+    private static volatile bool _delayOn;
+    private static volatile bool _debugCacheOn;
+
+    private static DebugBotDataFile _debugFile;
+
+    // -------------------------------------------------------------------------
+    // Lifecycle
+    // -------------------------------------------------------------------------
+
+    public static void Init(Harmony harmony, ManualLogSource log)
+    {
+        if (_initialized)
+            return;
+        _initialized = true;
+        _log = log;
+
+        _zonesPatched = TryInstall(nameof(InstallSpawnZones), InstallSpawnZones, harmony) && _markerMatched;
+        _memoryPatched = TryInstall(nameof(InstallMemoryMeasurement), InstallMemoryMeasurement, harmony) && _memoryMatched;
+        _delayPatched = TryInstall(nameof(InstallProfileDelay), InstallProfileDelay, harmony) && _delayMatched;
+        _debugCachePatched = TryInstall(nameof(InstallDebugDataCache), InstallDebugDataCache, harmony);
+
+        // Both parts of RemoveBotSpawnWaits are ours; with neither left the setting does nothing.
+        if (!_delayPatched && !_debugCachePatched)
+            RuntimeGate.MarkUnavailable(Settings.RemoveBotSpawnWaits, "disabled: bot spawn wait targets not found");
+
+        Apply();
+
+        if (Settings.DetailedPatchLogging.Value)
+        {
+            log.LogInfo($"[BotSpawnOpt] Installed spawn zones={_zonesPatched}, memory measurement={_memoryPatched}, "
+                + $"profile delay={_delayPatched}, debug data cache={_debugCachePatched}.");
+        }
+    }
+
+    public static void Apply()
+    {
+        bool skipRedundant = FeatureOn(Settings.SkipRedundantLoadingWork);
+        bool removeWaits = FeatureOn(Settings.RemoveBotSpawnWaits);
+
+        _zonesOn = _zonesPatched && skipRedundant;
+        _memoryOn = _memoryPatched && skipRedundant;
+        _delayOn = _delayPatched && removeWaits;
+        _debugCacheOn = _debugCachePatched && removeWaits;
+
+        // A developer file dropped in while the cache was off must be seen when it is switched back on.
+        if (!_debugCacheOn)
+            _debugFile = DebugBotDataFile.Unknown;
+    }
+
+    public static void Shutdown()
+    {
+        _zonesOn = false;
+        _memoryOn = false;
+        _delayOn = false;
+        _debugCacheOn = false;
+        _debugFile = DebugBotDataFile.Unknown;
+        _window = null;
+        _scope = null;
+        _initialized = false;
+    }
+
+    private static bool FeatureOn(ConfigEntry<bool> toggle)
+        => RuntimeGate.IsGlobalFeatureOn(Settings.EnableLoadingAndSpawnOpt, toggle);
+
+    private static bool ZonesActive() => _zonesOn && LoadingScope.IsLoading && RuntimeGate.IsMainThread;
+
+    private static bool TryInstall(string what, Action<Harmony> install, Harmony harmony)
+    {
+        try
+        {
+            install(harmony);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[BotSpawnOpt] {what} unavailable, vanilla behavior kept: {ex.Message}");
+            return false;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Install
+    // -------------------------------------------------------------------------
+
+    private static void InstallSpawnZones(Harmony harmony)
+    {
+        MethodInfo create = AccessTools.Method(
+                typeof(SpawnPointsCollection),
+                nameof(SpawnPointsCollection.CreateFromScene),
+                new[] { typeof(DateTime?), typeof(SpawnPointParams[]) })
+            ?? throw new MissingMethodException("SpawnPointsCollection.CreateFromScene(DateTime?, SpawnPointParams[])");
+        MethodInfo fix = AccessTools.Method(
+                typeof(SpawnPointsCollection),
+                nameof(SpawnPointsCollection.FixSpawns),
+                new[] { typeof(AbstractLogger), typeof(SpawnPointMarker[]), typeof(BotZone[]), typeof(SpawnPointParams[]) })
+            ?? throw new MissingMethodException("SpawnPointsCollection.FixSpawns(AbstractLogger, SpawnPointMarker[], BotZone[], SpawnPointParams[])");
+        MethodInfo markerCreate = AccessTools.Method(
+                typeof(SpawnPointMarker),
+                nameof(SpawnPointMarker.Create),
+                new[] { typeof(SpawnPointParams), typeof(UnityEngine.GameObject) })
+            ?? throw new MissingMethodException("SpawnPointMarker.Create(SpawnPointParams, GameObject)");
+        if (fix.GetParameters()[2].Name != "zones")
+            throw new MissingMethodException("SpawnPointsCollection.FixSpawns zone array parameter 'zones'");
+
+        harmony.Patch(
+            create,
+            prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPrefix)) { priority = Priority.Last },
+            postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionPostfix)) { priority = Priority.First },
+            finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectionFinalizer)) { priority = Priority.First });
+        harmony.Patch(
+            fix,
+            prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPrefix)) { priority = Priority.Last },
+            postfix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsPostfix)) { priority = Priority.First },
+            finalizer: new HarmonyMethod(typeof(BotSpawnOpt), nameof(FixSpawnsFinalizer)) { priority = Priority.First });
+        harmony.Patch(
+            markerCreate,
+            ilmanipulator: new HarmonyMethod(typeof(BotSpawnOpt), nameof(MarkerCreateManipulator)) { priority = Priority.Normal });
+    }
+
+    private static void InstallMemoryMeasurement(Harmony harmony)
+    {
+        MethodInfo collect = AccessTools.Method(
+                typeof(InGameMemoryManagement),
+                nameof(InGameMemoryManagement.Collect),
+                new[] { typeof(int), typeof(GCCollectionMode), typeof(bool), typeof(bool), typeof(bool) })
+            ?? throw new MissingMethodException("InGameMemoryManagement.Collect(int, GCCollectionMode, bool, bool, bool)");
+
+        harmony.Patch(
+            collect,
+            ilmanipulator: new HarmonyMethod(typeof(BotSpawnOpt), nameof(CollectManipulator)) { priority = Priority.Normal });
+    }
+
+    private static void InstallProfileDelay(Harmony harmony)
+    {
+        MethodInfo loadBots = AccessTools.Method(
+                typeof(BotProfileClient),
+                nameof(BotProfileClient.LoadBots),
+                new[] { typeof(List<CountTypeBotWave>) })
+            ?? throw new MissingMethodException("BotProfileClient.LoadBots(List<CountTypeBotWave>)");
+        if (loadBots.ReturnType != typeof(Task))
+            throw new MissingMethodException("Task BotProfileClient.LoadBots(List<CountTypeBotWave>)");
+
+        Type stateMachine = loadBots.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType
+            ?? throw new MissingMethodException("BotProfileClient.LoadBots state machine");
+        MethodInfo moveNext = AccessTools.DeclaredMethod(stateMachine, "MoveNext")
+            ?? throw new MissingMethodException(stateMachine.FullName, "MoveNext");
+        if (moveNext.IsStatic || moveNext.ReturnType != typeof(void) || moveNext.GetParameters().Length != 0)
+            throw new MissingMethodException("BotProfileClient.LoadBots MoveNext shape changed");
+
+        harmony.Patch(
+            moveNext,
+            ilmanipulator: new HarmonyMethod(typeof(BotSpawnOpt), nameof(ProfileDelayManipulator)) { priority = Priority.Normal });
+    }
+
+    private static void InstallDebugDataCache(Harmony harmony)
+    {
+        MethodInfo load = AccessTools.Method(typeof(DebugBotData), nameof(DebugBotData.Load), Type.EmptyTypes)
+            ?? throw new MissingMethodException("static DebugBotData DebugBotData.Load()");
+        if (!load.IsStatic || load.ReturnType != typeof(DebugBotData))
+            throw new MissingMethodException("static DebugBotData DebugBotData.Load()");
+
+        harmony.Patch(
+            load,
+            prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(DebugDataLoadPrefix)) { priority = Priority.Last });
+    }
+
+    // -------------------------------------------------------------------------
+    // Spawn zone scope
+    // -------------------------------------------------------------------------
+
+    /// <summary>Opens the reconciliation window around <c>CreateFromScene</c>; the native zone discovery inside it is the source of truth.</summary>
+    private static void CollectionPrefix(bool __runOriginal, out ReconciliationWindow? __state)
+    {
+        __state = null;
+        if (!__runOriginal || !ZonesActive())
+            return;
+
+        try
+        {
+            __state = new ReconciliationWindow { Previous = _window };
+            _window = __state;
+        }
+        catch (Exception ex)
+        {
+            FailZones(ex, nameof(CollectionPrefix));
+        }
+    }
+
+    private static void CollectionPostfix(ReconciliationWindow? __state) => __state?.Close();
+
+    private static void CollectionFinalizer(Exception? __exception, ReconciliationWindow? __state)
+    {
+        if (__exception != null)
+            __state?.Close();
+    }
+
+    /// <summary>
+    /// Opens the lookup scope around <c>FixSpawns</c> with the zone array <c>CreateFromScene</c> discovered. <c>FixSpawns</c>
+    /// mutates spawn markers only, not the BotZone population.
+    /// </summary>
+    private static void FixSpawnsPrefix(bool __runOriginal, BotZone[]? zones, out ZoneScope? __state)
+    {
+        __state = null;
+        ReconciliationWindow? window = _window;
+        if (!__runOriginal || window == null || window.Closed || !ZonesActive())
+            return;
+
+        try
+        {
+            __state = new ZoneScope { Previous = _scope, Zones = zones };
+            _scope = __state;
+        }
+        catch (Exception ex)
+        {
+            FailZones(ex, nameof(FixSpawnsPrefix));
+        }
+    }
+
+    private static void FixSpawnsPostfix(ZoneScope? __state) => __state?.Close();
+
+    private static void FixSpawnsFinalizer(Exception? __exception, ZoneScope? __state)
+    {
+        if (__exception != null)
+            __state?.Close();
+    }
+
+    /// <summary>
+    /// Replacement for the one <c>FindUnityObjectsOfType&lt;BotZone&gt;()</c> in <c>SpawnPointMarker.Create</c>. Returns the
+    /// scoped array in its original order (so the duplicate-name first match is unchanged) while every zone is live,
+    /// otherwise invalidates the scope and runs the native lookup.
+    /// </summary>
+    private static BotZone[] FindZones()
+    {
+        try
+        {
+            ZoneScope? scope = _scope;
+            if (scope != null && !scope.Closed && !scope.Invalidated && ZonesActive())
+            {
+                BotZone[]? zones = scope.Zones;
+                if (zones != null && AreLive(zones))
+                    return zones;
+                scope.Invalidated = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            FailZones(ex, nameof(FindZones));
+        }
+
+        return FindObjectsProxy.FindUnityObjectsOfType<BotZone>();
+    }
+
+    private static bool AreLive(BotZone[] zones)
+    {
+        for (int i = 0; i < zones.Length; i++)
+        {
+            BotZone zone = zones[i];
+            if (zone == null || !zone.gameObject.activeInHierarchy)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static void FailZones(Exception ex, string context)
+    {
+        _zonesOn = false;
+        RuntimeGate.Fail(Settings.SkipRedundantLoadingWork, ex, context);
+    }
+
+    /// <summary>Redirects only the single <c>FindUnityObjectsOfType&lt;BotZone&gt;</c> call; any other shape leaves the method untouched.</summary>
+    private static void MarkerCreateManipulator(ILContext il)
+    {
+        MethodInfo replacement = AccessTools.Method(typeof(BotSpawnOpt), nameof(FindZones));
+        _markerMatched = BotAudioIlPatcher.ReplaceCalls(
+            il, typeof(FindObjectsProxy).FullName!, nameof(FindObjectsProxy.FindUnityObjectsOfType), 0, new[] { typeof(BotZone).FullName! }, replacement, expected: 1) == 1;
+        if (!_markerMatched)
+            _log?.LogWarning("[BotSpawnOpt] Scoped spawn zone lookup unavailable: expected exactly one BotZone discovery call.");
+    }
+
+    // -------------------------------------------------------------------------
+    // Memory measurement
+    // -------------------------------------------------------------------------
+
+    private static bool MemoryActive() => _memoryOn && LoadingScope.IsLoading;
+
+    /// <summary>
+    /// Replacement for <c>InGameMemoryManagement.GetTotalAllocatedMemoryGB</c> inside <c>Collect</c>. EFT's helper forces a full
+    /// collection to read the heap; while a raid loads this reads the heap without collecting. EFT's unit (MiB, despite the
+    /// helper's name) is kept.
+    /// </summary>
+    private static float MeasureMemory()
+    {
+        if (MemoryActive())
+            return (float)GC.GetTotalMemory(false) / 1024f / 1024f;
+        return InGameMemoryManagement.GetTotalAllocatedMemoryGB();
+    }
+
+    private static void CollectManipulator(ILContext il)
+    {
+        MethodInfo replacement = AccessTools.Method(typeof(BotSpawnOpt), nameof(MeasureMemory));
+        _memoryMatched = BotAudioIlPatcher.ReplaceCalls(
+            il, typeof(InGameMemoryManagement).FullName!, nameof(InGameMemoryManagement.GetTotalAllocatedMemoryGB), 0, null, replacement, expected: 2) == 2;
+        if (!_memoryMatched)
+            _log?.LogWarning("[BotSpawnOpt] Non-collecting memory measurement unavailable: expected two GetTotalAllocatedMemoryGB calls.");
+    }
+
+    // -------------------------------------------------------------------------
+    // Bot profile preload delay
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// The reduced wait, applied only on the main thread while a raid loads and only to EFT's own 500 ms constant. Requests,
+    /// profile handling and Task identity stay native.
+    /// </summary>
+    private static int EffectiveProfileDelay(int milliseconds)
+    {
+        bool active = _delayOn && LoadingScope.IsLoading && RuntimeGate.IsMainThread;
+        return BotSpawnPolicy.ProfileDelayMs(milliseconds, active);
+    }
+
+    /// <summary>
+    /// Inserts the reduced wait in front of the one <c>Task.Delay(int)</c>, which must be fed by the unlabelled 500 ms
+    /// constant; any other shape leaves the method untouched.
+    /// </summary>
+    private static void ProfileDelayManipulator(ILContext il)
+    {
+        MethodInfo hook = AccessTools.Method(typeof(BotSpawnOpt), nameof(EffectiveProfileDelay));
+        int inserted = BotAudioIlPatcher.InsertHookBeforeDelay(il, BotSpawnPolicy.NativeProfileDelayMs, hook);
+        _delayMatched = inserted == 1;
+        if (!_delayMatched)
+            _log?.LogWarning("[BotSpawnOpt] Bot profile preload delay unavailable: Task.Delay(500) call site not matched.");
+    }
+
+    // -------------------------------------------------------------------------
+    // DebugBotData cache
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// <c>DebugBotData.Instance</c> is <c>_instance ?? (_instance = Load())</c> and <c>Load</c> returns null when the developer
+    /// file is absent, so every bot hostility check runs a <c>File.Exists</c>. This checks the file once and skips <c>Load</c>
+    /// while it is absent; the skipped original returns null, exactly as the native method does. Skipping prefix: replacing
+    /// the call is the point.
+    /// </summary>
+    private static bool DebugDataLoadPrefix(bool __runOriginal, ref DebugBotData? __result)
+    {
+        if (!__runOriginal)
+            return false;
+        if (!_debugCacheOn)
+            return true;
+
+        try
+        {
+            if (_debugFile == DebugBotDataFile.Unknown)
+                _debugFile = File.Exists(DebugDataFileName) ? DebugBotDataFile.Present : DebugBotDataFile.Absent;
+            if (BotSpawnPolicy.RunDebugDataLoad(_debugFile, active: true))
+                return true;
+
+            __result = null;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _debugCacheOn = false;
+            RuntimeGate.Fail(Settings.RemoveBotSpawnWaits, ex, nameof(DebugDataLoadPrefix));
+            return true;
+        }
+    }
+}

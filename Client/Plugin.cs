@@ -126,6 +126,12 @@ public sealed class Plugin : BaseUnityPlugin
                 RaidGcController.Init(_harmony, Logger);
             FrameAllocOpt.Init(_harmony, Logger);
             MenuUiOpt.Init(_harmony, Logger);
+            LoadingFixes.Init(_harmony, Logger);
+            SceneLoadOpt.Init(_harmony, Logger);
+            BotSpawnOpt.Init(_harmony, Logger);
+            AudioLoadingOpt.Init(_harmony, Logger);
+            if (!isHeadless)
+                StreamableBundles.Init(_harmony, Logger);
 
             Config.SettingChanged += OnConfigSettingChanged;
 
@@ -159,6 +165,13 @@ public sealed class Plugin : BaseUnityPlugin
     {
         Config.SettingChanged -= OnConfigSettingChanged;
 
+        if (!RuntimeGate.IsHeadless)
+            SafeCleanup(StreamableBundles.Shutdown);
+        SafeCleanup(JobBudgetOpt.Shutdown);
+        SafeCleanup(AudioLoadingOpt.Shutdown);
+        SafeCleanup(BotSpawnOpt.Shutdown);
+        SafeCleanup(SceneLoadOpt.Shutdown);
+        SafeCleanup(LoadingFixes.Shutdown);
         SafeCleanup(MenuUiOpt.Shutdown);
         SafeCleanup(FrameAllocOpt.Shutdown);
         if (!RuntimeGate.IsHeadless)
@@ -295,6 +308,9 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.TrimTradingItemViewRebuilds, reason);
         RuntimeGate.MarkUnavailable(Settings.FastCompoundExtraSize, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUiBindableEvents, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixDecalArraysAndIconRenders, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipLimitFromTextureQuality, reason);
+        RuntimeGate.MarkUnavailable(Settings.MarkItemTexturesStreamable, reason);
     }
 
     private void PatchLifecycle(Harmony harmony)
@@ -408,6 +424,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private static void NotifyRaidStart()
     {
+        LoadingFixes.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
         {
             CameraCullTracker.ResetGlobalSuspend();
@@ -453,6 +470,7 @@ public sealed class Plugin : BaseUnityPlugin
             RaidGcController.OnRaidEnd();
         FrameAllocOpt.OnRaidEnd();
         MenuUiOpt.OnRaidEnd();
+        JobBudgetOpt.OnRaidEnd();
     }
 
     private void OnConfigSettingChanged(object? sender, SettingChangedEventArgs e)
@@ -497,6 +515,10 @@ public sealed class Plugin : BaseUnityPlugin
         PhysicsFixes.Apply();
         if (!RuntimeGate.IsHeadless)
             RaidGcController.Apply();
+        LoadingFixes.Apply();
+        BotSpawnOpt.Apply();
+        AudioLoadingOpt.Apply();
+        JobBudgetOpt.Apply();
     }
 
     private void Update()
@@ -543,6 +565,8 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.RequestApplyFixes();
         }
 
+        LoadingFixes.Tick();
+        JobBudgetOpt.Tick();
         if (RuntimeGate.ConsumeApplyFixesPending())
         {
             ApplyFixes();
@@ -559,6 +583,7 @@ public sealed class Plugin : BaseUnityPlugin
         {
             MipStreamingFix.Tick();
             RaidGcController.Tick();
+            StreamableBundles.Tick();
         }
     }
 
@@ -592,6 +617,14 @@ public sealed class Plugin : BaseUnityPlugin
         if (_initialized)
         {
             Config.SettingChanged -= OnConfigSettingChanged;
+
+            if (!RuntimeGate.IsHeadless)
+                StreamableBundles.Shutdown();
+            JobBudgetOpt.Shutdown();
+            AudioLoadingOpt.Shutdown();
+            BotSpawnOpt.Shutdown();
+            SceneLoadOpt.Shutdown();
+            LoadingFixes.Shutdown();
 
             // 1. Shut down all managed systems symmetrically (restores camera sort, lights, physics matrix, GCMode, etc.)
             MenuUiOpt.Shutdown();
