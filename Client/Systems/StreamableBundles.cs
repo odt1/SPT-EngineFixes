@@ -45,6 +45,10 @@ internal static class StreamableBundles
     private static bool _ioWarningLogged;
     private static double _nextSweepMs;
     private static volatile bool _armed;
+    private static int _bundlesSinceReport;
+    private static int _texturesSinceReport;
+    private static int _bundlesTotal;
+    private static int _texturesTotal;
 
     /// <summary>A patched load whose stream must stay open until Unity unloads (or fails to create) the bundle.</summary>
     private sealed class OpenBundle
@@ -143,6 +147,21 @@ internal static class StreamableBundles
         _initialized = false;
     }
 
+    /// <summary>
+    /// With detailed patch logging, writes one line per raid with how many bundles and textures were loaded patched
+    /// since the previous summary (menu, hideout and raid loads included) and for the whole session.
+    /// </summary>
+    public static void OnRaidEnd()
+    {
+        if (!_armed)
+            return;
+
+        int bundles = Interlocked.Exchange(ref _bundlesSinceReport, 0);
+        int textures = Interlocked.Exchange(ref _texturesSinceReport, 0);
+        LogDetailed($"loaded {bundles} bundles with {textures} textures marked streamable since the previous summary "
+            + $"({Volatile.Read(ref _bundlesTotal)} bundles, {Volatile.Read(ref _texturesTotal)} textures this session).");
+    }
+
     // -------------------------------------------------------------------------
     // Arming
     // -------------------------------------------------------------------------
@@ -239,6 +258,10 @@ internal static class StreamableBundles
         }
 
         OpenBundles.Add(new OpenBundle { Request = request, Stream = stream });
+        Interlocked.Increment(ref _bundlesSinceReport);
+        Interlocked.Add(ref _texturesSinceReport, flags.Length);
+        Interlocked.Increment(ref _bundlesTotal);
+        Interlocked.Add(ref _texturesTotal, flags.Length);
         return request;
     }
 

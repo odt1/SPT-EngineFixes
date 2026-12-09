@@ -462,6 +462,7 @@ public sealed class Plugin : BaseUnityPlugin
         {
             VolumetricLightOpt.OnRaidEnd();
             MipStreamingFix.OnRaidEnd(preserveActiveSceneConfig);
+            StreamableBundles.OnRaidEnd();
         }
         PhysicsFixes.OnRaidEnd(preserveActiveSceneConfig);
         VaultingPerfOpt.OnRaidEnd();
