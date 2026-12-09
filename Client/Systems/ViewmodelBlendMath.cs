@@ -24,7 +24,7 @@ public static class ViewmodelBlendMath
     /// </summary>
     public static float BlendAlpha(float time, float fixedTime, float fixedDeltaTime)
     {
-        if (!(fixedDeltaTime > 0f))
+        if (!(fixedDeltaTime > 0f) || float.IsInfinity(fixedDeltaTime))
             return 1f;
 
         float alpha = (time - fixedTime) / fixedDeltaTime;

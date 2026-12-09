@@ -21,6 +21,7 @@ namespace EngineFixes;
 [BepInPlugin(ModInfo.Guid, ModInfo.Name, ModInfo.Version)]
 [BepInDependency(SmoothieGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FuckThisLoadingScreenGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(FuckThesePhysicsGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(VaultingPerfOpt.BetterClimbingGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FikaHeadlessGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(BotSpawnOpt.BotLoadingFreezeFixGuid, BepInDependency.DependencyFlags.SoftDependency)]
@@ -30,6 +31,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     private const string SmoothieGuid = "com.tominocz.smoothie";
     private const string FuckThisLoadingScreenGuid = "com.rootdarkarchon.fuckthisloadingscreen";
+    private const string FuckThesePhysicsGuid = "com.rootdarkarchon.fuckthesephysics";
     private const string FikaCoreGuid = "com.fika.core";
     private const string FikaHeadlessGuid = "com.fika.headless";
     private const string SptCustomGuid = "com.SPT.custom";
@@ -58,26 +60,22 @@ public sealed class Plugin : BaseUnityPlugin
             return;
         }
 
-        string? ejectedFtlsWarning = null;
-        if (Chainloader.PluginInfos.TryGetValue(FuckThisLoadingScreenGuid, out PluginInfo? ftlsInfo))
-        {
-            if (!TryEjectSupersededPlugin(ftlsInfo, FuckThisLoadingScreenGuid, "FuckThisLoadingScreen", out string? failureReason))
-            {
-                _abortedForConflict = true;
-                Logger.LogError(
-                    $"EngineFixes includes FuckThisLoadingScreen (sections 3 and 8) and could not cleanly disable the standalone copy ({failureReason}). " +
-                    "Remove BepInEx/plugins/FuckThisLoadingScreen and restart. EngineFixes aborted initialization with zero patches installed.");
-                RuntimeGate.Init(Logger);
-                RuntimeGate.QueueWarning("EngineFixes disabled: remove FuckThisLoadingScreen and restart.");
-                return;
-            }
+        var ejectedWarnings = new List<string>(2);
+        if (!TryHandleSupersededPlugin(
+                FuckThisLoadingScreenGuid,
+                "FuckThisLoadingScreen",
+                "sections 3 and 8",
+                "BepInEx/plugins/FuckThisLoadingScreen",
+                ejectedWarnings))
+            return;
 
-            string ftlsVer = ftlsInfo.Metadata?.Version?.ToString() ?? "unknown";
-            Logger.LogWarning(
-                $"EngineFixes includes FuckThisLoadingScreen (sections 3 and 8) and automatically disabled standalone FuckThisLoadingScreen {ftlsVer} " +
-                "(all Harmony patches removed) so EngineFixes' updated code runs cleanly. You can safely delete BepInEx/plugins/FuckThisLoadingScreen.");
-            ejectedFtlsWarning = "EngineFixes auto-disabled standalone FuckThisLoadingScreen; you can safely delete it.";
-        }
+        if (!TryHandleSupersededPlugin(
+                FuckThesePhysicsGuid,
+                "FuckThesePhysics",
+                "section 4",
+                "BepInEx/plugins/FuckThesePhysics",
+                ejectedWarnings))
+            return;
 
         Settings.Init(Config);
 
@@ -88,8 +86,8 @@ public sealed class Plugin : BaseUnityPlugin
         }
 
         RuntimeGate.Init(Logger);
-        if (ejectedFtlsWarning != null)
-            RuntimeGate.QueueWarning(ejectedFtlsWarning);
+        for (int i = 0; i < ejectedWarnings.Count; i++)
+            RuntimeGate.QueueWarning(ejectedWarnings[i]);
         try
         {
             bool fikaInstalled = Chainloader.PluginInfos.ContainsKey(FikaCoreGuid)
@@ -455,9 +453,15 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 NotifyRaidEnd();
             }
-            else if (wasInHideout && !RuntimeGate.IsHeadless)
+            else
             {
-                MipStreamingFix.OnWorldDispose();
+                if (wasInHideout && !RuntimeGate.IsHeadless)
+                    MipStreamingFix.OnWorldDispose();
+                // Always clear systems that can observe objects before OnGameStarted (pre-raid aborts)
+                // or inside Hideout (Shooting Range viewmodel smoothing) so no GameWorld refs leak.
+                PhysicsGateOpt.OnRaidEnd();
+                if (!RuntimeGate.IsHeadless)
+                    ViewmodelInterpolation.OnRaidEnd();
             }
             RuntimeGate.RequestApplyFixes();
         }
@@ -518,7 +522,7 @@ public sealed class Plugin : BaseUnityPlugin
         PhysicsFixes.OnRaidEnd(preserveActiveSceneConfig);
         VaultingPerfOpt.OnRaidEnd();
         CombatPhysicsOpt.OnRaidEnd();
-        PhysicsGateOpt.OnRaidEnd();
+        PhysicsGateOpt.OnRaidEnd(preserveActiveSceneConfig);
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
@@ -617,9 +621,14 @@ public sealed class Plugin : BaseUnityPlugin
             bool wasInHideout = RuntimeGate.InHideout;
             RuntimeGate.SetSceneState(inRaid: false, inHideout: false);
             if (wasInRaid)
+            {
                 NotifyRaidEnd();
+            }
             else if (wasInHideout && !RuntimeGate.IsHeadless)
+            {
                 MipStreamingFix.OnWorldDispose();
+                ViewmodelInterpolation.OnRaidEnd();
+            }
             RuntimeGate.RequestApplyFixes();
         }
 
@@ -684,35 +693,36 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(SceneLoadOpt.Shutdown);
             SafeCleanup(LoadingFixes.Shutdown);
 
-            // 1. Shut down all managed systems symmetrically (restores camera sort, lights, physics matrix, GCMode, etc.)
-            MenuUiOpt.Shutdown();
-            FrameAllocOpt.Shutdown();
-            AssetPoolFixes.Shutdown();
+            // 1. Shut down all managed systems symmetrically (each isolated so one failing teardown
+            //    never skips Harmony.UnpatchSelf or native patch restoration below).
+            SafeCleanup(MenuUiOpt.Shutdown);
+            SafeCleanup(FrameAllocOpt.Shutdown);
+            SafeCleanup(AssetPoolFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)
-                RaidGcController.Shutdown();
+                SafeCleanup(RaidGcController.Shutdown);
             if (!RuntimeGate.IsHeadless)
-                ViewmodelInterpolation.Shutdown();
-            PhysicsGateOpt.Shutdown();
-            CombatPhysicsOpt.Shutdown();
-            VaultingPerfOpt.Shutdown();
-            PhysicsFixes.Shutdown();
+                SafeCleanup(ViewmodelInterpolation.Shutdown);
+            SafeCleanup(PhysicsGateOpt.Shutdown);
+            SafeCleanup(CombatPhysicsOpt.Shutdown);
+            SafeCleanup(VaultingPerfOpt.Shutdown);
+            SafeCleanup(PhysicsFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)
             {
-                MipStreamingFix.Shutdown();
-                VolumetricLightOpt.Shutdown();
+                SafeCleanup(MipStreamingFix.Shutdown);
+                SafeCleanup(VolumetricLightOpt.Shutdown);
             }
-            RaidFixes.Shutdown();
+            SafeCleanup(RaidFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)
             {
-                ShadowCasterCuller.Shutdown();
-                LightSystemsOpt.Shutdown();
+                SafeCleanup(ShadowCasterCuller.Shutdown);
+                SafeCleanup(LightSystemsOpt.Shutdown);
             }
-            CullingManagerOpt.Shutdown();
+            SafeCleanup(CullingManagerOpt.Shutdown);
             if (!RuntimeGate.IsHeadless)
             {
-                StaticLodCuller.Shutdown();
-                CullerBuildCache.Clear();
-                CameraCullTracker.ResetGlobalSuspend();
+                SafeCleanup(StaticLodCuller.Shutdown);
+                SafeCleanup(CullerBuildCache.Clear);
+                SafeCleanup(CameraCullTracker.ResetGlobalSuspend);
             }
 
             // 2. Unpatch all Harmony hooks owned by EngineFixes
@@ -750,10 +760,40 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.ResetAll();
     }
 
+    private bool TryHandleSupersededPlugin(
+        string guid,
+        string displayName,
+        string sectionsLabel,
+        string folderHint,
+        List<string> ejectedWarnings)
+    {
+        if (!Chainloader.PluginInfos.TryGetValue(guid, out PluginInfo? pluginInfo))
+            return true;
+
+        if (!TryEjectSupersededPlugin(pluginInfo, guid, displayName, out string? failureReason))
+        {
+            _abortedForConflict = true;
+            Logger.LogError(
+                $"EngineFixes includes {displayName} ({sectionsLabel}) and could not cleanly disable the standalone copy ({failureReason}). " +
+                $"Remove {folderHint} and restart. EngineFixes aborted initialization with zero patches installed.");
+            RuntimeGate.Init(Logger);
+            RuntimeGate.QueueWarning($"EngineFixes disabled: remove {displayName} and restart.");
+            return false;
+        }
+
+        string ver = pluginInfo.Metadata?.Version?.ToString() ?? "unknown";
+        Logger.LogWarning(
+            $"EngineFixes includes {displayName} ({sectionsLabel}) and automatically disabled standalone {displayName} {ver} " +
+            $"(all Harmony patches removed) so EngineFixes' updated code runs cleanly. You can safely delete {folderHint}.");
+        ejectedWarnings.Add($"EngineFixes auto-disabled standalone {displayName}; you can safely delete it.");
+        return true;
+    }
+
     /// <summary>
-    /// Cleanly disables and removes a superseded standalone plugin that supports symmetric <c>OnDisable</c>/<c>OnDestroy</c>
-    /// teardown (e.g. FuckThisLoadingScreen), sweeps any leftover Harmony patch owners under its GUID prefix, and verifies
-    /// zero patches remain before returning true. Fails closed (returns false) if any step fails or patches remain.
+    /// Cleanly disables and destroys a superseded standalone plugin that supports symmetric <c>OnDisable</c> or
+    /// <c>OnDestroy</c> teardown (e.g. FuckThisLoadingScreen, FuckThesePhysics), sweeps any leftover Harmony patch
+    /// owners under its GUID prefix, and verifies zero patches remain before returning true. Fails closed (returns
+    /// false) if any step fails or patches remain.
     /// </summary>
     private static bool TryEjectSupersededPlugin(PluginInfo pluginInfo, string guid, string displayName, out string? failureReason)
     {
@@ -763,9 +803,10 @@ public sealed class Plugin : BaseUnityPlugin
             BaseUnityPlugin? instance = pluginInfo.Instance;
             if (instance != null)
             {
-                // Setting enabled = false synchronously invokes OnDisable() -> Cleanup() before EngineFixes patches anything.
+                // Setting enabled = false + DestroyImmediate synchronously invokes both OnDisable() (FTLS)
+                // and OnDestroy() (FTP) BEFORE EngineFixes scans Harmony triggers or installs any patches.
                 instance.enabled = false;
-                UnityEngine.Object.Destroy(instance);
+                UnityEngine.Object.DestroyImmediate(instance);
             }
 
             // Belt-and-suspenders sweep for older releases or any sub-Harmony ID not unpatched in OnDisable().

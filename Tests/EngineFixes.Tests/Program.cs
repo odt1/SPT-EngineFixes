@@ -2449,26 +2449,37 @@ internal static class Program
         // PhysicsGateOpt (BTR suspension, tripwires, post-death transform sync)
         CheckM(asmCSharp, "VehicleSuspension", "SuspensionOff", 0);
         CheckM(asmCSharp, "VehicleSuspension", "SuspensionOn", 0);
+        CheckF(asmCSharp, "VehicleSuspension", "parentBody");
+        CheckF(asmCSharp, "VehicleSuspension", "springFLeft");
+        CheckF(asmCSharp, "VehicleSuspension", "springFRight");
+        CheckF(asmCSharp, "VehicleSuspension", "springBLeft");
+        CheckF(asmCSharp, "VehicleSuspension", "springBRight");
+        CheckF(asmCSharp, "SuspensionSpring", "spring");
+        CheckM(asmCSharp, "EFT.Vehicle.Vehicles.VehicleSuspensionSpring", "set_SuspensionForce", 1);
         CheckM(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "Init", 3);
         CheckM(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "ReturnToPool", 0);
         CheckM(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "CollisionEnter", 1);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "get_SyncObjectRigidbody", 0);
         CheckF(asmCSharp, "EFT.SynchronizableObjects.BaseTripwire", "_tripwireSyncObject");
         CheckF(asmCSharp, "EFT.SynchronizableObjects.TripwireSynchronizableObject", "_collisionCollider");
-        CheckM(asmCSharp, "EFT.SynchronizableObjects.SyncObjectCollisionChecker", "OnTriggerEnter", 1);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.TripwireSynchronizableObject", "get_TripwireState", 0);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.SyncObjectCollisionChecker", "OnTriggerEnter", 1, new[] { "colliderComponent" });
         CheckM(asmCSharp, "PhysicsExtensions+Simulation", "Update", 0);
         CheckM(asmCSharp, "PhysicsExtensions+Simulation", "SyncTransforms", 0);
         CheckM(asmCSharp, "PhysicsExtensions+UpdateController", "SupportRigidbody", 3);
+        CheckF(asmCSharp, "PhysicsExtensions+UpdateController+RigidbodyData", "rigidbody");
         CheckM(asmCSharp, "EFT.GameWorld", "GetPlayerByCollider", 1);
         CheckF(asmCSharp, "EFT.GameWorld", "AllAlivePlayersList");
         CheckM(asmCSharp, "EFT.Player", "ArmsLateUpdate", 1);
         CheckF(asmCSharp, "EFT.Player", "_handsController");
 
         // ViewmodelInterpolation
-        CheckM(asmCSharp, "FirstPersonStrategy", "ProcessEffectors", 3);
-        CheckM(asmCSharp, "MountingStrategy", "ProcessEffectors", 3);
-        CheckM(asmCSharp, "StationaryStrategy", "ProcessEffectors", 3);
+        CheckM(asmCSharp, "FirstPersonStrategy", "ProcessEffectors", 3, new[] { "pwa", "deltaTime", "nFixedFrames" });
+        CheckM(asmCSharp, "MountingStrategy", "ProcessEffectors", 3, new[] { "pwa", "deltaTime", "nFixedFrames" });
+        CheckM(asmCSharp, "StationaryStrategy", "ProcessEffectors", 3, new[] { "pwa", "deltaTime", "nFixedFrames" });
         CheckM(asmCSharp, "EFT.Animations.Spring", "FixedUpdate", 2);
         CheckM(asmCSharp, "EFT.Animations.ProceduralWeaponAnimation", "LateTransformations", 1);
+        CheckF(asmCSharp, "EFT.Animations.PlayerSpring", "WeaponRootAnim");
         CheckM(asmCSharp, "EFT.Player", "Teleport", 2);
         CheckF(asmCSharp, "BetterSpring", "_pPos");
         CheckF(asmCSharp, "TurnAwayEffector", "_position");

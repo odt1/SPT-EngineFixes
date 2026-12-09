@@ -86,15 +86,19 @@ internal static class ViewmodelInterpolation
     private static bool _swapped;
 
     // Snapshots. prev/cur trade places on every tick; _history counts snapshots since the last reset (blend needs 2).
+    // LiveBeforeSwap preserves any between-frame writes (such as BreathEffector.OnShot or ResetSpring) across 0-tick frames.
     private static Vector3[] _prev = new Vector3[SlotCount];
     private static Vector3[] _cur = new Vector3[SlotCount];
+    private static readonly Vector3[] LiveBeforeSwap = new Vector3[SlotCount];
     private static readonly Vector3[] Blended = new Vector3[SlotCount];
     private static readonly Vector3[] Now = new Vector3[SlotCount];
     private static Vector3[] _valuesPrev = Array.Empty<Vector3>();
     private static Vector3[] _valuesCur = Array.Empty<Vector3>();
+    private static Vector3[] _valuesLiveBeforeSwap = Array.Empty<Vector3>();
     private static Vector3[] _valuesBlended = Array.Empty<Vector3>();
     private static Vector3[] _valuesNow = Array.Empty<Vector3>();
     private static int _history;
+    private static float _lastTickFixedTime = float.NaN;
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -121,8 +125,9 @@ internal static class ViewmodelInterpolation
 
             var effectorsPrefix = new HarmonyMethod(PatchMethod(nameof(ProcessEffectorsPrefix)));
             var effectorsPostfix = new HarmonyMethod(PatchMethod(nameof(ProcessEffectorsPostfix)));
+            var effectorsFinalizer = new HarmonyMethod(PatchMethod(nameof(ProcessEffectorsFinalizer)));
             foreach (MethodBase target in processEffectors)
-                harmony.Patch(target, prefix: effectorsPrefix, postfix: effectorsPostfix);
+                harmony.Patch(target, prefix: effectorsPrefix, postfix: effectorsPostfix, finalizer: effectorsFinalizer);
 
             PatchPostfix(harmony, springFixedUpdate, nameof(SpringFixedUpdatePostfix));
             PatchPostfix(harmony, lateTransformations, nameof(LateTransformationsPostfix));
@@ -257,11 +262,17 @@ internal static class ViewmodelInterpolation
         _cameraRotationRecoil = null;
         _trackedFixedStep = 0f;
         _history = ViewmodelBlendMath.NoHistory;
+        _lastTickFixedTime = float.NaN;
     }
 
     // Prefix on every strategy that runs the tick loop: a swap that outlived its frame is put back, then the tick bracket
     // opens for the local player only. Postfix and Spring.FixedUpdate only act inside that bracket.
-    private static void ProcessEffectorsPrefix(IProceduralAnimationStrategy __instance, ProceduralWeaponAnimation pwa)
+    private static void ProcessEffectorsPrefix(
+        IProceduralAnimationStrategy __instance,
+        ProceduralWeaponAnimation pwa,
+        float deltaTime,
+        int nFixedFrames,
+        bool __runOriginal)
     {
         try
         {
@@ -271,12 +282,18 @@ internal static class ViewmodelInterpolation
 
             if (!RuntimeGate.GateSmoothViewmodelSway)
             {
-                if (_trackedPwa != null)
+                if (!ReferenceEquals(_trackedPwa, null))
                     ClearState();
                 return;
             }
 
+            if (!__runOriginal || nFixedFrames < 0 || Mathf.Approximately(deltaTime, 0f))
+                return;
+
             if (!IsMainPlayerAnimation(pwa, out Player? player))
+                return;
+
+            if (!pwa.enabled)
                 return;
 
             // PWA.PointOfView keeps a mounting or stationary strategy when the view leaves first person; nothing is
@@ -287,8 +304,18 @@ internal static class ViewmodelInterpolation
                 return;
             }
 
-            if (!Track(__instance, pwa, player!))
+            PlayerSpring? hands = pwa.HandsContainer;
+            if (hands == null || hands.WeaponRootAnim == null)
+            {
+                _history = ViewmodelBlendMath.NoHistory;
                 return;
+            }
+
+            if (!Track(__instance, pwa, player!))
+            {
+                _history = ViewmodelBlendMath.NoHistory;
+                return;
+            }
 
             _activePwa = pwa;
             _tickSpring = _cameraPosition;
@@ -306,7 +333,7 @@ internal static class ViewmodelInterpolation
     private static bool IsMainPlayerAnimation(ProceduralWeaponAnimation pwa, out Player? player)
     {
         player = null;
-        if (!Singleton<GameWorld>.Instantiated)
+        if (pwa == null || !Singleton<GameWorld>.Instantiated)
             return false;
 
         GameWorld world = Singleton<GameWorld>.Instance;
@@ -421,6 +448,7 @@ internal static class ViewmodelInterpolation
 
         _valuesPrev = new Vector3[length];
         _valuesCur = new Vector3[length];
+        _valuesLiveBeforeSwap = new Vector3[length];
         _valuesBlended = new Vector3[length];
         _valuesNow = new Vector3[length];
     }
@@ -432,6 +460,7 @@ internal static class ViewmodelInterpolation
         Array.Copy(_cur, _prev, SlotCount);
         Array.Copy(_valuesCur, _valuesPrev, _valuesCur.Length);
         _history = ViewmodelBlendMath.SeededHistory;
+        _lastTickFixedTime = Time.fixedTime;
     }
 
     // Matches CameraPosition.FixedUpdate, the last statement of every tick: the whole swap set is final for this tick here.
@@ -446,6 +475,7 @@ internal static class ViewmodelInterpolation
             (_valuesPrev, _valuesCur) = (_valuesCur, _valuesPrev);
             ReadAll(_cur, _valuesCur);
             _history = ViewmodelBlendMath.AdvanceHistory(_history);
+            _lastTickFixedTime = Time.fixedTime;
         }
         catch (Exception ex)
         {
@@ -454,29 +484,31 @@ internal static class ViewmodelInterpolation
     }
 
     // Postfix after the tick loop, before ApplyTransformations / ApplyCameraTransformations.
-    private static void ProcessEffectorsPostfix(ProceduralWeaponAnimation pwa)
+    private static void ProcessEffectorsPostfix(ProceduralWeaponAnimation pwa, bool __runOriginal)
     {
         _tickSpring = null;
         if (!ReferenceEquals(pwa, _activePwa))
             return;
 
         _activePwa = null;
-        if (!RuntimeGate.GateSmoothViewmodelSway || !ViewmodelBlendMath.CanBlend(_history))
+        if (!__runOriginal || !RuntimeGate.GateSmoothViewmodelSway || !ViewmodelBlendMath.CanBlend(_history))
             return;
 
         try
         {
-            float alpha = ViewmodelBlendMath.BlendAlpha(Time.time, Time.fixedTime, Time.fixedDeltaTime);
+            float alpha = ViewmodelBlendMath.BlendAlpha(Time.time, _lastTickFixedTime, Time.fixedDeltaTime);
             int slotCount = ActiveSlotCount();
             for (int i = 0; i < slotCount; i++)
                 Now[i] = Lerp(_prev[i], _cur[i], alpha);
             for (int i = 0; i < _valuesCur.Length; i++)
                 _valuesNow[i] = Lerp(_valuesPrev[i], _valuesCur[i], alpha);
 
-            // Blended starts as the live field values and each write records its value, so a throw partway through the
-            // write leaves _swapped set and RestoreSwapped exact: written slots restore to cur plus their deltas,
-            // unwritten ones to cur.
-            ReadAll(Blended, _valuesBlended);
+            // LiveBeforeSwap snapshots the exact pre-swap simulation state (preserving between-frame writes like
+            // BreathEffector.OnShot or ResetSpring on 0-tick frames). Blended is seeded from LiveBeforeSwap so a
+            // throw partway through WriteBlended leaves unwritten slots restoring cleanly to LiveBeforeSwap.
+            ReadAll(LiveBeforeSwap, _valuesLiveBeforeSwap);
+            Array.Copy(LiveBeforeSwap, Blended, slotCount);
+            Array.Copy(_valuesLiveBeforeSwap, _valuesBlended, _valuesLiveBeforeSwap.Length);
             _swapped = true;
             WriteBlended(Now, _valuesNow);
         }
@@ -484,6 +516,17 @@ internal static class ViewmodelInterpolation
         {
             Fail(ex, nameof(ProcessEffectorsPostfix));
         }
+    }
+
+    // Never lets an exception inside ProcessEffectors strand _tickSpring or _activePwa across frames.
+    private static Exception? ProcessEffectorsFinalizer(Exception? __exception)
+    {
+        if (__exception != null)
+        {
+            _tickSpring = null;
+            _activePwa = null;
+        }
+        return __exception;
     }
 
     // Runs after the last Apply* of the frame (the left-stance / blindfire camera apply happens inside LateTransformations
@@ -519,7 +562,8 @@ internal static class ViewmodelInterpolation
         }
     }
 
-    // field = cur + (fieldNow - blendedWritten): the simulated state plus whatever was written to the field since the swap.
+    // field = liveBeforeSwap + (fieldNow - blendedWritten): the exact pre-swap simulation state plus whatever
+    // Apply* wrote to the field since the swap.
     private static void RestoreSwapped()
     {
         if (!_swapped)
@@ -529,7 +573,7 @@ internal static class ViewmodelInterpolation
         ReadAll(Now, _valuesNow);
         int slotCount = ActiveSlotCount();
         for (int i = 0; i < slotCount; i++)
-            SetSlot(i, Restore(_cur[i], Now[i], Blended[i]));
+            SetSlot(i, Restore(LiveBeforeSwap[i], Now[i], Blended[i]));
 
         if (_trackedEffect == null)
             return;
@@ -541,7 +585,7 @@ internal static class ViewmodelInterpolation
             if (value == null || value.Process == null)
                 continue;
 
-            value.Process._current = Restore(_valuesCur[i], _valuesNow[i], _valuesBlended[i]);
+            value.Process._current = Restore(_valuesLiveBeforeSwap[i], _valuesNow[i], _valuesBlended[i]);
         }
     }
 
@@ -567,7 +611,10 @@ internal static class ViewmodelInterpolation
         {
             WeaponRecoilValue value = recoilValues[i];
             if (value == null || value.Process == null)
+            {
+                values[i] = Vector3.zero;
                 continue;
+            }
 
             values[i] = value.Process._current;
         }

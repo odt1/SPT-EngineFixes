@@ -38,6 +38,7 @@ internal static class PhysicsGateOpt
         public SyncObjectCollisionChecker Checker = null!;
         public bool Held;                           // registry entries removed; the detector owns this wire
         public bool GeometryValid;
+        public int TestedFrame = -1;                // last frame this wire completed walk-in testing
         public TripwireMath.Point A, B, Mid;        // world-space segment of the trigger capsule axis
         public float Radius, Reach;                 // Reach: bounding-sphere radius around Mid
         public readonly List<int> Inside = new(4);  // collider instance ids currently touching
@@ -46,7 +47,6 @@ internal static class PhysicsGateOpt
     // One alive player's capsule this frame.
     private struct Slot
     {
-        public Player Player;
         public Collider Collider;
         public int Id;
         public TripwireMath.Point A, B, Mid;
@@ -75,11 +75,12 @@ internal static class PhysicsGateOpt
     private static int _version;
     private static int _lastFrame = -1;
     private static int _lastPruneFrame;
+    private static int _prevSlotCount;
 
     private static bool _heldLogged;
     private static bool _unsupportedColliderLogged;
     private static bool _collisionEnterErrorLogged;
-    private static Player? _postDeathLoggedPlayer;
+    private static int _postDeathLoggedPlayerId;
 
     #region Lifecycle
 
@@ -157,12 +158,44 @@ internal static class PhysicsGateOpt
         // Wire state is not cleared here: wires planted or replicated (FIKA late join) before OnGameStarted may already
         // be held, and dropping them would leave their bodies unregistered with no walk-in detection. OnRaidEnd owns it.
         _unsupportedColliderLogged = false;
-        _postDeathLoggedPlayer = null;
+        _postDeathLoggedPlayerId = 0;
     }
 
-    public static void OnRaidEnd()
+    public static void OnRaidEnd(bool preserveLiveWires = false)
     {
-        ClearState();
+        if (!preserveLiveWires)
+        {
+            ClearState();
+            return;
+        }
+
+        // Back-to-back raid fallback (missed Dispose): keep live wires replicated before OnGameStarted,
+        // pruning only destroyed wires from the previous raid.
+        for (int i = Wires.Count - 1; i >= 0; i--)
+        {
+            Wire wire = Wires[i];
+            if (IsWireDestroyed(wire))
+            {
+                RemoveAt(i);
+            }
+            else
+            {
+                wire.Inside.Clear();
+                wire.TestedFrame = -1;
+            }
+        }
+
+        Armed.Clear();
+        Poses.Clear();
+        if (_prevSlotCount > 0)
+        {
+            Array.Clear(_slots, 0, _prevSlotCount);
+            _prevSlotCount = 0;
+        }
+        _lastFrame = -1;
+        _unsupportedColliderLogged = false;
+        _collisionEnterErrorLogged = false;
+        _postDeathLoggedPlayerId = 0;
     }
 
     public static void Shutdown()
@@ -186,13 +219,14 @@ internal static class PhysicsGateOpt
         Armed.Clear();
         Poses.Clear();
         Array.Clear(_slots, 0, _slots.Length);
+        _prevSlotCount = 0;
         _heldCount = 0;
         _version++;
         _lastFrame = -1;
         _heldLogged = false;
         _unsupportedColliderLogged = false;
         _collisionEnterErrorLogged = false;
-        _postDeathLoggedPlayer = null;
+        _postDeathLoggedPlayerId = 0;
     }
 
     private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName)
@@ -247,6 +281,8 @@ internal static class PhysicsGateOpt
 
         try
         {
+            ZeroSuspensionForces(__instance);
+
             Rigidbody rb = __instance.parentBody;
             if (rb == null)
                 return;
@@ -265,14 +301,41 @@ internal static class PhysicsGateOpt
     }
 
     /// <summary>
-    /// Runs once per BTR departure. False skips the original; the prefix itself has no side effects, so a skip by
-    /// another prefix is honoured by leaving the decision untouched.
+    /// Runs once per BTR departure. False skips the original; the prefix itself clears stale spring forces when skipping
+    /// so BtrSoundController cannot spam suspension impact thuds after a live mid-raid toggle.
     /// </summary>
-    private static bool SuspensionOnPrefix(bool __runOriginal)
+    private static bool SuspensionOnPrefix(VehicleSuspension __instance, bool __runOriginal)
     {
-        if (!__runOriginal)
+        if (!__runOriginal || !RuntimeGate.GateSkipBtrSuspension)
             return true;
-        return !RuntimeGate.GateSkipBtrSuspension;
+
+        try
+        {
+            ZeroSuspensionForces(__instance);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.SkipBtrSuspension, ex, nameof(SuspensionOnPrefix));
+            return true;
+        }
+    }
+
+    private static void ZeroSuspensionForces(VehicleSuspension? suspension)
+    {
+        if (suspension == null)
+            return;
+
+        ZeroSpringForce(suspension.springFLeft);
+        ZeroSpringForce(suspension.springFRight);
+        ZeroSpringForce(suspension.springBLeft);
+        ZeroSpringForce(suspension.springBRight);
+    }
+
+    private static void ZeroSpringForce(SuspensionSpring? holder)
+    {
+        if (holder != null && holder.spring != null)
+            holder.spring.SuspensionForce = Vector3.zero;
     }
 
     #endregion
@@ -313,13 +376,16 @@ internal static class PhysicsGateOpt
 
         try
         {
-            Untrack(__instance);
-
             TripwireSynchronizableObject? sync = __instance._tripwireSyncObject;
-            CapsuleCollider? capsule = sync != null ? sync._collisionCollider : null;
+            if (sync == null)
+                throw new InvalidOperationException("tripwire is missing its sync object");
+
+            CapsuleCollider? capsule = sync._collisionCollider;
             Rigidbody? body = __instance.SyncObjectRigidbody;
             if (capsule == null || body == null)
-                throw new InvalidOperationException("tripwire is missing its sync object, trigger capsule or rigidbody");
+                throw new InvalidOperationException("tripwire is missing its trigger capsule or rigidbody");
+
+            UntrackByLogicOrBody(__instance, body);
 
             // The relay lives on the component next to _collisionCollider (prefab child ObjectCollision).
             SyncObjectCollisionChecker? checker = capsule.GetComponent<SyncObjectCollisionChecker>();
@@ -416,13 +482,13 @@ internal static class PhysicsGateOpt
     /// </remarks>
     private static bool TriggerEnterPrefix(SyncObjectCollisionChecker __instance, Collider colliderComponent, bool __runOriginal)
     {
-        if (!__runOriginal || _heldCount == 0 || !RuntimeGate.GateReleaseIdleTripwires)
+        if (!__runOriginal || _heldCount == 0 || !RuntimeGate.GateReleaseIdleTripwires || colliderComponent == null)
             return true;
 
         try
         {
             Wire? wire = FindByChecker(__instance);
-            if (wire == null || !wire.Held)
+            if (wire == null || !wire.Held || wire.TestedFrame != _lastFrame)
                 return true;
 
             // Skip only colliders the detector tested this frame; anything it could not test (disabled, unsupported
@@ -447,14 +513,30 @@ internal static class PhysicsGateOpt
 
     #region Tripwire tracking and registry
 
+    private static bool IsWireDestroyed(Wire wire) =>
+        wire.ArmedObject == null || wire.Capsule == null || wire.Body == null || wire.Logic._tripwireSyncObject == null;
+
+    private static bool IsWireArmed(Wire wire) =>
+        wire.Logic._tripwireSyncObject.TripwireState == ETripwireState.Wait
+        && wire.Capsule.enabled
+        && wire.ArmedObject.activeInHierarchy;
+
     private static void Untrack(BaseTripwire logic)
     {
-        for (int i = 0; i < Wires.Count; i++)
+        for (int i = Wires.Count - 1; i >= 0; i--)
         {
-            if (!ReferenceEquals(Wires[i].Logic, logic))
-                continue;
-            RemoveAt(i);
-            return;
+            if (ReferenceEquals(Wires[i].Logic, logic))
+                RemoveAt(i);
+        }
+    }
+
+    private static void UntrackByLogicOrBody(BaseTripwire logic, Rigidbody body)
+    {
+        for (int i = Wires.Count - 1; i >= 0; i--)
+        {
+            Wire wire = Wires[i];
+            if (ReferenceEquals(wire.Logic, logic) || ReferenceEquals(wire.Body, body))
+                RemoveAt(i);
         }
     }
 
@@ -482,6 +564,9 @@ internal static class PhysicsGateOpt
     /// </summary>
     private static int RemoveAllRegistryEntries(Rigidbody rb)
     {
+        if (!PhysicsExtensions.UpdateController._enabled)
+            return 0;
+
         List<PhysicsExtensions.UpdateController.RigidbodyData> registry = PhysicsExtensions.UpdateController._rigidbodies;
         int matches = 0;
         for (int i = 0; i < registry.Count; i++)
@@ -537,7 +622,8 @@ internal static class PhysicsGateOpt
             wire.Held = false;
             wire.Inside.Clear();
             wire.GeometryValid = false;
-            if (wire.Body != null && wire.ArmedObject != null && wire.ArmedObject.activeInHierarchy)
+            wire.TestedFrame = -1;
+            if (!IsWireDestroyed(wire) && IsWireArmed(wire))
                 PhysicsExtensions.UpdateController.SupportRigidbody(wire.Body);
         }
 
@@ -575,7 +661,7 @@ internal static class PhysicsGateOpt
         for (int i = 0; i < Wires.Count; i++)
         {
             Wire wire = Wires[i];
-            if (wire.ArmedObject == null)
+            if (IsWireDestroyed(wire))
             {
                 // Destroyed with its pool (not returned through ReturnToPool).
                 RemoveAt(i--);
@@ -584,9 +670,10 @@ internal static class PhysicsGateOpt
 
             if (!wire.Held)
                 continue;
-            if (!wire.ArmedObject.activeInHierarchy)
+            if (!IsWireArmed(wire))
             {
                 wire.GeometryValid = false;
+                wire.TestedFrame = -1;
                 if (wire.Inside.Count > 0)
                     wire.Inside.Clear();
                 continue;
@@ -651,7 +738,6 @@ internal static class PhysicsGateOpt
                 Array.Resize(ref _slots, _slots.Length * 2);
             int id = collider.GetInstanceID();
             ref Slot slot = ref _slots[count++];
-            slot.Player = player;
             slot.Collider = collider;
             slot.Id = id;
             slot.A = a;
@@ -677,12 +763,17 @@ internal static class PhysicsGateOpt
             Poses[id] = new Pose { Frame = frame, A = a, B = b };
         }
 
+        if (count < _prevSlotCount)
+            Array.Clear(_slots, count, _prevSlotCount - count);
+        _prevSlotCount = count;
+
         return count;
     }
 
     /// <summary>Returns false when the wire list changed while vanilla code ran (the frame's remaining work is abandoned).</summary>
     private static bool TestWire(Wire wire, int slotCount, int frame)
     {
+        wire.TestedFrame = frame;
         List<int> inside = wire.Inside;
         // Colliders of players that are no longer alive or listed can not touch anything.
         for (int i = inside.Count - 1; i >= 0; i--)
@@ -743,7 +834,7 @@ internal static class PhysicsGateOpt
             }
             if (_version != startVersion)
                 return false;
-            if (!wire.ArmedObject.activeInHierarchy)
+            if (IsWireDestroyed(wire) || !IsWireArmed(wire))
                 break;
         }
 
@@ -864,9 +955,10 @@ internal static class PhysicsGateOpt
 
             PhysicsExtensions.Simulation.SyncTransforms();
 
-            if (!ReferenceEquals(_postDeathLoggedPlayer, __instance) && Settings.DetailedPatchLogging.Value)
+            int playerId = __instance.GetInstanceID();
+            if (_postDeathLoggedPlayerId != playerId && Settings.DetailedPatchLogging.Value)
             {
-                _postDeathLoggedPlayer = __instance;
+                _postDeathLoggedPlayerId = playerId;
                 _log?.LogInfo(
                     $"[PhysicsGateOpt] Local player's hands controller is gone; keeping the per-frame transform sync running (registry={PhysicsExtensions.UpdateController._rigidbodies.Count}).");
             }

@@ -30,6 +30,8 @@ internal static class ViewmodelBlendMathTests
         Check(ViewmodelBlendMath.BlendAlpha(1.01f, 1.0f, 0f) == 1f, "zero step");
         Check(ViewmodelBlendMath.BlendAlpha(1.01f, 1.0f, -Step) == 1f, "negative step");
         Check(ViewmodelBlendMath.BlendAlpha(1.01f, 1.0f, float.NaN) == 1f, "NaN step");
+        Check(ViewmodelBlendMath.BlendAlpha(1.01f, 1.0f, float.PositiveInfinity) == 1f, "infinite step");
+        Check(ViewmodelBlendMath.BlendAlpha(1.01f, 1.0f, float.NegativeInfinity) == 1f, "negative infinite step");
         Check(ViewmodelBlendMath.BlendAlpha(float.NaN, 1.0f, Step) == 1f, "NaN time");
         Check(ViewmodelBlendMath.BlendAlpha(float.PositiveInfinity, 1.0f, Step) == 1f, "infinite time clamps");
         Check(ViewmodelBlendMath.BlendAlpha(float.NegativeInfinity, 1.0f, Step) == 0f, "negative infinite time clamps");
@@ -57,13 +59,13 @@ internal static class ViewmodelBlendMathTests
         // Field untouched since the swap: restores exactly the simulated state.
         Check(ViewmodelBlendMath.Restore(cur, blended, blended) == cur, "untouched field restores to cur");
 
-        // A write made during Apply* (for example LerpCamera feeding the sway spring) survives as a delta on top of cur.
+        // A write made during Apply* (or by another hook between swap and restore) survives as a delta on top of liveBeforeSwap.
         Check(Near(ViewmodelBlendMath.Restore(cur, blended + 0.5f, blended), cur + 0.5f), "later delta is preserved");
         Check(Near(ViewmodelBlendMath.Restore(cur, blended - 0.25f, blended), cur - 0.25f), "negative delta is preserved");
 
-        // Slot that was never written (a throw partway): Blended was seeded from the live value, so it restores to cur.
+        // Slot that was never written (a throw partway): Blended was seeded from LiveBeforeSwap, so it restores cleanly.
         float live = 9f;
-        Check(ViewmodelBlendMath.Restore(cur, live, live) == cur, "unwritten slot restores to cur");
+        Check(ViewmodelBlendMath.Restore(live, live, live) == live, "unwritten slot restores to live");
     }
 
     internal static void TestViewmodelBlendHistoryNeedsTwoTicksAndResets()
@@ -86,7 +88,7 @@ internal static class ViewmodelBlendMathTests
 
         // Teleport/discontinuity: caller restarts the history, so the next frame is unblended again.
         history = ViewmodelBlendMath.NoHistory;
-        Check(!ViewmodelBlendMath.CanBlend(history), "teleport reset blocks blending until two fresh ticks");
+        Check(!ViewmodelBlendMath.CanBlend(history), "teleport reset blocks blending until reseed plus one tick");
         history = ViewmodelBlendMath.AdvanceHistory(ViewmodelBlendMath.SeededHistory);
         Check(ViewmodelBlendMath.CanBlend(history), "blend resumes after reseed plus one tick");
     }

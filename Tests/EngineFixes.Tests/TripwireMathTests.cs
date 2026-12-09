@@ -30,6 +30,7 @@ internal static class TripwireMathTests
     internal static void TestTripwireSegmentDistance()
     {
         CheckSegments("parallel", 1f, P(0, 0, 0), P(1, 0, 0), P(0, 1, 0), P(1, 1, 0));
+        CheckSegments("antiparallel", 1f, P(0, 0, 0), P(1, 0, 0), P(1, 1, 0), P(0, 1, 0));
         CheckSegments("parallel, shifted past the end", 2f, P(0, 0, 0), P(1, 0, 0), P(2, 1, 0), P(3, 1, 0));
         CheckSegments("skew crossing", 1f, P(-1, 0, 0), P(1, 0, 0), P(0, -1, 1), P(0, 1, 1));
         CheckSegments("intersecting", 0f, P(-1, 0, 0), P(1, 0, 0), P(0, -1, 0), P(0, 1, 0));
@@ -138,6 +139,7 @@ internal static class TripwireMathTests
 
         // Non-finite poses never sweep.
         Check(!TripwireMath.TryMeasureMove(prevA, prevB, P(float.NaN, 0, 0), P(0, 1.5f, 0), radius, out _, out _), "NaN pose is not swept");
+        Check(!TripwireMath.TryMeasureMove(prevA, prevB, P(float.PositiveInfinity, 0, 0), P(0, 1.5f, 0), radius, out _, out _), "infinite pose is not swept");
     }
 
     internal static void TestTripwireCapsuleScaling()

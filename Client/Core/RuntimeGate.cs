@@ -168,7 +168,8 @@ internal static class RuntimeGate
             GateSkipBtrSuspension = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.SkipBtrSuspension);
             GateReleaseIdleTripwires = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.ReleaseIdleTripwires);
             GateKeepTransformSyncAfterDeath = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.KeepTransformSyncAfterDeath);
-            GateSmoothViewmodelSway = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.SmoothViewmodelSway);
+            // Active in both raids and the Hideout Shooting Range (disabled on FIKA Headless via MarkUnavailable).
+            GateSmoothViewmodelSway = IsGlobalFeatureOn(Settings.EnablePhysicsAndMovement, Settings.SmoothViewmodelSway);
         }
     }
 

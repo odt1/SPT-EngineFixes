@@ -657,7 +657,7 @@ internal static class Settings
         SmoothViewmodelSway = BindAdvanced(config, SectionPhysics,
             "Smooth first-person weapon sway between 50 Hz ticks", true,
             "Vanilla computes first-person weapon sway, recoil, breathing, bob and wall pullback at a fixed 50 Hz, so above 50 FPS your weapon, hands and camera move in visible steps.\n"
-            + "What it changes: Blends those effects between the 50 Hz ticks for your own first-person view (normal, mounted and stationary weapons). The simulation itself is unchanged.\n"
+            + "What it changes: Blends those effects between the 50 Hz ticks for your own first-person view (normal, mounted and stationary weapons, in raids and the Hideout Shooting Range). The simulation itself is unchanged.\n"
             + "Impact: Visual smoothness (no measurable CPU cost).\n"
             + "What to know: Adds up to ~20 ms of latency to those effects; shots follow the weapon pose on screen. Disabled on FIKA Headless.\n"
             + "Safety: High. Default: ON. Recommended: Keep ON.",

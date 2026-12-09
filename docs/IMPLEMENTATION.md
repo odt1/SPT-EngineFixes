@@ -83,7 +83,7 @@ Patching a live multi-threaded Unity + Mono game engine without causing mystery 
   - **Woods suspension skip**: `VehicleSuspension.SuspensionOn` does not switch the body on. Measured in one Woods raid: physics step active on `9%` of frames (vanilla `35%`), `Physics.Simulate` `~1.1 → ~0.25 ms` per frame.
   - **Idle tripwires**: `BaseTripwire.Init` / `ReturnToPool` keep armed wires out of physics registration; `TripwireMath` decides player and bot walk-ins each frame and hands the result to the game's trigger handling. Measured on Customs: `26` `tripwire(Clone)` entries, `Physics.Simulate` on `69.9%` of frames before the change.
   - **Post-death transform sync**: prefix on `EFT.Player.ArmsLateUpdate(float)` keeps the per-frame `PhysicsExtensions.SyncTransforms` running after a corpse is looted (`~0.47 ms` with `~33` bots, same cost as while alive).
-- **`ViewmodelInterpolation` + `ViewmodelBlendMath`** (`RuntimeGate.GateSmoothViewmodelSway`, skipped on FIKA Headless): blends first-person sway, recoil, breathing, bob and wall pullback between the 50 Hz ticks for the local player's own view. Hooks the first-person, mounted and stationary strategies' `ProcessEffectors`, `Spring.FixedUpdate`, `ProceduralWeaponAnimation.LateTransformations`, and `Player.Teleport`. Simulation is unchanged; adds up to `~20 ms` of latency to those effects.
+- **`ViewmodelInterpolation` + `ViewmodelBlendMath`** (`RuntimeGate.GateSmoothViewmodelSway`, active in raids and the Hideout Shooting Range, skipped on FIKA Headless): blends first-person sway, recoil, breathing, bob and wall pullback between the 50 Hz ticks for the local player's own view while preserving between-frame writes (`LiveBeforeSwap`, e.g. `BreathEffector.OnShot` / `ResetSpring`) across 0-tick frames. Hooks the first-person, mounted and stationary strategies' `ProcessEffectors` (prefix/postfix/finalizer), `Spring.FixedUpdate`, `ProceduralWeaponAnimation.LateTransformations`, and `Player.Teleport`. Simulation is unchanged; adds up to `~20 ms` of latency to those effects.
 
 ### 2.5 Memory, GC & Frame Allocations (`Client/Systems/`)
 
@@ -273,7 +273,7 @@ dotnet build Client/EngineFixes.Client.csproj -c Release -p:SptPath="C:\Games\SP
 #    CullerBuildPolicy + sorted cell split O(1)/O(delta) fuzz, PhysicsTriggerPolicy, MipStreamingIlPatcher + live
 #    Assembly-CSharp IL, MipStreamingMath, AssetPoolPolicy, VolumetricLightMath, PhysicsRateMath, TripwireMath,
 #    ViewmodelBlendMath, ShadowCullMath, RaidGcMath, HexParse, FastDelegateList, 91-key config audit,
-#    BuildVerifier PE header/RSDS parity, 369 live PE metadata targets, and the loading, job-budget, bot/audio,
+#    BuildVerifier PE header/RSDS parity, 380 live PE metadata targets, and the loading, job-budget, bot/audio,
 #    mip-fix, and streamable-bundle tests (LoadingTests, JobBudgetTests, BotAndAudioTests, MipFixesTests, StreamableBundleTests))
 dotnet run --project Tests/EngineFixes.Tests/EngineFixes.Tests.csproj -c Release
 
