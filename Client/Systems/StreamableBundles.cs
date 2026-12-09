@@ -43,6 +43,7 @@ internal static class StreamableBundles
     private static bool _initialized;
     private static bool _awaitingSettings;
     private static bool _ioWarningLogged;
+    private static bool _sweepWarningLogged;
     private static double _nextSweepMs;
     private static volatile bool _armed;
     private static int _bundlesSinceReport;
@@ -53,7 +54,7 @@ internal static class StreamableBundles
     /// <summary>A patched load whose stream must stay open until Unity unloads (or fails to create) the bundle.</summary>
     private sealed class OpenBundle
     {
-        internal AssetBundleCreateRequest Request = null!;
+        internal AssetBundleCreateRequest? Request;
         internal AssetBundle? Bundle;
         internal Stream Stream = null!;
     }
@@ -121,23 +122,29 @@ internal static class StreamableBundles
         SweepOpenBundles();
     }
 
+    /// <summary>Stops indexing and closes the streams of bundles that are already gone. Never throws.</summary>
     public static void Shutdown()
     {
         _armed = false;
         _awaitingSettings = false;
-        _indexing?.Cancel();
+        CancellationTokenSource? indexing = _indexing;
         _indexing = null;
-
-        // Bundles still loaded keep reading their stream; leave those open for the process lifetime.
-        for (int i = OpenBundles.Count - 1; i >= 0; i--)
+        if (indexing != null)
         {
-            OpenBundle open = OpenBundles[i];
-            if (open.Request.isDone && !open.Request.assetBundle)
+            try
             {
-                open.Stream.Dispose();
-                OpenBundles.RemoveAt(i);
+                // The scan thread only polls the token, which stays valid after the source is disposed.
+                indexing.Cancel();
+                indexing.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _log?.LogWarning($"{LogTag} could not stop the background index: {ex.GetType().Name}: {ex.Message}");
             }
         }
+
+        // Bundles still loaded keep reading their stream; leave those open for the process lifetime.
+        SweepOpenBundles();
 
         while (Messages.TryDequeue(out _))
         {
@@ -219,6 +226,11 @@ internal static class StreamableBundles
 
         try
         {
+            // EFT's MipStreaming setting is read once to arm; the live Unity state decides every load, because
+            // the player can turn it off in the graphics settings without a restart (the flags do nothing then).
+            if (!QualitySettings.streamingMipmapsActive)
+                return true;
+
             AssetBundleCreateRequest? request = BeginPatchedLoad(path);
             if (request == null)
                 return true;
@@ -251,7 +263,7 @@ internal static class StreamableBundles
             return null;
 
         var stream = FlagPatchStream.Open(path, flags);
-        AssetBundleCreateRequest request;
+        AssetBundleCreateRequest? request;
         try
         {
             request = AssetBundle.LoadFromStreamAsync(stream);
@@ -262,6 +274,14 @@ internal static class StreamableBundles
             throw;
         }
 
+        // The native call can refuse to start (null request, as EasyBundle also guards): nothing owns the stream then,
+        // and the original load runs.
+        if (request == null)
+        {
+            stream.Dispose();
+            return null;
+        }
+
         OpenBundles.Add(new OpenBundle { Request = request, Stream = stream });
         Interlocked.Increment(ref _bundlesSinceReport);
         Interlocked.Add(ref _texturesSinceReport, flags.Length);
@@ -270,29 +290,65 @@ internal static class StreamableBundles
         return request;
     }
 
-    /// <summary>Closes streams whose bundle was unloaded or failed to load. AssetBundle.Unload is native-only, so poll.</summary>
+    /// <summary>
+    /// Closes streams whose bundle was unloaded or failed to load. AssetBundle.Unload is native-only, so poll. Never
+    /// throws: an entry is always removed from the list first, so no single entry can wedge the sweep.
+    /// </summary>
     private static void SweepOpenBundles()
     {
         for (int i = OpenBundles.Count - 1; i >= 0; i--)
         {
             OpenBundle open = OpenBundles[i];
-            if (open.Bundle == null)
+            bool finished;
+            try
             {
-                if (!open.Request.isDone)
-                    continue;
-                open.Bundle = open.Request.assetBundle;
-                // A failed load never had a bundle object; an unloaded one compares equal to null.
-                if (!ReferenceEquals(open.Bundle, null) && open.Bundle)
-                    continue;
+                finished = IsFinished(open);
             }
-            else if (open.Bundle)
+            catch (Exception ex)
             {
+                // The state of the bundle is unknown, so its stream is not disposed (the bundle may still read it); it is
+                // only dropped here, and the GC closes it once Unity has released it.
+                LogSweepFault("query", ex);
+                OpenBundles.RemoveAt(i);
                 continue;
             }
 
-            open.Stream.Dispose();
+            if (!finished)
+                continue;
+
             OpenBundles.RemoveAt(i);
+            try
+            {
+                open.Stream.Dispose();
+            }
+            catch (Exception ex)
+            {
+                LogSweepFault("dispose", ex);
+            }
         }
+    }
+
+    /// <summary>True once the bundle failed to load or was unloaded; releases the request as soon as the bundle is captured.</summary>
+    private static bool IsFinished(OpenBundle open)
+    {
+        if (open.Request != null)
+        {
+            if (!open.Request.isDone)
+                return false;
+            open.Bundle = open.Request.assetBundle;
+            open.Request = null;
+        }
+
+        // Unity's liveness check: false for a failed load (null) and for an unloaded bundle (destroyed wrapper, "fake null").
+        return !open.Bundle;
+    }
+
+    private static void LogSweepFault(string step, Exception ex)
+    {
+        if (_sweepWarningLogged)
+            return;
+        _sweepWarningLogged = true;
+        _log?.LogWarning($"{LogTag} could not {step} a streamed bundle's stream; it is released without closing: {ex.GetType().Name}: {ex.Message}");
     }
 
     // -------------------------------------------------------------------------
@@ -312,52 +368,41 @@ internal static class StreamableBundles
         thread.Start();
     }
 
-    /// <summary>Loads the saved index, scans new or changed bundles and saves; runs on a background thread (no Unity API, no settings).</summary>
+    /// <summary>
+    /// Synchronizes the index with the saved cache and the bundles on disk (see <see cref="StreamableBundleIndex.Synchronize"/>);
+    /// runs on a background thread (no Unity API, no settings) and reports through <see cref="Messages"/>.
+    /// </summary>
     private static void RunIndexing(StreamableBundleIndex index, string indexPath, CancellationToken token)
     {
         try
         {
             var timer = System.Diagnostics.Stopwatch.StartNew();
-            int loaded = index.Load(indexPath);
-            List<string> files = index.EnumerateBundles();
-            List<string> pending = index.FindPending(files);
             int workers = StreamableBundleIndex.ScanWorkers;
-            if (pending.Count > 0)
-            {
-                Messages.Enqueue(($"{LogTag} index: scanning {pending.Count} of {files.Count} bundles on {workers} background threads. "
-                    + "Takes a while the first time; later launches rescan only changed bundles. Until a bundle is scanned it loads without the patch.", false));
-            }
-
             double nextReport = 10;
-            int scanned = index.IndexFiles(pending, token, workers, StreamableBundleIndex.ScanBundle, done =>
+            StreamableBundleIndex.SyncStats stats = index.Synchronize(indexPath, token, workers, StreamableBundleIndex.ScanBundle, known =>
+            {
+                if (known.Pending == 0)
+                    return;
+                Messages.Enqueue(($"{LogTag} index: scanning {known.Pending} of {known.Files} bundles on {workers} background threads. "
+                    + "Takes a while the first time; later launches rescan only changed bundles. Until a bundle is scanned it loads without the patch.", false));
+            }, (done, total) =>
             {
                 if (timer.Elapsed.TotalSeconds < nextReport)
                     return;
                 nextReport = timer.Elapsed.TotalSeconds + 10;
-                Messages.Enqueue(($"{LogTag} index: {done}/{pending.Count} scanned ({100 * done / pending.Count}%, {timer.Elapsed.TotalSeconds:0} s).", false));
-            }, out int failed);
+                Messages.Enqueue(($"{LogTag} index: {done}/{total} scanned ({100 * done / total}%, {timer.Elapsed.TotalSeconds:0} s).", false));
+            });
 
-            // Saved even when cancelled, so a partial scan is not repeated.
-            if (scanned > 0)
-                index.Save(indexPath);
             if (token.IsCancellationRequested)
                 return;
 
             index.Count(out int eligible, out int textures);
-            Messages.Enqueue(($"{LogTag} index ready in {timer.Elapsed.TotalSeconds:0.0} s: {files.Count} bundles ({loaded} from saved index, "
-                + $"{scanned} scanned, {failed} unreadable); {eligible} bundles with {textures} eligible textures.", false));
+            Messages.Enqueue(($"{LogTag} index ready in {timer.Elapsed.TotalSeconds:0.0} s: {stats.Files} bundles ({stats.FromCache} from saved index, "
+                + $"{stats.Pruned} stale dropped, {stats.Scanned} scanned, {stats.Failed} unreadable); {eligible} bundles with {textures} eligible textures.", false));
         }
         catch (Exception ex)
         {
             Messages.Enqueue(($"{LogTag} index failed; unindexed bundles load natively: {ex}", true));
-            try
-            {
-                index.Save(indexPath);
-            }
-            catch
-            {
-                // The failure is already reported; a partial index that cannot be saved is rebuilt next launch.
-            }
         }
     }
 

@@ -16,8 +16,9 @@ internal static class SceneProbeIlPatcher
     /// <summary>
     /// Replaces every call to <paramref name="target"/> inside the state machine method with a static call to
     /// <paramref name="replacement"/>, which receives the original arguments plus one trailing argument read from
-    /// the state machine's own field <paramref name="extraField"/>. Nothing is modified unless exactly one
-    /// call site matches and the field's type equals the replacement's last parameter type.
+    /// the state machine's own field <paramref name="extraField"/>. Nothing is modified unless the replacement is a
+    /// static method whose signature matches the target (receiver, parameters, an assignable return type and the
+    /// field's type as the trailing parameter) and exactly one call site matches.
     /// </summary>
     /// <remarks>
     /// The field is passed as reflection metadata because under HarmonyX the <see cref="ILContext"/> method is a
@@ -31,21 +32,35 @@ internal static class SceneProbeIlPatcher
         MethodInfo replacement,
         FieldInfo extraField)
     {
-        ParameterInfo[] replacementParams = replacement.GetParameters();
-        if (extraField.IsStatic
-            || replacementParams.Length != target.GetParameters().Length + (target.IsStatic ? 1 : 2)
-            || extraField.FieldType != replacementParams[replacementParams.Length - 1].ParameterType)
-        {
+        if (!IsCompatible(target, replacement, extraField))
             return 0;
-        }
 
+        return ReplaceSingleCall(
+            il,
+            reference => Matches(reference, target),
+            () => il.Import(extraField),
+            () => il.Import(replacement));
+    }
+
+    /// <summary>
+    /// The rewrite itself, on metadata references: finds the single call whose operand satisfies
+    /// <paramref name="isTarget"/>, loads <c>this.field</c> in front of it and points it at the replacement.
+    /// The references are produced only once exactly one call site matched.
+    /// </summary>
+    /// <returns>The number of call sites replaced (0 or 1).</returns>
+    internal static int ReplaceSingleCall(
+        ILContext il,
+        Func<MethodReference, bool> isTarget,
+        Func<FieldReference> field,
+        Func<MethodReference> replacement)
+    {
         Instruction? call = null;
         int matches = 0;
         foreach (Instruction ins in il.Instrs)
         {
             if ((ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Callvirt)
                 && ins.Operand is MethodReference mr
-                && Matches(mr, target))
+                && isTarget(mr))
             {
                 call = ins;
                 matches++;
@@ -57,7 +72,7 @@ internal static class SceneProbeIlPatcher
 
         int index = il.Instrs.IndexOf(call!);
         Instruction load = Instruction.Create(OpCodes.Ldarg_0);
-        Instruction loadField = Instruction.Create(OpCodes.Ldfld, il.Import(extraField));
+        Instruction loadField = Instruction.Create(OpCodes.Ldfld, field());
         il.Instrs.Insert(index, load);
         il.Instrs.Insert(index + 1, loadField);
 
@@ -93,8 +108,39 @@ internal static class SceneProbeIlPatcher
         }
 
         call!.OpCode = OpCodes.Call;
-        call.Operand = il.Import(replacement);
+        call.Operand = replacement();
         return 1;
+    }
+
+    private static bool IsCompatible(MethodBase target, MethodInfo replacement, FieldInfo extraField)
+    {
+        if (!replacement.IsStatic || extraField.IsStatic)
+            return false;
+
+        ParameterInfo[] targetParams = target.GetParameters();
+        ParameterInfo[] replacementParams = replacement.GetParameters();
+        int receiver = target.IsStatic ? 0 : 1;
+        if (replacementParams.Length != targetParams.Length + receiver + 1)
+            return false;
+
+        if (receiver == 1)
+        {
+            Type? declaring = target.DeclaringType;
+            if (declaring == null || !replacementParams[0].ParameterType.IsAssignableFrom(declaring))
+                return false;
+        }
+
+        for (int i = 0; i < targetParams.Length; i++)
+        {
+            if (replacementParams[receiver + i].ParameterType != targetParams[i].ParameterType)
+                return false;
+        }
+
+        if (extraField.FieldType != replacementParams[replacementParams.Length - 1].ParameterType)
+            return false;
+
+        // The call site consumes the result as the target's return type.
+        return target is not MethodInfo targetInfo || targetInfo.ReturnType.IsAssignableFrom(replacement.ReturnType);
     }
 
     private static bool Matches(MethodReference reference, MethodBase target)

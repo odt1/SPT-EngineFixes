@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using EngineFixes.Core;
 using EngineFixes.Systems;
 #if HAS_MONOMOD
 using Mono.Cecil.Cil;
@@ -149,6 +150,10 @@ internal static class LoadingTests
             "a preset that holds scenes at the gate is never rescheduled, and parallel mode stays off while bounded is configured");
         Check(SceneSchedulePolicy.ResolveMode(true, 0, true, true) == SceneScheduleMode.Parallel, "parallel mode only applies when the window is 0");
         Check(SceneSchedulePolicy.ResolveMode(true, 0, false, true) == SceneScheduleMode.Vanilla, "window 0 and parallel off is vanilla");
+        Check(SceneSchedulePolicy.ResolveMode(true, 0, true, false) == SceneScheduleMode.Vanilla,
+            "parallel mode forces activation, so a preset that holds scenes at the gate stays vanilla");
+        Check(SceneSchedulePolicy.ResolveMode(true, 0, false, false) == SceneScheduleMode.Vanilla && SceneSchedulePolicy.ResolveMode(true, 3, false, false) == SceneScheduleMode.Vanilla,
+            "no mode ever applies to a preset without scene activation");
         Check(SceneSchedulePolicy.CanReplace(true, true) && !SceneSchedulePolicy.CanReplace(false, true) && !SceneSchedulePolicy.CanReplace(true, false),
             "replacement needs the feature on and activation permitted");
     }
@@ -420,6 +425,222 @@ internal static class LoadingTests
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Lease release, committed parallel presets, loading scope state machine
+    // -------------------------------------------------------------------------
+
+    internal static void TestLeaseReleaseWritesOnlyWhenThereIsSomethingToRestore()
+    {
+        // The setting already held the desired value: starting and releasing the lease never touches it.
+        var lease = new IntLease();
+        Check(lease.Step(true, 240, 240) == LeaseStep.None, "no write when the value is already applied");
+        Check(lease.Step(false, 240, 240) == LeaseStep.None && !lease.Active, "release has nothing to restore when prior equals applied");
+
+        // Same start, but somebody changed the value meanwhile: it still belongs to them.
+        lease = new IntLease();
+        lease.Step(true, 240, 240);
+        Check(lease.Step(false, 240, 90) == LeaseStep.Preserved, "an external change is preserved even when prior equals applied");
+    }
+
+    private sealed class FakePreset
+    {
+        public readonly List<FakePreset> Children = new();
+        public bool Done;
+    }
+
+    private static ParallelCommitTracker<FakePreset> NewTracker()
+        => new((parent, child) => parent.Children.Contains(child), preset => preset.Done);
+
+    internal static void TestParallelCommitTrackerCoversChildrenOnly()
+    {
+        ParallelCommitTracker<FakePreset> tracker = NewTracker();
+        var root = new FakePreset();
+        var child = new FakePreset();
+        var grandChild = new FakePreset();
+        var stranger = new FakePreset();
+
+        Check(!tracker.TryClaim(root), "a preset nobody committed is never claimed");
+        tracker.Commit(root);
+        Check(tracker.TryClaim(root), "a committed preset is claimed");
+
+        // A child preset is created after the parent committed and added to the parent's list once it was created.
+        Check(!tracker.TryClaim(child), "an unrelated preset is not claimed before it is registered as a child");
+        root.Children.Add(child);
+        Check(tracker.TryClaim(child), "a child preset of a committed preset inherits the commitment");
+        child.Children.Add(grandChild);
+        Check(tracker.TryClaim(grandChild), "grandchildren are recognized through the committed child");
+        Check(!tracker.TryClaim(stranger), "a preset outside the chain (another caller's parallel preset) stays untouched");
+
+        // A preset adopted inside its own Execute is committed before the finalizer commits it again: registering twice is harmless.
+        var adopted = new FakePreset();
+        tracker.Commit(adopted);
+        tracker.Commit(adopted);
+        int tracked = tracker.Count;
+        Check(tracker.TryClaim(adopted) && tracker.Count == tracked, "committing the same preset twice tracks it once");
+        var adoptedChild = new FakePreset();
+        adopted.Children.Add(adoptedChild);
+        Check(tracker.TryClaim(adoptedChild), "children of an adopted preset are claimed");
+        adopted.Done = true;
+        adoptedChild.Done = true;
+
+        // Finished presets are forgotten.
+        grandChild.Done = true;
+        child.Done = true;
+        root.Done = true;
+        Check(!tracker.TryClaim(root) && tracker.Count == 0, "finished presets are pruned");
+
+        // Draining hands every tracked preset back (plugin shutdown clears their flags) and forgets them.
+        var open = new FakePreset();
+        tracker.Commit(open);
+        FakePreset[] drained = tracker.Drain();
+        Check(drained.Length == 1 && ReferenceEquals(drained[0], open) && tracker.Count == 0 && !tracker.TryClaim(open), "drain empties the tracker");
+    }
+
+    private sealed class ScopeFixture
+    {
+        private readonly int _mainThread = Environment.CurrentManagedThreadId;
+        public long Now;
+        public int Changes;
+
+        public ScopeFixture(long timeoutTicks = 100)
+        {
+            Core = new LoadingScopeCore(
+                () => Environment.CurrentManagedThreadId == _mainThread, () => Volatile.Read(ref Now), timeoutTicks);
+            Core.Start();
+            Core.Changed = () => Changes++;
+        }
+
+        public LoadingScopeCore Core { get; }
+
+        public void OnWorker(Action action)
+        {
+            var thread = new Thread(() => action());
+            thread.Start();
+            Check(thread.Join(5000), "worker thread finished");
+        }
+    }
+
+    internal static void TestLoadingScopeLifecycleAndTimeout()
+    {
+        var f = new ScopeFixture(timeoutTicks: 100);
+        LoadingScopeCore scope = f.Core;
+
+        LoadingAttempt? attempt = scope.Begin();
+        Check(attempt != null && scope.IsLoading && !scope.IsMapLoading && f.Changes == 1, "an attempt opens and notifies");
+        Check(scope.Begin() == null, "an outer matching call still owns the root");
+
+        LoadingLease? map = scope.EnterMap();
+        LoadingLease? loot = scope.EnterLoot();
+        Check(map != null && loot != null && scope.IsMapLoading && scope.MapLeaseCount == 1 && scope.LootLeaseCount == 1, "scopes open inside the attempt");
+
+        f.Now = 10_000;
+        scope.Tick();
+        Check(scope.IsLoading, "an attempt never times out while a map scope is open");
+
+        scope.Leave(map);
+        scope.Leave(map);
+        Check(!scope.IsMapLoading && scope.IsLoading && scope.MapLeaseCount == 0 && scope.LootLeaseCount == 1, "closing a scope twice closes it once");
+
+        // The timeout clock restarted when the last map scope closed.
+        f.Now = 10_099;
+        scope.Tick();
+        Check(scope.IsLoading, "not yet timed out");
+        f.Now = 10_100;
+        scope.Tick();
+        Check(!scope.IsLoading && scope.Current == null && scope.LootLeaseCount == 0 && attempt!.Closed && loot!.Closed, "timeout ends the attempt and closes its scopes");
+
+        // Scopes need an open attempt and are capped per kind.
+        Check(scope.EnterMap() == null && scope.EnterLoot() == null, "no scope without an attempt");
+        Check(scope.Begin() != null, "a new attempt opens after the timeout");
+        for (int i = 0; i < 8; i++)
+            Check(scope.EnterMap() != null, "scope " + i + " opens");
+        Check(scope.EnterMap() == null && scope.EnterLoot() != null, "the map scope cap does not limit loot scopes");
+    }
+
+    internal static void TestLoadingScopeTerminalEvents()
+    {
+        var f = new ScopeFixture();
+        LoadingScopeCore scope = f.Core;
+
+        // A failed root ends the attempt and everything in it.
+        LoadingAttempt a = scope.Begin()!;
+        LoadingLease mapA = scope.EnterMap()!;
+        LoadingLease lootA = scope.EnterLoot()!;
+        scope.RootFinished(a, failed: true);
+        Check(!scope.IsLoading && !scope.IsMapLoading && scope.MapLeaseCount == 0 && scope.LootLeaseCount == 0 && mapA.Closed && lootA.Closed, "failed root ends the attempt and closes its scopes");
+
+        // A successful root keeps the attempt open until the game started; the next matching call supersedes it.
+        LoadingAttempt b = scope.Begin()!;
+        LoadingLease mapB = scope.EnterMap()!;
+        scope.RootFinished(b, failed: false);
+        Check(scope.IsLoading && !b.Closed, "a returned root alone does not end the attempt");
+        LoadingAttempt c = scope.Begin()!;
+        Check(!ReferenceEquals(b, c) && b.Closed && mapB.Closed && scope.MapLeaseCount == 0 && ReferenceEquals(scope.Current, c), "a returned attempt is superseded by the next one");
+
+        // Late events of an ended attempt never touch the new one.
+        scope.RootFinished(a, failed: true);
+        scope.RootFinished(b, failed: true);
+        scope.Leave(mapA);
+        scope.Leave(mapB);
+        Check(ReferenceEquals(scope.Current, c) && scope.IsLoading && scope.MapLeaseCount == 0 && scope.LootLeaseCount == 0, "stale completions are ignored and never underflow the counters");
+        LoadingLease mapC = scope.EnterMap()!;
+        scope.Leave(mapB);
+        Check(scope.MapLeaseCount == 1 && !mapC.Closed, "a stale scope close does not close a live scope");
+
+        // Only the metrics object the attempt adopted ends it, and only the first one is adopted.
+        var first = new object();
+        var second = new object();
+        scope.AttachMetrics(first);
+        scope.AttachMetrics(second);
+        scope.GameStarted(second);
+        Check(scope.IsLoading, "another metrics object does not end the attempt");
+        scope.GameStarted(first);
+        Check(!scope.IsLoading && mapC.Closed, "the adopted metrics object ends the attempt");
+
+        // EndCurrent (session ended, back to menu) ends whatever is open and is harmless otherwise.
+        scope.EndCurrent();
+        Check(scope.Begin() != null, "an attempt opens again");
+        scope.EndCurrent();
+        Check(!scope.IsLoading && scope.Current == null, "EndCurrent ends the open attempt");
+    }
+
+    internal static void TestLoadingScopeKeepsWorkerOrder()
+    {
+        // A worker thread ended the previous attempt before the next matching call: the end must not land on the new attempt.
+        var f = new ScopeFixture();
+        LoadingScopeCore scope = f.Core;
+        LoadingAttempt old = scope.Begin()!;
+        scope.RootFinished(old, failed: false);
+        f.OnWorker(scope.EndCurrent);
+        LoadingAttempt? next = scope.Begin();
+        Check(next != null && !ReferenceEquals(next, old) && old.Closed, "the queued end applies to the old attempt");
+        scope.Tick();
+        Check(ReferenceEquals(scope.Current, next) && scope.IsLoading, "the queued end never closes the next attempt");
+
+        // A worker closed a scope before the next scope request: the slot is free again.
+        f.OnWorker(scope.EndCurrent);
+        scope.Tick();
+        LoadingAttempt capped = scope.Begin()!;
+        var leases = new List<LoadingLease>();
+        for (int i = 0; i < 8; i++)
+            leases.Add(scope.EnterMap()!);
+        Check(scope.EnterMap() == null, "scope cap reached");
+        f.OnWorker(() => scope.Leave(leases[0]));
+        Check(scope.EnterMap() != null && !capped.Closed, "a scope closed by a worker frees its slot before the next request");
+
+        // Nothing opens off the main thread, and work queued while stopped is dropped.
+        LoadingAttempt? offThread = null;
+        f.OnWorker(() => offThread = scope.Begin());
+        Check(offThread == null, "an attempt never opens on a worker thread");
+        scope.Shutdown();
+        Check(!scope.IsLoading && capped.Closed && scope.Begin() == null, "shutdown ends the attempt and refuses new ones");
+        f.OnWorker(scope.EndCurrent);
+        scope.Start();
+        LoadingAttempt restarted = scope.Begin()!;
+        scope.Tick();
+        Check(ReferenceEquals(scope.Current, restarted), "work queued while stopped does not reach the restarted scope");
+    }
+
 #if HAS_MONOMOD
     // -------------------------------------------------------------------------
     // Scene probe IL rewrite
@@ -537,6 +758,104 @@ internal static class LoadingTests
         Cecil.TypeDefinition owner = asm.MainModule.GetType(typeof(LoadingTests).FullName);
         Cecil.TypeDefinition machineDef = owner.NestedTypes.Single(t => t.Name == machine.Name);
         return machineDef.Methods.Single(m => m.Name == "MoveNext");
+    }
+
+    private static string ProbeReplacementWrongReturn(ProbeTarget manager, string bundle, bool logErrors, string scene) => scene;
+
+    private static int ProbeReplacementWrongParameter(ProbeTarget manager, string bundle, int logErrors, string scene) => logErrors;
+
+    private static int ProbeReplacementWrongReceiver(string manager, string bundle, bool logErrors, string scene) => scene.Length;
+
+    private sealed class ProbeInstanceReplacement
+    {
+        public int Replace(ProbeTarget manager, string bundle, bool logErrors, string scene) => 0;
+    }
+
+    internal static void TestSceneProbeIlRejectsIncompatibleReplacements()
+    {
+        string selfDll = typeof(LoadingTests).Assembly.Location;
+        MethodInfo target = typeof(ProbeTarget).GetMethod(nameof(ProbeTarget.Load))!;
+        using Cecil.AssemblyDefinition asm = Cecil.AssemblyDefinition.ReadAssembly(selfDll);
+        Cecil.MethodDefinition method = MoveNextOf(asm, nameof(ProbeSingleCall));
+        int before = method.Body.Instructions.Count;
+        FieldInfo sceneField = MachineOf(nameof(ProbeSingleCall)).GetField("sceneName", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+
+        MethodInfo Static(string name) => typeof(LoadingTests).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!;
+        MethodInfo[] rejected =
+        {
+            typeof(ProbeInstanceReplacement).GetMethod(nameof(ProbeInstanceReplacement.Replace))!,
+            Static(nameof(ProbeReplacementWrongReturn)),
+            Static(nameof(ProbeReplacementWrongParameter)),
+            Static(nameof(ProbeReplacementWrongReceiver)),
+        };
+
+        foreach (MethodInfo replacement in rejected)
+        {
+            Check(Rewrite(method, target, replacement, sceneField) == 0 && method.Body.Instructions.Count == before,
+                replacement.Name + " must be rejected before the IL is touched");
+        }
+    }
+
+    private static string? LiveManagedAssembly()
+    {
+        string? root = Environment.GetEnvironmentVariable("SPT_PATH");
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            foreach (AssemblyMetadataAttribute attr in typeof(LoadingTests).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
+            {
+                if (attr.Key == "SptRoot" && !string.IsNullOrWhiteSpace(attr.Value))
+                    root = attr.Value;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(root))
+            return null;
+
+        string managed = Path.Combine(root, "EscapeFromTarkov_Data", "Managed", "Assembly-CSharp.dll");
+        return File.Exists(managed) ? managed : null;
+    }
+
+    internal static void TestSceneProbeIlLiveGame()
+    {
+        string? managed = LiveManagedAssembly();
+        if (managed == null)
+        {
+            Console.WriteLine("       [SKIP] Live Assembly-CSharp.dll scene probe verification (SPT Managed dir not found)");
+            return;
+        }
+
+        using Cecil.AssemblyDefinition game = Cecil.AssemblyDefinition.ReadAssembly(managed);
+        Cecil.TypeDefinition assets = game.MainModule.GetType("EFT.AssetsManager.AssetsManager");
+        Cecil.TypeDefinition operation = assets.NestedTypes.Single(t => t.Name == "LoadSceneOperation");
+        Cecil.MethodDefinition coroutine = operation.Methods.Single(m => m.Name == "Coroutine" && m.Parameters.Count == 6);
+        Cecil.CustomAttribute stateMachineAttribute = coroutine.CustomAttributes.Single(a => a.AttributeType.Name == nameof(AsyncStateMachineAttribute));
+        Cecil.TypeDefinition machine = ((Cecil.TypeReference)stateMachineAttribute.ConstructorArguments[0].Value).Resolve();
+        Cecil.MethodDefinition moveNext = machine.Methods.Single(m => m.Name == "MoveNext");
+        Cecil.FieldDefinition sceneName = machine.Fields.Single(f => f.Name == "sceneName");
+        Check(sceneName.FieldType.FullName == "System.String", "the state machine keeps the scene name as a string field");
+        object?[][] shapeBefore = HandlerShape(moveNext);
+        int before = moveNext.Body.Instructions.Count;
+
+        MethodInfo replacement = typeof(LoadingTests).GetMethod(nameof(ProbeReplacement), BindingFlags.Static | BindingFlags.NonPublic)!;
+        int replaced = 0;
+        using (var context = new ILContext(moveNext))
+        {
+            context.Invoke(il => replaced = SceneProbeIlPatcher.ReplaceSingleCall(
+                il,
+                reference => reference.Name == "LoadBundleAsync" && reference.DeclaringType.Name == "BundlesManager"
+                    && reference.Parameters.Count == 2 && reference.Parameters[0].ParameterType.FullName == "System.String"
+                    && reference.Parameters[1].ParameterType.FullName == "System.Boolean",
+                () => sceneName,
+                () => il.Import(replacement)));
+        }
+
+        Check(replaced == 1, "the live scene coroutine contains exactly one BundlesManager.LoadBundleAsync(string, bool) call");
+        Check(moveNext.Body.Instructions.Count == before + 2, "the scene name load is inserted in front of the call");
+        object?[][] shapeAfter = HandlerShape(moveNext);
+        Check(shapeAfter.Length == shapeBefore.Length && shapeAfter.Length >= 1, "the live exception handlers survive the rewrite");
+        for (int i = 0; i < shapeAfter.Length; i++)
+            Check(shapeAfter[i].SequenceEqual(shapeBefore[i], ReferenceEqualityComparer.Instance), "live handler " + i + " boundaries and catch exit unchanged");
+        Console.WriteLine("       Verified scene probe rewrite against live Assembly-CSharp.dll");
     }
 #endif
 }

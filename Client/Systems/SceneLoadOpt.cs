@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using BepInEx.Configuration;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
@@ -36,6 +37,22 @@ internal static class SceneLoadOpt
 
     [ThreadStatic]
     private static int _parallelDepth;
+
+    /// <summary>
+    /// Executes in flight on this thread whose parallel flag <see cref="PresetPrefix"/> switched on. The preset can
+    /// reach its parallel loader inside <c>Execute</c> itself (scene 0 completing synchronously), before the
+    /// finalizer registers it, so <see cref="ParallelPrefix"/> adopts such a preset on the spot.
+    /// </summary>
+    [ThreadStatic]
+    private static int _pendingParallelCommits;
+
+    /// <summary>
+    /// Presets switched to the game's parallel loader by <see cref="PresetPrefix"/> and their children. They finish in
+    /// that mode whatever the settings do meanwhile, so none is ever left to queue scenes at the 0.9 activation gate.
+    /// </summary>
+    private static readonly ParallelCommitTracker<LoadScenesFromPresetOperation> ParallelPresets = new(
+        static (parent, child) => parent._subPresetsOperations.Contains(child),
+        static operation => operation.Completed);
 
     private static ManualLogSource? _log;
     private static bool _initialized;
@@ -67,6 +84,18 @@ internal static class SceneLoadOpt
     {
         _initialized = false;
         _parallelDepth = 0;
+
+        // A committed preset that has not queued its scenes yet would stall once the patches are gone: send it down the native sequential path.
+        foreach (LoadScenesFromPresetOperation operation in ParallelPresets.Drain())
+            ClearParallelFlag(operation);
+    }
+
+    private static void ClearParallelFlag(LoadScenesFromPresetOperation operation)
+    {
+        operation._loadParallel = false;
+        List<LoadScenesFromPresetOperation> children = operation._subPresetsOperations;
+        for (int i = 0; i < children.Count; i++)
+            ClearParallelFlag(children[i]);
     }
 
     // -------------------------------------------------------------------------
@@ -113,8 +142,9 @@ internal static class SceneLoadOpt
                 throw new MissingMethodException("LoadScenesFromPresetOperation.DirectLoadCoroutine(IList<ResourceKey>, IProgress<float>) : Task");
 
             var presetPrefix = new HarmonyMethod(typeof(SceneLoadOpt), nameof(PresetPrefix)) { priority = Priority.Last };
+            var presetFinalizer = new HarmonyMethod(typeof(SceneLoadOpt), nameof(PresetFinalizer)) { priority = Priority.Last };
             foreach (MethodInfo method in execute)
-                harmony.Patch(method, prefix: presetPrefix);
+                harmony.Patch(method, prefix: presetPrefix, finalizer: presetFinalizer);
             harmony.Patch(direct, prefix: new HarmonyMethod(typeof(SceneLoadOpt), nameof(DirectLoadPrefix)));
         }
         catch (Exception ex)
@@ -162,32 +192,56 @@ internal static class SceneLoadOpt
 
     /// <summary>
     /// Chooses the scene scheduling mode for each preset: bounded scheduling needs the serial loop, so it clears
-    /// the parallel flag; otherwise the experimental parallel mode forces it.
+    /// the parallel flag; otherwise the experimental parallel mode forces it. A flag that was already set (a child
+    /// preset inherits its parent's) is left alone unless bounded scheduling takes over: a preset committed to
+    /// parallel mode is completed in it by <see cref="ParallelPrefix"/>.
     /// </summary>
-    private static void PresetPrefix(bool __runOriginal, ref bool loadInParallelMode, bool allowSceneActivation)
+    private static void PresetPrefix(bool __runOriginal, ref bool loadInParallelMode, bool allowSceneActivation, out bool __state)
     {
+        __state = false;
         if (!__runOriginal || !_initialized)
             return;
 
+        ConfigEntryBase blame = Settings.ExtraSceneLoadsInFlight;
         try
         {
+            int window = BoundedWindow();
+            blame = Settings.ParallelSceneLoading;
             SceneScheduleMode mode = SceneSchedulePolicy.ResolveMode(
-                InMapScope(), BoundedWindow(), ParallelEnabled(), allowSceneActivation);
+                InMapScope(), window, ParallelEnabled(), allowSceneActivation);
             if (mode == SceneScheduleMode.Bounded)
+            {
                 loadInParallelMode = false;
-            else if (mode == SceneScheduleMode.Parallel)
+            }
+            else if (mode == SceneScheduleMode.Parallel && !loadInParallelMode)
+            {
                 loadInParallelMode = true;
+                _pendingParallelCommits++;
+                __state = true;
+            }
         }
         catch (Exception ex)
         {
-            RuntimeGate.Fail(Settings.ExtraSceneLoadsInFlight, ex, nameof(PresetPrefix));
+            RuntimeGate.Fail(blame, ex, nameof(PresetPrefix));
         }
     }
 
+    /// <summary>Commits a preset whose parallel flag <see cref="PresetPrefix"/> switched on and closes its pending window.</summary>
+    private static void PresetFinalizer(bool __runOriginal, LoadScenesFromPresetOperation? __result, bool __state)
+    {
+        if (!__state)
+            return;
+
+        _pendingParallelCommits--;
+        if (__runOriginal && __result != null)
+            ParallelPresets.Commit(__result);
+    }
+
     /// <summary>
-    /// Replaces the native one-scene-at-a-time loop (skipping the original) with the bounded as-ready
-    /// scheduler. The first scene was already loaded by the caller and the preset's activation, progress and
-    /// completion ordering are untouched; the preset still awaits the returned task.
+    /// Replaces the native one-scene-at-a-time loop (skipping the original) with the bounded scheduler. The first
+    /// scene was already loaded by the caller. The additional scenes are started with activation allowed, so each
+    /// activates as soon as it is ready instead of in order; the preset's own activation pass then finds them
+    /// active, and its progress, completion and child ordering are untouched. The preset still awaits the returned task.
     /// </summary>
     private static bool DirectLoadPrefix(
         bool __runOriginal,
@@ -207,7 +261,11 @@ internal static class SceneLoadOpt
             if (!SceneSchedulePolicy.CanReplace(window > 0, __instance._allowSceneActivation) || !InMapScope())
                 return true;
 
-            LoadingScope.Attempt? attempt = LoadingScope.Current;
+            // The scheduler starts scenes from its own continuations, which must resume on the main thread.
+            if (SynchronizationContext.Current == null)
+                return true;
+
+            LoadingAttempt? attempt = LoadingScope.Current;
             if (attempt == null)
                 return true;
 
@@ -217,11 +275,11 @@ internal static class SceneLoadOpt
             var stats = new SceneScheduleStats();
 
             // A setting change never aborts a load; when the owning attempt ends the scheduler finishes the remaining scenes sequentially.
-            __result = SceneSchedulePolicy.RunAsync(
+            Task run = SceneSchedulePolicy.RunAsync(
                 scenes.Count,
                 window,
                 token,
-                () => RuntimeGate.IsMainThread && ReferenceEquals(LoadingScope.Current, attempt) && LoadingScope.IsMapLoading,
+                () => ReferenceEquals(LoadingScope.Current, attempt) && LoadingScope.IsMapLoading,
                 index =>
                 {
                     LoadSceneOperation operation = manager.LoadScene(scenes[index], LoadSceneMode.Additive, true, null);
@@ -232,12 +290,27 @@ internal static class SceneLoadOpt
                 },
                 progress,
                 stats);
+            __result = Settings.DetailedPatchLogging.Value ? LogOutcomeAsync(run, stats) : run;
             return false;
         }
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.ExtraSceneLoadsInFlight, ex, nameof(DirectLoadPrefix));
             return true;
+        }
+    }
+
+    private static async Task LogOutcomeAsync(Task run, SceneScheduleStats stats)
+    {
+        try
+        {
+            await run.ConfigureAwait(false);
+        }
+        finally
+        {
+            _log?.LogInfo(
+                $"[SceneLoadOpt] Bounded scene scheduling {stats.Outcome}: requested {stats.Requested}, window {stats.Window}, "
+                + $"submitted {stats.Submitted}, completed {stats.Completed}, peak {stats.Peak}.");
         }
     }
 
@@ -264,15 +337,18 @@ internal static class SceneLoadOpt
         return completion.Task;
     }
 
-    private static void ParallelPrefix(bool __runOriginal, out bool __state)
+    private static void ParallelPrefix(bool __runOriginal, LoadScenesFromPresetOperation __instance, out bool __state)
     {
         __state = false;
-        if (!__runOriginal || !_initialized)
+        if (!__runOriginal)
             return;
 
         try
         {
-            if (InMapScope() && ParallelEnabled())
+            // Only presets committed to this mode by PresetPrefix; a preset the game or another mod set to parallel stays native.
+            // Inside such an Execute the preset is not registered yet: adopt the one whose flag is on.
+            if (ParallelPresets.TryClaim(__instance)
+                || (_pendingParallelCommits > 0 && __instance._loadParallel && AdoptPending(__instance)))
             {
                 _parallelDepth++;
                 __state = true;
@@ -282,6 +358,12 @@ internal static class SceneLoadOpt
         {
             RuntimeGate.Fail(Settings.ParallelSceneLoading, ex, nameof(ParallelPrefix));
         }
+    }
+
+    private static bool AdoptPending(LoadScenesFromPresetOperation operation)
+    {
+        ParallelPresets.Commit(operation);
+        return true;
     }
 
     /// <summary>Closes the tag on the synchronous kickoff of the native parallel loader (its first await ends the window).</summary>
@@ -294,22 +376,13 @@ internal static class SceneLoadOpt
 
     /// <summary>
     /// The native parallel loader queues every additional scene before awaiting any. Holding those scenes at
-    /// 0.9 would stall Unity's queue, so while parallel mode is on they activate as ready.
+    /// 0.9 would stall Unity's queue, so the scenes of a committed preset activate as ready, whatever the
+    /// settings say by now.
     /// </summary>
     private static void LoadScenePrefix(bool __runOriginal, ref bool allowSceneActivation)
     {
-        if (!__runOriginal || _parallelDepth <= 0)
-            return;
-
-        try
-        {
-            if (ParallelEnabled())
-                allowSceneActivation = true;
-        }
-        catch (Exception ex)
-        {
-            RuntimeGate.Fail(Settings.ParallelSceneLoading, ex, nameof(LoadScenePrefix));
-        }
+        if (__runOriginal && _parallelDepth > 0)
+            allowSceneActivation = true;
     }
 
     // -------------------------------------------------------------------------
@@ -428,14 +501,15 @@ internal static class SceneLoadOpt
             return false;
         }
 
-        // Inspect the live dictionaries instead of caching a snapshot.
+        // Inspect the live dictionaries instead of caching a snapshot. Keys are compared ignoring case: the game's bundle
+        // names are not consistently cased, and a missed match would skip the probe for a bundle that does exist.
         object? manifest = _manifestProperty!.GetValue(manager);
-        if (manifest == null || _manifestDetails!.GetValue(manifest) is not IDictionary details || details.Contains(bundle))
+        if (manifest == null || _manifestDetails!.GetValue(manifest) is not IDictionary details || ContainsIgnoreCase(details, bundle))
             return false;
-        if (_registeredBundles!.GetValue(null) is not IDictionary registered || registered.Contains(bundle))
+        if (_registeredBundles!.GetValue(null) is not IDictionary registered || ContainsIgnoreCase(registered, bundle))
             return false;
         if (manager._bundles == null || manager._loadBundleOperations == null
-            || manager._bundles.ContainsKey(bundle) || manager._loadBundleOperations.ContainsKey(bundle))
+            || ContainsIgnoreCase(manager._bundles, bundle) || ContainsIgnoreCase(manager._loadBundleOperations, bundle))
         {
             return false;
         }
@@ -457,6 +531,20 @@ internal static class SceneLoadOpt
         }
 
         return true;
+    }
+
+    private static bool ContainsIgnoreCase(IDictionary dictionary, string key)
+    {
+        if (dictionary.Contains(key))
+            return true;
+
+        foreach (object? existing in dictionary.Keys)
+        {
+            if (existing is string text && string.Equals(text, key, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
     }
 
     private static bool IsBuiltInScene(string path)

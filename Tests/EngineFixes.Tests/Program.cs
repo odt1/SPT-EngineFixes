@@ -124,21 +124,30 @@ internal static class Program
         Run("Native PatchBytesSafe concurrent patchers + thread churn", TestNativePatchBytesSafeConcurrentAndChurn);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
         Run("Native CombineMipBatches AVX2 & SSE2 exact IEEE-754 parity", TestNativeMipCombineParity);
-        Run("JobBudgetMath ticks, sentinel & floor clamp", BotAndAudioTests.TestJobBudgetTicks);
-        Run("JobBudgetState adopt-native, re-cap & restore lifecycle", BotAndAudioTests.TestJobBudgetCapLifecycle);
-        Run("JobBudgetState never raises above native", BotAndAudioTests.TestJobBudgetNeverRaises);
-        Run("JobBudgetState restore rules (off, vanilla sentinel, foreign write, gone)", BotAndAudioTests.TestJobBudgetRestoreRules);
+        Run("JobBudgetMath spin ticks, sentinel, floor & ceiling clamp", JobBudgetTests.TestSpinTicksForBudget);
+        Run("JobBudgetMath spin decision never extends EFT's loop and only applies when active", JobBudgetTests.TestSpinDecision);
+#if HAS_MONOMOD
+        Run("JobBudgetIlPatcher replaces only the single HasLoopTicks call & matches live game IL", JobBudgetTests.TestJobBudgetIlManipulator);
+#endif
         Run("AudioLoadingMath batch size sentinel, clamp & map-loading gate", BotAndAudioTests.TestAudioBatchSizeMapping);
+        Run("ClipLayoutCheck trusts the native clip layout only after varied agreeing samples", BotAndAudioTests.TestClipLayoutCheck);
         Run("BotSpawnPolicy profile delay constant & missing debug file cache", BotAndAudioTests.TestBotSpawnWaitDecisions);
 #if HAS_MONOMOD
         Run("BotAudioIlPatcher manipulators fail closed on foreign shapes & match live game IL", BotAndAudioTests.TestBotAudioIlManipulators);
 #endif
         Run("MipFixes camera, GPU-driven & decal biases keep the texture quality term in every mode", MipFixesTests.TestStreamingBiasKeepsQualityTerm);
-        Run("MipFixes decal resync expires after the cap and recopies only improved slices", MipFixesTests.TestDecalResyncExpiryRules);
+        Run("MipFixes GPU-driven floor never clears because of the mipmap limit", MipFixesTests.TestGpuDrivenFloorIgnoresMipmapLimitForClearing);
+        Run("MipFixes decal resync expiry, copy compatibility & quad tree clamp", MipFixesTests.TestDecalResyncExpiryAndCopyRules);
         Run("MipFixes pin target follows active mipmap limit", MipFixesTests.TestPinTargetFollowsActiveMipmapLimit);
         Run("MipFixes residency & request re-assert rules", MipFixesTests.TestResidencyAndReassertRules);
         Run("MipFixes decal slice copy branches", MipFixesTests.TestDecalSliceCopyBranches);
-        Run("MipFixes icon capture flag is only released when no other render can own it", MipFixesTests.TestIconCaptureFlagReleaseOwnership);
+        Run("MipFixes icon zero-mip report follows the mipmap limit", MipFixesTests.TestIconZeroMipReportFollowsMipmapLimit);
+        Run("MipFixes icon capture owner fault releases the flag once and waiters proceed", MipFixesTests.TestIconCaptureOwnerFaultReleasesFlagForWaiters);
+        Run("MipFixes non-owner icon render fault never clears the owner's flag", MipFixesTests.TestIconCaptureNonOwnerFaultNeverClearsOwnersFlag);
+        Run("MipFixes icon capture wait loop does not allocate per scheduler pass", MipFixesTests.TestIconCaptureWaitLoopDoesNotAllocatePerPass);
+#if HAS_MONOMOD
+        Run("MipFixes FillIconWithNewSpriteAsync sprite factory anchor matches live game IL", MipFixesTests.TestFillFactoryAnchorMatchesLiveGameIl);
+#endif
         Run("Loading frame limit sentinels (0 vanilla, 1-59 -> 60, clamp 360) & priority/frame-cap wants", LoadingTests.TestFrameLimitSentinels);
         Run("Loading lease restores only an unchanged applied value (external change wins)", LoadingTests.TestLeaseRestoresOnlyUnchangedValue);
         Run("Loading lease is level-triggered (live retarget, live off/on, foreign write)", LoadingTests.TestLeaseIsLevelTriggered);
@@ -148,8 +157,15 @@ internal static class Program
         Run("Bounded scenes cancel drains in-flight loads without admitting more", LoadingTests.TestBoundedScheduleCancelDrainsInFlight);
         Run("Bounded scenes launch/scene faults drain then surface", LoadingTests.TestBoundedScheduleScopeEndAndFaults);
         Run("Bounded scenes scope ending mid-preset finishes the remaining scenes sequentially; token cancel still stops", LoadingTests.TestBoundedScheduleScopeEndFinishesVanillaWay);
+        Run("Loading lease release writes only when there is something to restore", LoadingTests.TestLeaseReleaseWritesOnlyWhenThereIsSomethingToRestore);
+        Run("Parallel preset commitments cover children of committed presets only", LoadingTests.TestParallelCommitTrackerCoversChildrenOnly);
+        Run("LoadingScope attempt lifecycle, scope cap & timeout clock", LoadingTests.TestLoadingScopeLifecycleAndTimeout);
+        Run("LoadingScope terminal events (failed root, supersede, stale completions, metrics, EndCurrent)", LoadingTests.TestLoadingScopeTerminalEvents);
+        Run("LoadingScope drains worker-queued work before opening attempts and scopes", LoadingTests.TestLoadingScopeKeepsWorkerOrder);
 #if HAS_MONOMOD
         Run("SceneProbeIlPatcher single call site rewrite preserves async catch-leave", LoadingTests.TestSceneProbeIlRewrite);
+        Run("SceneProbeIlPatcher rejects incompatible replacement signatures before touching IL", LoadingTests.TestSceneProbeIlRejectsIncompatibleReplacements);
+        Run("SceneProbeIlPatcher rewrite matches the live scene coroutine IL", LoadingTests.TestSceneProbeIlLiveGame);
 #endif
         Run("StreamableBundles LZ4 block decoder known vectors", StreamableBundleTests.TestLz4DecoderKnownVectors);
         Run("StreamableBundles LZ4 block decoder rejects malformed blocks", StreamableBundleTests.TestLz4DecoderRejectsMalformedBlocks);
@@ -157,10 +173,16 @@ internal static class Program
         Run("StreamableBundles reader eligibility rules", StreamableBundleTests.TestBundleReaderEligibilityRules);
         Run("StreamableBundles reader block info layouts (raw/LZ4, info at start/end)", StreamableBundleTests.TestBundleReaderBlockInfoLayouts);
         Run("StreamableBundles reader yields nothing or throws for what it cannot read", StreamableBundleTests.TestBundleReaderRejectsWhatItCannotRead);
+        Run("StreamableBundles reader stored type trees & script-backed types", StreamableBundleTests.TestBundleReaderStoredTypeTreesAndScriptTypes);
         Run("StreamableBundles flag stream only turns 0 into 1 across seek/read boundaries", StreamableBundleTests.TestFlagPatchStreamOnlyTurnsZeroIntoOne);
+        Run("StreamableBundles flag stream seeks the inner stream only when needed", StreamableBundleTests.TestFlagPatchStreamSeeksInnerStreamOnlyWhenNeeded);
         Run("StreamableBundles index line round trip & malformed lines", StreamableBundleTests.TestIndexLineRoundTripAndMalformedLines);
         Run("StreamableBundles index scope, staleness & atomic persistence", StreamableBundleTests.TestIndexScopeStalenessAndPersistence);
         Run("StreamableBundles index scan rules (rescan only stale, failures, cancellation)", StreamableBundleTests.TestIndexScanRules);
+        Run("StreamableBundles index key & lookup reject unusable paths", StreamableBundleTests.TestIndexKeyAndLookupRejectUnusablePaths);
+        Run("StreamableBundles index scan tolerates vanished files", StreamableBundleTests.TestIndexScanToleratesVanishedFiles);
+        Run("StreamableBundles index synchronize never replaces a valid cache with less", StreamableBundleTests.TestIndexSynchronizeNeverReplacesAValidCacheWithLess);
+        Run("StreamableBundles index save leaves no temporary file", StreamableBundleTests.TestIndexSaveLeavesNoTemporaryFile);
         Run("StreamableBundles live item bundles report only zero flag bytes", StreamableBundleTests.TestLiveItemBundlesReportOnlyZeroFlagBytes);
         Run("BepInEx config section & key character validation", TestBepInExConfigKeys);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
@@ -2331,6 +2353,16 @@ internal static class Program
         CheckM(asmCSharp, "ItemIconCreator", "RenderModel", 2, new[] { "item", "spriteFactory" });
         CheckF(asmCSharp, "IconCreatorBase`2", "_memoryCacheIndex");
         CheckF(asmCSharp, "IconCreatorBase`2", "_isIconCreating");
+        CheckF(asmCSharp, "IconCreatorBase`2", "_queueCount");
+        CheckF(asmCSharp, "IconCreatorBase`2", "_fileCacheIndex");
+        CheckF(asmCSharp, "IconCreatorBase`2", "_indexPath");
+        CheckM(asmCSharp, "IconCreatorBase`2", "CheckCacheFolder", 0);
+        CheckM(asmCSharp, "JsonExtensions", "ToJson", 2);
+        CheckM(asmCSharp, "IconCreatorBase`2", "PrepareCameraAsync", 0);
+        CheckM(asmCSharp, "IconCreatorBase`2", "CaptureSpriteOfModel", 3, new[] { "model", "size", "previewPivot" });
+        CheckM(asmCSharp, "IconCreatorBase`2+CG_MoveNext", "method_0", 2, new[] { "model", "pivot" });
+        CheckF(asmCSharp, "IconCreatorBase`2+CG_MoveNext", "size");
+        CheckF(asmCSharp, "EFT.SDModeController", "_lastMasterTextureLimit");
         CheckM(asmCSharp, "IconsHash", "GetItemHash", 1, new[] { "item" });
         CheckM(asmCSharp, "ItemIcon", "get_Sprite", 0);
         CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsGroup", "TextureQualityToMipBias", 1, new[] { "quality" });
@@ -2475,8 +2507,9 @@ internal static class Program
         CheckM(asmCSharp, "WeaponSoundPlayer", "Init", 1);
         CheckF(asmCSharp, "WeaponSoundPlayer", "_aimingSoundsBank");
         CheckF(asmCSharp, "WeaponSoundPlayer", "_verticalMountSounds");
-        CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "get_FrameTicks", 0);
-        CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "set_FrameTicks", 1);
+        CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "ExecuteContinuations", 0);
+        CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "get_HasLoopTicks", 0);
+        CheckF(asmCSharp, "Diz.Jobs.JobScheduler", "_loop");
         CheckM(unityAudio, "UnityEngine.AudioSource", "Play", 1);
         CheckM(unityAudio, "UnityEngine.AudioSource", "PlayHelper", 2, new[] { "source", null! });
         CheckM(unityAudio, "UnityEngine.AudioSource", "PlayOneShotHelper", 3, new[] { "source", "clip", null! });
@@ -2720,8 +2753,8 @@ internal static class Program
         MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, float.NaN, 60f, 180f, 11, false, out bool gcNan);
         Assert(gcNan, "NaN distance clears request");
 
-        // M2 regression: Unity clamps minimumMipmapLevel to maxLevelReduction - activeMipmapLimit;
-        // targets >= effectiveMaxReduction cannot sharpen beyond default floor and must clear instead of looping.
+        // M2 regression: targets at or beyond maxLevelReduction cannot sharpen beyond Unity's default floor and must
+        // clear instead of looping. The mipmap limit never makes a request futile; it only raises the mip to the limit.
         int gmClampOk = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 0, out bool gcClampOk);
         Assert(!gcClampOk && gmClampOk == 0, $"High near with maxRed=2 -> mip 0 (got {gmClampOk})");
         MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 90f, 60f, 180f, 11, true, maxLevelReduction: 2, activeMipmapLimit: 0, out bool gcClampAtFloor);
@@ -2729,11 +2762,11 @@ internal static class Program
         MipStreamingMath.ComputeGpuDrivenTargetMip(2, true, 90f, 60f, 180f, 11, true, maxLevelReduction: 2, activeMipmapLimit: 0, out bool gcClampOverFloor);
         Assert(gcClampOverFloor, "High+SDMode mid + lowHeadroom (mip=3 >= maxRed=2) must clear");
         int gmLimit0 = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 1, out bool gcLimit0);
-        Assert(!gcLimit0 && gmLimit0 == 0, $"activeMipmapLimit=1 with maxRed=2 (eff=1): mip 0 stays active (got {gmLimit0})");
-        MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 90f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 1, out bool gcLimit1);
-        Assert(gcLimit1, "activeMipmapLimit=1 with maxRed=2 (eff=1): mip 1 clears");
-        MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 2, out bool gcLimitZero);
-        Assert(gcLimitZero, "activeMipmapLimit==maxRed (eff=0): mip 0 clears");
+        Assert(!gcLimit0 && gmLimit0 == 1, $"activeMipmapLimit=1 raises mip 0 to the limit without clearing (got {gmLimit0})");
+        int gmLimit1 = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 90f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 1, out bool gcLimit1);
+        Assert(!gcLimit1 && gmLimit1 == 1, $"activeMipmapLimit=1 with maxRed=2: mip 1 < maxRed stays (got {gmLimit1})");
+        int gmLimitMax = MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: 2, activeMipmapLimit: 2, out bool gcLimitMax);
+        Assert(!gcLimitMax && gmLimitMax == 2, $"activeMipmapLimit==maxRed raises mip 0 to the limit without clearing (got {gmLimitMax})");
         MipStreamingMath.ComputeGpuDrivenTargetMip(2, false, 10f, 60f, 180f, 11, false, maxLevelReduction: int.MinValue, activeMipmapLimit: 2, out bool gcUnderflow);
         Assert(gcUnderflow, "defensive int.MinValue maxLevelReduction clears without underflow");
 

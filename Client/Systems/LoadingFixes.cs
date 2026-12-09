@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using Comfort.Common;
 using EFT;
 using EFT.Utilities;
 using EngineFixes.Config;
@@ -26,7 +27,7 @@ namespace EngineFixes.Systems;
 /// </summary>
 internal static class LoadingFixes
 {
-    private static LoadingScope.Attempt? _lootLoggedAttempt;
+    private static LoadingAttempt? _lootLoggedAttempt;
 
     private static ManualLogSource? _log;
     private static bool _initialized;
@@ -110,6 +111,10 @@ internal static class LoadingFixes
 
     private static void Reconcile(bool forceOff)
     {
+        // The loot detection log is once per attempt; do not keep a closed attempt alive until the next raid.
+        if (LoadingScope.Current == null)
+            _lootLoggedAttempt = null;
+
         ReconcilePriority(forceOff);
         ReconcileFrameCap(forceOff);
     }
@@ -192,6 +197,9 @@ internal static class LoadingFixes
         MethodInfo? reconnect;
         MethodInfo? map;
         MethodInfo? gameStarted;
+        MethodInfo? gamePrepare;
+        MethodInfo? networkCreate;
+        MethodInfo? comeback;
         try
         {
             Type app = typeof(TarkovApplication);
@@ -200,6 +208,9 @@ internal static class LoadingFixes
             reconnect = FindTask(app, "GameReconnect", "String", "Boolean", "Profile", "Boolean", "Boolean");
             map = FindTask(app, "LoadMapAndData", "ScenePresetLoadConfig", "CancellationToken", "Boolean", "Boolean");
             gameStarted = AccessTools.DeclaredMethod(typeof(ClientMetricsEvents), "SetGameStarted", Type.EmptyTypes);
+            gamePrepare = FindTask(app, "GamePrepare", "Boolean");
+            networkCreate = FindTask(app, "NetworkGameCreateJob", "String", "Profile", "ClientGameWorld", "ClientMetricsEvents");
+            comeback = FindTask(app, "ComebackToMainMenu");
         }
         catch (Exception ex)
         {
@@ -209,11 +220,13 @@ internal static class LoadingFixes
 
         ConstructorInfo? ctor = AccessTools.GetDeclaredConstructors(typeof(ClientMetricsEvents))
             .SingleOrDefault(c => !c.IsStatic);
-        if (local == null || network == null || reconnect == null || map == null || ctor == null || gameStarted == null)
+        if (local == null || network == null || reconnect == null || map == null || ctor == null || gameStarted == null
+            || gamePrepare == null || networkCreate == null || comeback == null)
         {
             MarkScopeUnavailable(
-                $"TarkovApplication matching/map entry points or ClientMetricsEvents not found (local={local != null}, network={network != null}, "
-                + $"reconnect={reconnect != null}, map={map != null}, metrics={ctor != null && gameStarted != null})");
+                $"TarkovApplication matching/map/end entry points or ClientMetricsEvents not found (local={local != null}, network={network != null}, "
+                + $"reconnect={reconnect != null}, map={map != null}, metrics={ctor != null && gameStarted != null}, "
+                + $"prepare={gamePrepare != null}, networkCreate={networkCreate != null}, comeback={comeback != null})");
             return;
         }
 
@@ -240,6 +253,9 @@ internal static class LoadingFixes
                 finalizer: Hook(nameof(MapFinalizer), last));
             harmony.Patch(ctor, postfix: Hook(nameof(MetricsCreatedPostfix), last));
             harmony.Patch(gameStarted, postfix: Hook(nameof(GameStartedPostfix), last));
+            harmony.Patch(gamePrepare, postfix: Hook(nameof(GamePreparePostfix), last));
+            harmony.Patch(networkCreate, postfix: Hook(nameof(NetworkCreatePostfix), last));
+            harmony.Patch(comeback, prefix: Hook(nameof(ComebackPrefix), first));
 
             if (loot != null && spawnLootStateMachine != null)
             {
@@ -266,11 +282,19 @@ internal static class LoadingFixes
         _hooksLive = true;
     }
 
+    /// <summary>
+    /// The loading scope hooks are unusable: every setting that only acts inside a loading scope is unavailable.
+    /// <see cref="Settings.RemoveBotSpawnWaits"/> stays available because its DebugBotData.txt cache does not need the scope.
+    /// </summary>
     private static void MarkScopeUnavailable(string detail)
     {
         string reason = $"disabled: {detail}";
         RuntimeGate.MarkUnavailable(Settings.LoadingPriority, reason);
         RuntimeGate.MarkUnavailable(Settings.LoadingFrameLimit, reason);
+        RuntimeGate.MarkUnavailable(Settings.ExtraSceneLoadsInFlight, reason);
+        RuntimeGate.MarkUnavailable(Settings.ParallelSceneLoading, reason);
+        RuntimeGate.MarkUnavailable(Settings.SkipRedundantLoadingWork, reason);
+        RuntimeGate.MarkUnavailable(Settings.AudioLoadingBatchSize, reason);
     }
 
     private static HarmonyMethod Hook(string name, int priority)
@@ -315,7 +339,7 @@ internal static class LoadingFixes
     // Root, map and metrics hooks
     // -------------------------------------------------------------------------
 
-    private static void RootPrefix(bool __runOriginal, out LoadingScope.Attempt? __state)
+    private static void RootPrefix(bool __runOriginal, out LoadingAttempt? __state)
     {
         __state = null;
         if (!__runOriginal || !_hooksLive)
@@ -331,7 +355,7 @@ internal static class LoadingFixes
         }
     }
 
-    private static void RootPostfix(bool __runOriginal, Task? __result, LoadingScope.Attempt? __state)
+    private static void RootPostfix(bool __runOriginal, Task? __result, LoadingAttempt? __state)
     {
         if (__state == null)
             return;
@@ -350,10 +374,13 @@ internal static class LoadingFixes
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(RootPostfix));
+
+            // Without the completion continuation nothing would ever end this attempt.
+            LoadingScope.RootFinished(__state, failed: true);
         }
     }
 
-    private static Exception? RootFinalizer(Exception? __exception, LoadingScope.Attempt? __state)
+    private static Exception? RootFinalizer(Exception? __exception, LoadingAttempt? __state)
     {
         if (__exception != null && __state != null)
             LoadingScope.RootFinished(__state, failed: true);
@@ -361,9 +388,9 @@ internal static class LoadingFixes
     }
 
     private static void OnRootCompleted(Task task, object? state)
-        => LoadingScope.RootFinished((LoadingScope.Attempt)state!, task.IsCanceled || task.IsFaulted);
+        => LoadingScope.RootFinished((LoadingAttempt)state!, task.IsCanceled || task.IsFaulted);
 
-    private static void MapPrefix(bool __runOriginal, out LoadingScope.Lease? __state)
+    private static void MapPrefix(bool __runOriginal, out LoadingLease? __state)
     {
         __state = null;
         if (!__runOriginal || !_hooksLive)
@@ -379,10 +406,10 @@ internal static class LoadingFixes
         }
     }
 
-    private static void MapPostfix(bool __runOriginal, Task? __result, LoadingScope.Lease? __state)
-        => LeavePostfix(__runOriginal, __result, __state, nameof(MapPostfix));
+    private static void MapPostfix(bool __runOriginal, Task? __result, LoadingLease? __state)
+        => LeavePostfix(__runOriginal, __result, __state, Settings.EnableLoadingAndSpawnOpt, nameof(MapPostfix));
 
-    private static Exception? MapFinalizer(Exception? __exception, LoadingScope.Lease? __state)
+    private static Exception? MapFinalizer(Exception? __exception, LoadingLease? __state)
     {
         if (__exception != null)
             LoadingScope.Leave(__state);
@@ -419,7 +446,7 @@ internal static class LoadingFixes
         }
     }
 
-    private static void LeavePostfix(bool __runOriginal, Task? result, LoadingScope.Lease? state, string handler)
+    private static void LeavePostfix(bool __runOriginal, Task? result, LoadingLease? state, ConfigEntryBase feature, string handler)
     {
         if (state == null)
             return;
@@ -437,21 +464,85 @@ internal static class LoadingFixes
         }
         catch (Exception ex)
         {
-            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, handler);
+            RuntimeGate.Fail(feature, ex, handler);
+
+            // Without the completion continuation nothing would ever close this scope; a leaked map scope also disables the timeout.
+            LoadingScope.Leave(state);
         }
     }
 
     private static void OnLeaseCompleted(Task task, object? state)
-        => LoadingScope.Leave((LoadingScope.Lease)state!);
+        => LoadingScope.Leave((LoadingLease)state!);
+
+    private static void GamePreparePostfix(bool __runOriginal, Task? __result)
+    {
+        if (!__runOriginal || __result == null || !_hooksLive || !LoadingScope.IsLoading)
+            return;
+
+        try
+        {
+            // A failed preparation returns a failed result without throwing, so the root task ends normally and no
+            // game ever starts; the attempt must end here rather than after the safety timeout.
+            __result.ContinueWith(OnPrepareCompleted, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(GamePreparePostfix));
+        }
+    }
+
+    private static void OnPrepareCompleted(Task task)
+    {
+        if (task.Status != TaskStatus.RanToCompletion || (task is Task<IResult> typed && !typed.Result.Succeed))
+            LoadingScope.EndCurrent();
+    }
+
+    private static void NetworkCreatePostfix(bool __runOriginal, Task? __result)
+    {
+        if (!__runOriginal || __result == null || !_hooksLive || !LoadingScope.IsLoading)
+            return;
+
+        try
+        {
+            // NetworkGameCreate catches this job's failure and shows an error screen, so the root task still ends normally.
+            __result.ContinueWith(OnNetworkCreateCompleted, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(NetworkCreatePostfix));
+        }
+    }
+
+    private static void OnNetworkCreateCompleted(Task task)
+    {
+        if (task.Status != TaskStatus.RanToCompletion)
+            LoadingScope.EndCurrent();
+    }
+
+    /// <summary>Returning to the main menu means no raid is loading any more, whichever path led there.</summary>
+    private static void ComebackPrefix(bool __runOriginal)
+    {
+        if (!__runOriginal || !_hooksLive)
+            return;
+
+        try
+        {
+            LoadingScope.EndCurrent();
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(ComebackPrefix));
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Loot bundle hooks
     // -------------------------------------------------------------------------
 
-    private static void LootPrefix(bool __runOriginal, out LoadingScope.Lease? __state)
+    private static void LootPrefix(bool __runOriginal, out LoadingLease? __state)
     {
         __state = null;
-        if (!__runOriginal || !_hooksLive || !LoadingScope.IsLoading)
+        if (!__runOriginal || !_hooksLive || !LoadingScope.IsLoading || !RuntimeGate.IsMainThread)
             return;
 
         try
@@ -465,10 +556,10 @@ internal static class LoadingFixes
         }
     }
 
-    private static void LootPostfix(bool __runOriginal, Task? __result, LoadingScope.Lease? __state)
-        => LeavePostfix(__runOriginal, __result, __state, nameof(LootPostfix));
+    private static void LootPostfix(bool __runOriginal, Task? __result, LoadingLease? __state)
+        => LeavePostfix(__runOriginal, __result, __state, Settings.LoadingPriority, nameof(LootPostfix));
 
-    private static Exception? LootFinalizer(Exception? __exception, LoadingScope.Lease? __state)
+    private static Exception? LootFinalizer(Exception? __exception, LoadingLease? __state)
     {
         if (__exception != null)
             LoadingScope.Leave(__state);
@@ -503,7 +594,7 @@ internal static class LoadingFixes
     /// <summary>One line per loading attempt, so loot detection can be confirmed in game.</summary>
     private static void LogLootMatch(int frameIndex, int frameCount)
     {
-        LoadingScope.Attempt? attempt = LoadingScope.Current;
+        LoadingAttempt? attempt = LoadingScope.Current;
         if (attempt == null || ReferenceEquals(attempt, _lootLoggedAttempt))
             return;
 
