@@ -45,6 +45,7 @@ internal static class SceneLoadOpt
     private static PropertyInfo? _manifestProperty;
     private static FieldInfo? _manifestDetails;
     private static FieldInfo? _registeredBundles;
+    private static FieldInfo? _probeSceneField;
     private static int _probeErrorLogged;
 
     public static void Init(Harmony harmony, ManualLogSource log)
@@ -343,12 +344,16 @@ internal static class SceneLoadOpt
             MethodInfo? moveNext = coroutine?.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType
                 .GetMethod("MoveNext", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
+            FieldInfo? sceneField = moveNext?.DeclaringType?.GetField("sceneName", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
             if (_manifestDetails == null || !typeof(IDictionary).IsAssignableFrom(_manifestDetails.FieldType)
-                || native == null || moveNext == null)
+                || native == null || moveNext == null || sceneField == null)
             {
                 _log?.LogWarning("[SceneLoadOpt] Built-in scene probe skip disabled: scene bundle request or scene coroutine not found.");
                 return;
             }
+
+            _probeSceneField = sceneField;
 
             _expectedDirectory = Path.GetFullPath(Path.Combine(Application.streamingAssetsPath, "Windows")).TrimEnd('/', '\\');
 
@@ -368,7 +373,7 @@ internal static class SceneLoadOpt
         MethodInfo native = AccessTools.DeclaredMethod(
             typeof(BundlesManager), nameof(BundlesManager.LoadBundleAsync), new[] { typeof(string), typeof(bool) })!;
         MethodInfo replacement = AccessTools.Method(typeof(SceneLoadOpt), nameof(LoadBundleProbe));
-        int replaced = SceneProbeIlPatcher.ReplaceCallAppendingThisField(il, native, replacement, "sceneName");
+        int replaced = _probeSceneField == null ? 0 : SceneProbeIlPatcher.ReplaceCallAppendingThisField(il, native, replacement, _probeSceneField);
         if (replaced != 1)
             _log?.LogWarning("[SceneLoadOpt] Built-in scene probe skip disabled: scene coroutine call site not matched.");
     }

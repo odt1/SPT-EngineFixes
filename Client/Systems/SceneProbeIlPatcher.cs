@@ -16,34 +16,25 @@ internal static class SceneProbeIlPatcher
     /// <summary>
     /// Replaces every call to <paramref name="target"/> inside the state machine method with a static call to
     /// <paramref name="replacement"/>, which receives the original arguments plus one trailing argument read from
-    /// the state machine's own field <paramref name="extraFieldName"/>. Nothing is modified unless exactly one
-    /// call site matches and the field exists with the type of the replacement's last parameter.
+    /// the state machine's own field <paramref name="extraField"/>. Nothing is modified unless exactly one
+    /// call site matches and the field's type equals the replacement's last parameter type.
     /// </summary>
+    /// <remarks>
+    /// The field is passed as reflection metadata because under HarmonyX the <see cref="ILContext"/> method is a
+    /// DynamicMethodDefinition copy hosted in a synthetic <c>DMD&lt;...&gt;</c> type, so the state machine's fields
+    /// cannot be found through <c>il.Method.DeclaringType</c> at runtime.
+    /// </remarks>
     /// <returns>The number of call sites replaced (0 or 1).</returns>
     public static int ReplaceCallAppendingThisField(
         ILContext il,
         MethodBase target,
         MethodInfo replacement,
-        string extraFieldName)
+        FieldInfo extraField)
     {
-        TypeDefinition? owner = il.Method.DeclaringType;
-        FieldDefinition? extra = null;
-        if (owner != null)
-        {
-            foreach (FieldDefinition field in owner.Fields)
-            {
-                if (field.Name == extraFieldName)
-                {
-                    extra = field;
-                    break;
-                }
-            }
-        }
-
         ParameterInfo[] replacementParams = replacement.GetParameters();
-        if (extra == null
+        if (extraField.IsStatic
             || replacementParams.Length != target.GetParameters().Length + (target.IsStatic ? 1 : 2)
-            || !TypeNameMatches(extra.FieldType.FullName, replacementParams[replacementParams.Length - 1].ParameterType))
+            || extraField.FieldType != replacementParams[replacementParams.Length - 1].ParameterType)
         {
             return 0;
         }
@@ -66,7 +57,7 @@ internal static class SceneProbeIlPatcher
 
         int index = il.Instrs.IndexOf(call!);
         Instruction load = Instruction.Create(OpCodes.Ldarg_0);
-        Instruction loadField = Instruction.Create(OpCodes.Ldfld, extra);
+        Instruction loadField = Instruction.Create(OpCodes.Ldfld, il.Import(extraField));
         il.Instrs.Insert(index, load);
         il.Instrs.Insert(index + 1, loadField);
 

@@ -468,16 +468,27 @@ internal static class LoadingTests
         int before = single.Body.Instructions.Count;
         object?[][] shapeBefore = HandlerShape(single);
 
-        // A replacement whose last parameter does not match the field type, or a missing field, changes nothing.
-        Check(Rewrite(single, target, wrongType, "sceneName") == 0 && single.Body.Instructions.Count == before, "mismatched extra parameter type must not rewrite");
-        Check(Rewrite(single, target, replacement, "noSuchField") == 0 && single.Body.Instructions.Count == before, "missing state machine field must not rewrite");
+        FieldInfo sceneField = MachineOf(nameof(ProbeSingleCall)).GetField("sceneName", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        FieldInfo otherField = MachineOf(nameof(ProbeSingleCall)).GetField("<>1__state", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        Check(sceneField != null && otherField != null, "state machine fields resolved");
+
+        // A replacement whose last parameter does not match the field type changes nothing.
+        Check(Rewrite(single, target, wrongType, sceneField!) == 0 && single.Body.Instructions.Count == before, "mismatched extra parameter type must not rewrite");
+        Check(Rewrite(single, target, replacement, otherField!) == 0 && single.Body.Instructions.Count == before, "field of the wrong type must not rewrite");
 
         // Two matching call sites are ambiguous: fail closed.
         Cecil.MethodDefinition two = MoveNextOf(asm, nameof(ProbeTwoCalls));
         int twoBefore = two.Body.Instructions.Count;
-        Check(Rewrite(two, target, replacement, "sceneName") == 0 && two.Body.Instructions.Count == twoBefore, "ambiguous call sites must not rewrite");
+        FieldInfo twoField = MachineOf(nameof(ProbeTwoCalls)).GetField("sceneName", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        Check(Rewrite(two, target, replacement, twoField) == 0 && two.Body.Instructions.Count == twoBefore, "ambiguous call sites must not rewrite");
 
-        Check(Rewrite(single, target, replacement, "sceneName") == 1, "exactly one call site is rewritten");
+        // Runtime shape: HarmonyX hands the manipulator a DynamicMethodDefinition copy hosted in a synthetic DMD<...>
+        // type without the state machine's fields. Strip the field from the Cecil host type so the rewrite below
+        // proves it never depends on il.Method.DeclaringType.
+        Cecil.TypeDefinition host = single.DeclaringType;
+        host.Fields.Remove(host.Fields.Single(f => f.Name == "sceneName"));
+
+        Check(Rewrite(single, target, replacement, sceneField!) == 1, "exactly one call site is rewritten");
         Check(single.Body.Instructions.Count == before + 2, "two instructions (ldarg.0, ldfld) are inserted");
 
         Instruction? call = single.Body.Instructions.SingleOrDefault(i => i.Operand is Cecil.MethodReference mr && mr.Name == nameof(ProbeReplacement));
@@ -505,12 +516,18 @@ internal static class LoadingTests
         }).ToArray();
     }
 
-    private static int Rewrite(Cecil.MethodDefinition method, MethodInfo target, MethodInfo replacement, string field)
+    private static int Rewrite(Cecil.MethodDefinition method, MethodInfo target, MethodInfo replacement, FieldInfo field)
     {
         int replaced = 0;
         using var context = new ILContext(method);
         context.Invoke(il => replaced = SceneProbeIlPatcher.ReplaceCallAppendingThisField(il, target, replacement, field));
         return replaced;
+    }
+
+    private static Type MachineOf(string asyncMethodName)
+    {
+        MethodInfo method = typeof(LoadingTests).GetMethod(asyncMethodName, BindingFlags.Static | BindingFlags.NonPublic)!;
+        return method.GetCustomAttribute<AsyncStateMachineAttribute>()!.StateMachineType;
     }
 
     private static Cecil.MethodDefinition MoveNextOf(Cecil.AssemblyDefinition asm, string asyncMethodName)
