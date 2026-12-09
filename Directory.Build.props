@@ -15,7 +15,7 @@
     <ModName>EngineFixes</ModName>
     <ModAuthor>ODT</ModAuthor>
     <ModGuid>com.odt.enginefixes</ModGuid>
-    <Version>0.26.1</Version>
+    <Version>0.30.0</Version>
     <ModLicense>MIT</ModLicense>
   </PropertyGroup>
 
