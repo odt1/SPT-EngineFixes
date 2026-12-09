@@ -434,7 +434,10 @@ public sealed class Plugin : BaseUnityPlugin
         }
         RaidFixes.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
+        {
             MipStreamingFix.OnRaidStart();
+            StreamableBundles.OnRaidStart();
+        }
         PhysicsFixes.OnRaidStart();
         VaultingPerfOpt.OnRaidStart();
         CombatPhysicsOpt.OnRaidStart();

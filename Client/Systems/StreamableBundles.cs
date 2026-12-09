@@ -148,17 +148,22 @@ internal static class StreamableBundles
     }
 
     /// <summary>
-    /// With detailed patch logging, writes one line per raid with how many bundles and textures were loaded patched
-    /// since the previous summary (menu, hideout and raid loads included) and for the whole session.
+    /// With detailed patch logging, reports how many bundles and textures were loaded patched since the previous
+    /// report (menu, hideout and raid loading included) and for the whole session.
     /// </summary>
-    public static void OnRaidEnd()
+    public static void OnRaidStart() => ReportCounts("raid start");
+
+    /// <inheritdoc cref="OnRaidStart"/>
+    public static void OnRaidEnd() => ReportCounts("raid end");
+
+    private static void ReportCounts(string when)
     {
         if (!_armed)
             return;
 
         int bundles = Interlocked.Exchange(ref _bundlesSinceReport, 0);
         int textures = Interlocked.Exchange(ref _texturesSinceReport, 0);
-        LogDetailed($"loaded {bundles} bundles with {textures} textures marked streamable since the previous summary "
+        LogDetailed($"{when}: loaded {bundles} bundles with {textures} textures marked streamable since the previous report "
             + $"({Volatile.Read(ref _bundlesTotal)} bundles, {Volatile.Read(ref _texturesTotal)} textures this session).");
     }
 
