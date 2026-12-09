@@ -2348,6 +2348,15 @@ internal static class Program
         CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "get_IsDisposed", 0);
         CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "get_ParentObject", 0);
         CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "QuickDispose", 0);
+        CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "ReturnToPool", 0);
+        CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "ClearChildren", 3);
+        CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "DisposeContainerCollectionView", 0);
+        CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "get_IsStub", 0);
+        CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "_assetsPoolParent");
+        CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "_isDestroyedByAssetPool");
+        CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "Components");
+        CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "RegisteredComponentsToClean");
+        CheckF(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "RegisteredCollidersToDisable");
 
         // FrameAllocOpt
         CheckM(sysDll, "Mono.Net.Security.BufferOffsetSize2", "Reset", 0);
@@ -3138,6 +3147,18 @@ internal static class Program
             "null ParentObject falls back to QuickDispose (prevents DestroyImmediate(ParentObject.gameObject) NRE)");
         Assert(AssetPoolPolicy.ChoosePoolDisposeMode(true, false, false, true) == PoolDisposeMode.FullDispose,
             "valid pool with ParentObject uses FullDispose");
+
+        // 5. ReturnToPool after parent pool disposal (prevents error spam and orphaned GameObject leaks)
+        Assert(AssetPoolPolicy.ClassifyReturnToPool(isStub: true, hasPoolParent: true, isPoolDisposed: true, isAlreadyDestroyed: false) == ReturnToPoolAction.RunVanilla,
+            "stub objects always fall through to vanilla");
+        Assert(AssetPoolPolicy.ClassifyReturnToPool(isStub: false, hasPoolParent: false, isPoolDisposed: false, isAlreadyDestroyed: false) == ReturnToPoolAction.RunVanilla,
+            "null pool parent falls through to vanilla null-destroy path");
+        Assert(AssetPoolPolicy.ClassifyReturnToPool(isStub: false, hasPoolParent: true, isPoolDisposed: false, isAlreadyDestroyed: false) == ReturnToPoolAction.RunVanilla,
+            "live parent pool runs vanilla ReturnToPool");
+        Assert(AssetPoolPolicy.ClassifyReturnToPool(isStub: false, hasPoolParent: true, isPoolDisposed: true, isAlreadyDestroyed: true) == ReturnToPoolAction.SkipAlreadyDestroying,
+            "duplicate same-frame return on already-destroying orphan is skipped cleanly");
+        Assert(AssetPoolPolicy.ClassifyReturnToPool(isStub: false, hasPoolParent: true, isPoolDisposed: true, isAlreadyDestroyed: false) == ReturnToPoolAction.CleanupAndDestroy,
+            "non-stub object returning to disposed pool cleans up and destroys safely");
     }
 
     private static float SampleVanillaIncreaseBudget() => 1024f;

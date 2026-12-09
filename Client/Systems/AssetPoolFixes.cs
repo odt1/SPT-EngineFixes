@@ -45,6 +45,7 @@ internal static class AssetPoolFixes
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static int _releasedDuplicateTokens;
+    private static int _destroyedOrphanedPoolObjects;
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -53,6 +54,7 @@ internal static class AssetPoolFixes
         _initialized = true;
         _log = log;
         _releasedDuplicateTokens = 0;
+        _destroyedOrphanedPoolObjects = 0;
 
         InstallPatches(harmony);
 
@@ -82,6 +84,7 @@ internal static class AssetPoolFixes
         ScratchUnloadActions.Clear();
         ScratchRemoveKeys.Clear();
         _releasedDuplicateTokens = 0;
+        _destroyedOrphanedPoolObjects = 0;
         _log = null;
         _initialized = false;
     }
@@ -142,6 +145,22 @@ internal static class AssetPoolFixes
                     nameof(ObjectsFactory.Pools.UnloadUselessPools),
                     new[] { typeof(int), typeof(int) }),
                 nameof(UnloadUselessPoolsPrefix));
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FlushItemPoolsOnRaidExit, ex, nameof(InstallPatches));
+        }
+
+        try
+        {
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(
+                    typeof(AssetPoolObject),
+                    nameof(AssetPoolObject.ReturnToPool),
+                    Type.EmptyTypes),
+                nameof(AssetPoolObjectReturnToPoolPrefix),
+                Priority.Low);
         }
         catch (Exception ex)
         {
@@ -492,6 +511,97 @@ internal static class AssetPoolFixes
         }
     }
 
+    private static bool AssetPoolObjectReturnToPoolPrefix(
+        AssetPoolObject __instance,
+        bool __runOriginal)
+    {
+        if (!__runOriginal)
+            return false;
+
+        if (__instance == null)
+            return true;
+
+        bool flushAll = RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FlushItemPoolsOnRaidExit);
+        bool fixLeaks = RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FixAssetPoolLeaks);
+        if (!flushAll && !fixLeaks)
+            return true;
+
+        try
+        {
+            IAssetPool? parent = __instance._assetsPoolParent;
+            ReturnToPoolAction action = AssetPoolPolicy.ClassifyReturnToPool(
+                isStub: __instance.IsStub,
+                hasPoolParent: parent != null,
+                isPoolDisposed: parent != null && parent.IsDisposed,
+                isAlreadyDestroyed: __instance._isDestroyedByAssetPool);
+
+            if (action == ReturnToPoolAction.RunVanilla)
+                return true;
+
+            if (action == ReturnToPoolAction.SkipAlreadyDestroying)
+                return false;
+
+            // Mark before recursing into children to break cycles and guard against duplicate same-frame calls.
+            __instance._isDestroyedByAssetPool = true;
+
+            UnityEngine.GameObject? go = __instance.gameObject;
+            if (go != null)
+            {
+                // Rescue nested child pool objects whose own pools are still alive, and clean up disposed/stub
+                // children without DestroyImmediate (safe during UnloadRaidScenes / OnDestroy and subclass overrides).
+                AssetPoolObject.ClearChildren(go, __instance, immediate: false);
+            }
+
+            List<IPoolComponent>? components = __instance.Components;
+            if (components != null)
+            {
+                for (int i = 0; i < components.Count; i++)
+                {
+                    IPoolComponent? comp = components[i];
+                    if (comp == null || (comp is UnityEngine.Object unityObj && unityObj == null))
+                        continue;
+
+                    try
+                    {
+                        comp.OnReturnToPool(__instance);
+                        comp.enabled = false;
+                    }
+                    catch
+                    {
+                        // Teardown isolation: one broken pool component must not leak ContainerCollectionView or GameObject.
+                    }
+                }
+            }
+
+            __instance.RegisteredComponentsToClean?.Clear();
+            __instance.RegisteredCollidersToDisable?.Clear();
+            __instance.DisposeContainerCollectionView();
+
+            if (go != null)
+            {
+                go.SetActive(false);
+                UnityEngine.Object.Destroy(go);
+            }
+
+            int count = Interlocked.Increment(ref _destroyedOrphanedPoolObjects);
+            if (Settings.DetailedPatchLogging.Value && (count == 1 || (count & 63) == 0))
+            {
+                _log?.LogInfo(
+                    $"[AssetPoolFixes] ReturnToPool: cleanly destroyed orphaned object '{__instance.Name}' after pool disposal (total={count}).");
+            }
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(
+                flushAll ? Settings.FlushItemPoolsOnRaidExit : Settings.FixAssetPoolLeaks,
+                ex,
+                nameof(AssetPoolObjectReturnToPoolPrefix));
+            return true;
+        }
+    }
+
     private static bool SafeRemovePool(ObjectsFactory.Pools pools, ResourceKey key, bool quickDispose)
     {
         Dictionary<ResourceKey, ObjectsFactory.Pools.AssetPoolData> dict = pools.PoolsDictionary;
@@ -639,11 +749,12 @@ internal static class AssetPoolFixes
         }
     }
 
-    private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName)
+    private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName, int priority = Priority.Normal)
     {
         if (target == null)
             throw new MissingMethodException($"Target method missing for {prefixName}");
-        harmony.Patch(target, prefix: new HarmonyMethod(typeof(AssetPoolFixes), prefixName));
+        var hm = new HarmonyMethod(typeof(AssetPoolFixes), prefixName) { priority = priority };
+        harmony.Patch(target, prefix: hm);
     }
 
     private static void PatchPostfix(Harmony harmony, MethodBase? target, string postfixName)

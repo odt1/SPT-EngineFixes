@@ -25,6 +25,13 @@ internal enum PoolDisposeMode
     FullDispose = 2,
 }
 
+internal enum ReturnToPoolAction
+{
+    RunVanilla = 0,
+    SkipAlreadyDestroying = 1,
+    CleanupAndDestroy = 2,
+}
+
 /// <summary>
 /// Pure C# (zero-Unity) decision helpers for EFT.ObjectsFactory.Pools leak and cross-raid
 /// retention fixes, compiled directly into both ODT-EngineFixes and EngineFixes.Tests.
@@ -134,5 +141,26 @@ internal static class AssetPoolPolicy
             return PoolDisposeMode.QuickDispose;
 
         return PoolDisposeMode.FullDispose;
+    }
+
+    /// <summary>
+    /// Decides how AssetPoolObject.ReturnToPool() should handle an object whose parent pool has
+    /// already been disposed (for example, raid-scene item objects torn down during UnloadRaidScenes
+    /// after FlushItemPoolsOnRaidExit evicted their DontDestroy pool at GameWorld.Dispose()).
+    /// Prevents EFT's error log spam and destroys orphaned DontDestroyOnLoad GameObjects cleanly.
+    /// </summary>
+    public static ReturnToPoolAction ClassifyReturnToPool(
+        bool isStub,
+        bool hasPoolParent,
+        bool isPoolDisposed,
+        bool isAlreadyDestroyed)
+    {
+        if (isStub || !hasPoolParent || !isPoolDisposed)
+            return ReturnToPoolAction.RunVanilla;
+
+        if (isAlreadyDestroyed)
+            return ReturnToPoolAction.SkipAlreadyDestroying;
+
+        return ReturnToPoolAction.CleanupAndDestroy;
     }
 }
