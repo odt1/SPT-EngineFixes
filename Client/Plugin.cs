@@ -124,6 +124,7 @@ public sealed class Plugin : BaseUnityPlugin
             CombatPhysicsOpt.Init(_harmony, Logger);
             if (!isHeadless)
                 RaidGcController.Init(_harmony, Logger);
+            AssetPoolFixes.Init(_harmony, Logger);
             FrameAllocOpt.Init(_harmony, Logger);
             MenuUiOpt.Init(_harmony, Logger);
 
@@ -161,6 +162,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         SafeCleanup(MenuUiOpt.Shutdown);
         SafeCleanup(FrameAllocOpt.Shutdown);
+        SafeCleanup(AssetPoolFixes.Shutdown);
         if (!RuntimeGate.IsHeadless)
             SafeCleanup(RaidGcController.Shutdown);
         SafeCleanup(CombatPhysicsOpt.Shutdown);
@@ -451,6 +453,7 @@ public sealed class Plugin : BaseUnityPlugin
         CombatPhysicsOpt.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
             RaidGcController.OnRaidEnd();
+        AssetPoolFixes.OnRaidEnd();
         FrameAllocOpt.OnRaidEnd();
         MenuUiOpt.OnRaidEnd();
     }
@@ -596,6 +599,7 @@ public sealed class Plugin : BaseUnityPlugin
             // 1. Shut down all managed systems symmetrically (restores camera sort, lights, physics matrix, GCMode, etc.)
             MenuUiOpt.Shutdown();
             FrameAllocOpt.Shutdown();
+            AssetPoolFixes.Shutdown();
             if (!RuntimeGate.IsHeadless)
                 RaidGcController.Shutdown();
             CombatPhysicsOpt.Shutdown();

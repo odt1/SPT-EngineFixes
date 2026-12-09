@@ -94,6 +94,8 @@ internal static class Settings
     public static ConfigEntry<bool> ReuseTlsBuffers = null!;
     public static ConfigEntry<bool> ReuseEmptyGuiLayout = null!;
     public static ConfigEntry<bool> TrimVanillaFrameAllocs = null!;
+    public static ConfigEntry<bool> FixAssetPoolLeaks = null!;
+    public static ConfigEntry<bool> FlushItemPoolsOnRaidExit = null!;
 
     // Section 6: Menu and UI Performance
     public static ConfigEntry<bool> EnableMenuAndUiOpt = null!;
@@ -367,7 +369,7 @@ internal static class Settings
         MipStreamingVramBudgetPercent = BindAdvanced(config, SectionRendering,
             "MipStreaming GPU memory share (percent)", 55,
             "Sets what percentage of your GPU's VRAM is reserved for textures when Manual GPU memory budget is 0 (auto). Vanilla used tiny hardcoded map limits (1024-3850 MB) that starved modern GPUs.\n"
-            + "What to know: EngineFixes automatically keeps this above textures that cannot stream (such as effects and UI) plus 1 GB of headroom, capped safely from live DXGI VRAM budget (up to 88% of physical VRAM, 80% fallback, and 50% of system RAM on unified-memory APUs/handhelds) so textures stay crisp while leaving room for screen buffers, shadows, DLSS, and OS overhead. On tight 6-8 GB GPUs, lowering to 45-50% can keep more VRAM free.\n"
+            + "What to know: EngineFixes automatically keeps this above textures that cannot stream (such as effects and UI) plus 1-2.5 GB of adaptive headroom (1 GB on 6-8 GB GPUs and handheld APUs, scaling up to 2.5 GB on 10-16+ GB discrete GPUs, with dormant-texture relief when live DXGI confirms free physical VRAM), capped safely from live DXGI VRAM budget (up to 88% of physical VRAM, 80% fallback, and 50% of system RAM on unified-memory APUs/handhelds) so textures stay crisp while leaving room for screen buffers, shadows, DLSS, and OS overhead. On tight 6-8 GB GPUs, lowering to 45-50% can keep more VRAM free.\n"
             + "Impact: VRAM vs texture sharpness.\n"
             + "Safety: High. Default: 55% (~8.8 GB on a 16 GB GPU, ~4.5 GB on an 8 GB GPU). Recommended: Leave at 55% (or 45-50% on 6-8 GB GPUs).",
             62, new AcceptableValueRange<int>(25, 80));
@@ -611,6 +613,21 @@ internal static class Settings
             + "Impact: CPU + stutters (reduces steady garbage buildup during raids so GC triggers less often).\n"
             + "Safety: Lossless (identical gameplay). Default: ON. Recommended: Keep ON.",
             50);
+
+        FixAssetPoolLeaks = BindAdvanced(config, SectionMemory,
+            "Fix leaked asset bundles and incomplete object pools", true,
+            "Fixes four vanilla asset-pool memory leaks: releases duplicate bundle references overwritten when two background loads hit the same item at once, cleans up canceled or failed object pools that raid exit otherwise skips forever, disposes the zombie player pool alongside the normal player pool, and guards pool teardown against missing parent objects and double-dispose errors.\n"
+            + "Impact: RAM + VRAM (prevents asset bundles and textures from leaking permanently across long multi-raid sessions).\n"
+            + "Safety: Lossless bug fixes (active on both client and FIKA Headless). Default: ON. Recommended: Keep ON.",
+            45);
+
+        FlushItemPoolsOnRaidExit = BindAdvanced(config, SectionMemory,
+            "Unload cached item and ammo pools after raids", true,
+            "By default, the game keeps cached item and ammo object pools (and their textures and bundles) loaded across two additional raids, which lets multi-raid sessions pile up several extra GB of old loot textures from previous maps like Streets when entering Lighthouse.\n"
+            + "What it changes: Unloads those cached item and ammo pools cleanly when a raid finishes so your next raid starts with a clean RAM and VRAM footprint (weapons, attachments, and magazines already unload after every raid in vanilla).\n"
+            + "Impact: Massive multi-raid RAM and VRAM savings (and avoids multi-raid MipStreaming slowdown) at the cost of roughly 0.5-1.5 seconds extra loading on the next raid on an SSD.\n"
+            + "Safety: High (live-switchable; active on both client and FIKA Headless). Default: ON. Recommended: Keep ON (turn OFF only if running from a slow mechanical HDD and replaying the same map back-to-back).",
+            40);
 
         // =====================================================================
         // Section 6: Menu and UI Performance

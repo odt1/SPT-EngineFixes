@@ -17,6 +17,7 @@
     <Compile Include="..\..\Client\Systems\PhysicsRateMath.cs" Link="Shared\PhysicsRateMath.cs" />
     <Compile Include="..\..\Client\Systems\PhysicsTriggerPolicy.cs" Link="Shared\PhysicsTriggerPolicy.cs" />
     <Compile Include="..\..\Client\Systems\RaidGcMath.cs" Link="Shared\RaidGcMath.cs" />
+    <Compile Include="..\..\Client\Systems\AssetPoolPolicy.cs" Link="Shared\AssetPoolPolicy.cs" />
     <Compile Include="..\..\Client\Systems\VolumetricLightMath.cs" Link="Shared\VolumetricLightMath.cs" />
     <Compile Include="..\..\Client\Systems\MipStreamingMath.cs" Link="Shared\MipStreamingMath.cs" />
   </ItemGroup>

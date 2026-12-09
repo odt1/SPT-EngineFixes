@@ -115,6 +115,7 @@ internal static class Program
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("PhysicsTriggerPolicy declared MonoBehaviour trigger classification", TestPhysicsTriggerPolicy);
         Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
+        Run("AssetPoolPolicy AddToken, UnloadPools zombies, retention & safe dispose", TestAssetPoolPolicy);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
         Run("MipStreamingMath budget, UMA, hysteresis, deadband, bias & decal bounds", TestMipStreamingMath);
         Run("MipStreamingFix IL manipulators preserve async MoveNext catch-leave & lazy hooks", TestMipStreamingIlManipulators);
@@ -2326,6 +2327,28 @@ internal static class Program
         CheckM(sptCustom, "SPT.Custom.Patches.MemoryCollectionPatch", "PatchPostfix", 1);
         CheckF(asmCSharp, "EFT.UI.Screens.EftScreenManager", "_instance");
 
+        // AssetPoolFixes (ObjectsFactory.Pools leak & cross-raid retention fixes)
+        CheckM(asmCSharp, "EFT.ObjectsFactory+Pools", "AddToken", 2);
+        CheckM(asmCSharp, "EFT.ObjectsFactory+Pools", "InitAndFillPools", 5);
+        CheckM(asmCSharp, "EFT.ObjectsFactory+Pools", "UnloadPools", 0);
+        CheckM(asmCSharp, "EFT.ObjectsFactory+Pools", "UnloadUselessPools", 2);
+        CheckM(asmCSharp, "EFT.ObjectsFactory+Pools", "Dispose", 1);
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools", "PoolsDictionary");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools", "PlayerAssetPool");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools", "PlayerZombieAssetPool");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools", "ParentTransform");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools", "_poolCancellationSource");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools+AssetPoolData", "Source");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools+AssetPoolData", "CancellationSource");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools+AssetPoolData", "BundleToken");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools+AssetPoolData", "DontDestroy");
+        CheckF(asmCSharp, "EFT.ObjectsFactory+Pools+AssetPoolData", "LastRaidUseNumber");
+        CheckM(asmCSharp, "Diz.DependencyManager.DependencyGraph`1+TokenBase", "Release", 0);
+        CheckF(asmCSharp, "Diz.DependencyManager.DependencyGraph`1+TokenBase", "_released");
+        CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "get_IsDisposed", 0);
+        CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "get_ParentObject", 0);
+        CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "QuickDispose", 0);
+
         // FrameAllocOpt
         CheckM(sysDll, "Mono.Net.Security.BufferOffsetSize2", "Reset", 0);
         CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize2", "InitialSize");
@@ -2482,8 +2505,9 @@ internal static class Program
         Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 55, 100, 2000f, 1024f) - MipStreamingMath.MinBudgetMb) < 1e-2f, "explicit min clamp");
         Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 55, 99999, 2000f, 1024f) - MipStreamingMath.MaxBudgetMb) < 1e-2f, "explicit max clamp");
 
-        // Non-streaming headroom floor raises budget above nonStreamingMb + 1024 MB up to 80% VRAM ceiling
-        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 40, 0, 9000f, 1024f) - 10024f) < 1e-2f, "nonStream headroom floor");
+        // Non-streaming headroom floor scales smoothly (1024 MB on <= 8 GB / UMA up to 2560 MB on 16+ GB discrete)
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(16384, 40, 0, 9000f, 1024f) - (9000f + MipStreamingMath.MaxNonStreamingHeadroomMb)) < 1e-2f, "16 GB adaptive nonStream headroom floor");
+        Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(8192, 40, 0, 4500f, 1024f) - 5524f) < 1e-2f, "8 GB keeps 1024 MB nonStream headroom floor");
         Assert(Math.Abs(MipStreamingMath.ComputeMemoryBudgetMb(8192, 55, 0, 7000f, 1024f) - 8192f * 0.80f) < 1e-2f, "80% VRAM ceiling");
 
         // Vanilla map budget respected when higher than percent target (up to 80% ceiling)
@@ -2926,6 +2950,194 @@ internal static class Program
         Assert(MipStreamingMath.IsMinimumMipmapLevelCleared(9), ">= 8 treated as cleared");
         for (int m = 0; m <= 7; m++)
             Assert(!MipStreamingMath.IsMinimumMipmapLevelCleared(m), $"mip {m} is active minimumMipmapLevel");
+
+        // 14. Adaptive streaming headroom (1024-2560 MB on 10-16+ GB discrete) + WDDM dormant-texture relief
+        Assert(Math.Abs(MipStreamingMath.ComputeStreamingHeadroomMb(6556f, isUnifiedMemory: false) - 1024f) < 1e-2f, "8 GB discrete stays 1024 MB");
+        Assert(Math.Abs(MipStreamingMath.ComputeStreamingHeadroomMb(8192f, isUnifiedMemory: false) - 1024f) < 1e-2f, "ceiling==8192 boundary stays 1024 MB");
+        Assert(Math.Abs(MipStreamingMath.ComputeStreamingHeadroomMb(10240f, isUnifiedMemory: false) - 1792f) < 1e-2f, "mid 12 GB discrete scales linearly (1792 MB)");
+        Assert(Math.Abs(MipStreamingMath.ComputeStreamingHeadroomMb(12288f, isUnifiedMemory: false) - 2560f) < 1e-2f, "16+ GB discrete reaches 2560 MB");
+        Assert(Math.Abs(MipStreamingMath.ComputeStreamingHeadroomMb(16384f, isUnifiedMemory: true) - 1024f) < 1e-2f, "unified memory stays 1024 MB regardless of ceiling");
+        Assert(Math.Abs(MipStreamingMath.ComputeStreamingHeadroomMb(float.NaN, isUnifiedMemory: false) - 1024f) < 1e-2f, "NaN ceiling stays 1024 MB");
+
+        // Fresh 16 GB Lighthouse raid (nonStream 5206 MB): 55% target (8787 MB) already exceeds 5206 + 2560 = 7766 MB -> unchanged
+        float b16Fresh = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 15977, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 5206f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15209f, dxgiDedicatedVramMb: 15977f, systemRamMb: 65536,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 32000f,
+            dxgiLocalUsageMb: 6200f, currentTextureMb: 6251f,
+            out bool low16Fresh, out bool rej16Fresh);
+        Assert(Math.Abs(b16Fresh - 15977f * 0.55f) < 1e-1f && !low16Fresh && !rej16Fresh,
+            $"16 GB fresh Lighthouse keeps 55% target (got {b16Fresh:F1})");
+
+        // Multi-raid 16 GB Lighthouse (nonStream 8561 MB, cur 9500 MB, DXGI 5412/15209 MB):
+        // previously starved at 9585 MB (1024 MB headroom -> 215k mip uploads); now gets 8561 + 2560 = 11121 MB (< 13384 ceiling)
+        float b16Multi = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 15977, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 8561f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15209f, dxgiDedicatedVramMb: 15977f, systemRamMb: 65536,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 32000f,
+            dxgiLocalUsageMb: 5412f, currentTextureMb: 9500f,
+            out bool low16Multi, out bool rej16Multi);
+        Assert(Math.Abs(b16Multi - (8561f + 2560f)) < 1e-1f && !low16Multi && !rej16Multi,
+            $"16 GB multi-raid Lighthouse gets 2560 MB headroom (got {b16Multi:F1})");
+
+        // Heavy-modded 16 GB with WDDM-evicted dormant textures (nonStream 12500, cur 13300, dxgiUsage 6800, ceiling 13384):
+        // dormantCredit = min(13300 - 6800, 4096) = 4096 -> effectiveCeiling = 17480 -> budget = 15060 MB
+        float b16Dormant = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 15977, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 12500f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15209f, dxgiDedicatedVramMb: 15977f, systemRamMb: 65536,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 32000f,
+            dxgiLocalUsageMb: 6800f, currentTextureMb: 13300f,
+            out bool low16Dormant, out _);
+        Assert(Math.Abs(b16Dormant - 15060f) < 1e-1f && !low16Dormant,
+            $"16 GB dormant-texture relief yields 15060 MB (got {b16Dormant:F1})");
+
+        // Fixed-point stability proof: uploading +1760 MB of streaming textures raises BOTH currentTextureMb and dxgiLocalUsageMb
+        // by +1760 MB, so (currentTextureMb - dxgiLocalUsageMb) stays identical and budget has 0.00 MB oscillation
+        float b16DormantAfterUpload = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 15977, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 12500f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15209f, dxgiDedicatedVramMb: 15977f, systemRamMb: 65536,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 32000f,
+            dxgiLocalUsageMb: 6800f + 1760f, currentTextureMb: 13300f + 1760f,
+            out _, out _);
+        Assert(Math.Abs(b16DormantAfterUpload - b16Dormant) < 1e-3f,
+            $"dormant-texture relief must be fixed-point invariant to streaming uploads ({b16Dormant:F1} vs {b16DormantAfterUpload:F1})");
+
+        // Real VRAM saturation (zero dormant textures: cur 12500, dxgiUsage 12800): dormantCredit == 0, strictly capped at raw ceiling 13384 MB
+        float b16Saturated = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 15977, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 11500f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 15209f, dxgiDedicatedVramMb: 15977f, systemRamMb: 65536,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 32000f,
+            dxgiLocalUsageMb: 12800f, currentTextureMb: 12500f,
+            out bool low16Sat, out _);
+        float expected16Ceiling = 15209f - (15209f * 0.12f);
+        Assert(Math.Abs(b16Saturated - expected16Ceiling) < 1e-1f && !low16Sat,
+            $"16 GB active VRAM saturation stays strictly capped at raw DXGI ceiling (got {b16Saturated:F1}, expected {expected16Ceiling:F1})");
+
+        // External DXGI pressure on 16 GB GPU (OBS/Chrome drops DXGI budget to 9200 MB -> ceiling 8096 <= 8192):
+        // headroom automatically tightens back to 1024 MB (at 40% target = 6391 -> 6500 + 1024 = 7524) and dormant relief stays off
+        float b16ExtPress = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 15977, vramBudgetPercent: 40, explicitBudgetMb: 0,
+            nonStreamingMb: 6500f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 9200f, dxgiDedicatedVramMb: 15977f, systemRamMb: 65536,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 32000f,
+            dxgiLocalUsageMb: 4000f, currentTextureMb: 7000f,
+            out bool low16Ext, out _);
+        Assert(Math.Abs(b16ExtPress - 7524f) < 1e-1f && !low16Ext,
+            $"16 GB under heavy external DXGI pressure tightens headroom to 1024 MB (got {b16ExtPress:F1})");
+
+        float b16ExtPressCap = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 15977, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 7800f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 9200f, dxgiDedicatedVramMb: 15977f, systemRamMb: 65536,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 32000f,
+            dxgiLocalUsageMb: 4000f, currentTextureMb: 8300f,
+            out bool low16ExtCap, out _);
+        Assert(Math.Abs(b16ExtPressCap - 8096f) < 1e-1f && low16ExtCap,
+            $"16 GB under heavy external DXGI pressure disables dormant relief and caps at 8096 MB (got {b16ExtPressCap:F1})");
+
+        // 12 GB discrete GPU multi-raid (ceiling = 11500 * 0.88 = 10120 -> headroom ~1745 MB)
+        float b12Multi = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 12288, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 7500f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 11500f, dxgiDedicatedVramMb: 12288f, systemRamMb: 32768,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 16000f,
+            dxgiLocalUsageMb: 6000f, currentTextureMb: 8200f,
+            out bool low12Multi, out _);
+        float expected12Headroom = MipStreamingMath.ComputeStreamingHeadroomMb(11500f * 0.88f, isUnifiedMemory: false);
+        Assert(Math.Abs(b12Multi - (7500f + expected12Headroom)) < 1e-1f && !low12Multi && expected12Headroom > 1700f && expected12Headroom < 1800f,
+            $"12 GB multi-raid gets scaled headroom {expected12Headroom:F1} MB (budget={b12Multi:F1})");
+
+        // Rejected bogus DXGI budget must NOT apply dormant-texture relief
+        float b16RejDormant = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 16384, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 12500f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 1024f, dxgiDedicatedVramMb: 16384f, systemRamMb: 32768,
+            isWine: true, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 0f,
+            dxgiLocalUsageMb: 500f, currentTextureMb: 13000f,
+            out _, out bool rejDormant);
+        Assert(rejDormant && Math.Abs(b16RejDormant - 16384f * 0.80f) < 1e-1f,
+            $"rejected DXGI budget disables dormant relief and caps at 80% VRAM (got {b16RejDormant:F1})");
+    }
+
+    private static void TestAssetPoolPolicy()
+    {
+        // 1. AddToken duplicate-overwrite leak prevention
+        Assert(AssetPoolPolicy.DecideAddToken(false, false, false, true, false, false) == AddTokenAction.AssignIncoming,
+            "new key assigns incoming token");
+        Assert(AssetPoolPolicy.DecideAddToken(true, true, false, true, false, false) == AddTokenAction.RepairNullEntryAndAssign,
+            "corrupted null entry repaired and assigned");
+        Assert(AssetPoolPolicy.DecideAddToken(true, false, false, true, false, false) == AddTokenAction.AssignIncoming,
+            "existing entry with null/released token accepts fresh incoming token");
+        Assert(AssetPoolPolicy.DecideAddToken(true, false, true, false, false, false) == AddTokenAction.KeepExisting,
+            "live existing token never overwritten by null");
+        Assert(AssetPoolPolicy.DecideAddToken(true, false, true, true, true, false) == AddTokenAction.KeepExisting,
+            "live existing token never overwritten by already-released token");
+        Assert(AssetPoolPolicy.DecideAddToken(true, false, true, true, false, true) == AddTokenAction.KeepExisting,
+            "identical token reference is a no-op");
+        Assert(AssetPoolPolicy.DecideAddToken(true, false, true, true, false, false) == AddTokenAction.ReleaseIncomingAndKeepExisting,
+            "concurrent distinct live token releases incoming duplicate and keeps existing");
+
+        // 2. UnloadPools leftover zombie classification
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(true, false, false, false, false, false, true) == UnloadLeftoverAction.RemoveKeyOnly,
+            "null data entry removed regardless of active init");
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(false, false, false, false, false, false, false) == UnloadLeftoverAction.CancelReleaseAndRemove,
+            "Source==null with no uncanceled InitAndFillPools cleaned safely");
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(false, false, false, false, false, false, true) == UnloadLeftoverAction.Keep,
+            "Source==null preserved while uncanceled InitAndFillPools is mid-loop (prevents KeyNotFoundException)");
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(false, true, false, false, false, false, true) == UnloadLeftoverAction.CancelReleaseAndRemove,
+            "incomplete Source.Task cleaned immediately (SetResult is synchronous before first await)");
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(false, true, true, true, false, true, true) == UnloadLeftoverAction.CancelReleaseAndRemove,
+            "canceled Source.Task cleaned immediately even if DontDestroy");
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(false, true, true, false, true, true, false) == UnloadLeftoverAction.CancelReleaseAndRemove,
+            "faulted Source.Task cleaned immediately without reading Task.Result");
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(false, true, true, false, false, true, false) == UnloadLeftoverAction.Keep,
+            "valid completed DontDestroy pool kept for UnloadUselessPools");
+        Assert(AssetPoolPolicy.ClassifyUnloadLeftover(false, true, true, false, false, false, false) == UnloadLeftoverAction.SafeQuickDisposeAndRemove,
+            "stray completed non-DontDestroy pool safely quick-disposed and removed");
+
+        // 3. Cross-raid DontDestroy retention policy & overflow safety
+        Assert(AssetPoolPolicy.GetEffectiveRetentionDiff(1, flushOnRaidExit: false) == 1, "vanilla diff preserved when flush OFF");
+        Assert(AssetPoolPolicy.GetEffectiveRetentionDiff(1, flushOnRaidExit: true) == -1, "flush ON lowers diff 1 -> -1");
+        Assert(AssetPoolPolicy.GetEffectiveRetentionDiff(-2, flushOnRaidExit: true) == -2, "already stricter diff preserved");
+
+        // Vanilla diff = 1 retains Hideout (0) and Raid 1 (1) at Raid 1 exit, and retains Raid 1 (1) even at Raid 2 exit!
+        Assert(!AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 1, lastRaidUseNumber: 0, effectiveDiff: 1),
+            "vanilla diff=1 keeps Hideout(0) at Raid 1 exit");
+        Assert(!AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 1, lastRaidUseNumber: 1, effectiveDiff: 1),
+            "vanilla diff=1 keeps Raid 1(1) at Raid 1 exit");
+        Assert(!AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 2, lastRaidUseNumber: 1, effectiveDiff: 1),
+            "vanilla diff=1 still keeps Raid 1(1) at Raid 2 exit");
+        Assert(AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 3, lastRaidUseNumber: 1, effectiveDiff: 1),
+            "vanilla diff=1 only evicts Raid 1(1) at Raid 3 exit");
+
+        // Flush diff = -1 evicts Hideout (0) and Raid 1 (1) cleanly at Raid 1 exit (and Raid 0 fallback)
+        Assert(AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 0, lastRaidUseNumber: 0, effectiveDiff: -1),
+            "flush diff=-1 evicts raid 0 entries");
+        Assert(AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 1, lastRaidUseNumber: 0, effectiveDiff: -1),
+            "flush diff=-1 evicts Hideout(0) at Raid 1 exit");
+        Assert(AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 1, lastRaidUseNumber: 1, effectiveDiff: -1),
+            "flush diff=-1 evicts Raid 1(1) at Raid 1 exit");
+        Assert(AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: 0, lastRaidUseNumber: -90, effectiveDiff: 1),
+            "default LastRaidUseNumber=-90 evicted cleanly");
+        Assert(AssetPoolPolicy.ShouldEvictDontDestroyPool(currentRaidNumber: int.MaxValue, lastRaidUseNumber: int.MinValue, effectiveDiff: 1),
+            "no signed overflow on extreme raid numbers");
+
+        // 4. Crash-safe dispose mode selection (guards ObjectDisposedException & null ParentObject NRE)
+        Assert(AssetPoolPolicy.ChoosePoolDisposeMode(false, false, false, true) == PoolDisposeMode.Skip,
+            "missing/invalid pool skips dispose");
+        Assert(AssetPoolPolicy.ChoosePoolDisposeMode(true, true, false, true) == PoolDisposeMode.Skip,
+            "already-disposed pool skips dispose (prevents ObjectDisposedException)");
+        Assert(AssetPoolPolicy.ChoosePoolDisposeMode(true, false, true, true) == PoolDisposeMode.QuickDispose,
+            "quickDispose uses QuickDispose");
+        Assert(AssetPoolPolicy.ChoosePoolDisposeMode(true, false, false, false) == PoolDisposeMode.QuickDispose,
+            "null ParentObject falls back to QuickDispose (prevents DestroyImmediate(ParentObject.gameObject) NRE)");
+        Assert(AssetPoolPolicy.ChoosePoolDisposeMode(true, false, false, true) == PoolDisposeMode.FullDispose,
+            "valid pool with ParentObject uses FullDispose");
     }
 
     private static float SampleVanillaIncreaseBudget() => 1024f;

@@ -970,6 +970,7 @@ internal static class MipStreamingFix
         _vanillaMaxLevelReduction = MipStreamingMath.ComputeMaxLevelReduction(quality);
 
         float nonStreamMb = Texture.nonStreamingTextureMemory / 1048576f;
+        float currentTexMb = Texture.currentTextureMemory / 1048576f;
         float dxgiBudgetMb = 0f;
         float dxgiNonLocalBudgetMb = 0f;
         float dxgiDedicatedMb = 0f;
@@ -1003,6 +1004,8 @@ internal static class MipStreamingFix
             NativeBridge.IsWine,
             SystemInfo.graphicsDeviceVendorID,
             dxgiNonLocalBudgetMb,
+            _lastDxgiLocalUsageMb,
+            currentTexMb,
             out _,
             out bool dxgiBudgetRejected);
 

@@ -12,6 +12,10 @@ internal static class MipStreamingMath
     public const float MaxBudgetMb = 32768f;
     public const float FallbackAutoBudgetMb = 4096f;
     public const float NonStreamingHeadroomMb = 1024f;
+    public const float MaxNonStreamingHeadroomMb = 2560f;
+    public const float AdaptiveHeadroomMinCeilingMb = 8192f;
+    public const float AdaptiveHeadroomFullCeilingMb = 12288f;
+    public const float MaxDormantNonStreamCreditMb = 4096f;
     public const float LowHeadroomThresholdMb = 512f;
     public const float LowHeadroomExitThresholdMb = 704f;
     public const float BudgetWriteDeadbandMb = 64f;
@@ -45,8 +49,10 @@ internal static class MipStreamingMath
     /// <summary>
     /// Computes a VRAM-aware Unity Texture2D streaming budget in MB.
     /// Unity's QualitySettings.streamingMipmapsMemoryBudget counts BOTH nonStreamingTextureMemory
-    /// and streaming textures; keeping budget above nonStreamingMb + 1024 MB (up to 80% VRAM)
-    /// avoids permanent budget starvation on high-VRAM GPUs while still evicting distant mips.
+    /// and streaming textures; keeping budget above nonStreamingMb + 1024-2560 MB adaptive headroom
+    /// (up to the safe VRAM ceiling, plus bounded WDDM dormant-texture relief when live DXGI confirms
+    /// free physical VRAM) avoids streaming budget starvation on 10-16+ GB GPUs while still evicting
+    /// distant mips and protecting tight 6-8 GB GPUs and unified-memory APUs.
     /// </summary>
     public static float ComputeMemoryBudgetMb(
         int gpuVramMb,
@@ -149,6 +155,29 @@ internal static class MipStreamingMath
             out dxgiBudgetRejected);
     }
 
+    /// <summary>
+    /// Computes the target streaming texture headroom above Texture.nonStreamingTextureMemory.
+    /// Keeps 1024 MB on tight &lt;= 8 GB discrete GPUs and unified-memory APUs/handhelds, and scales
+    /// smoothly up to 2560 MB on 10-16+ GB discrete GPUs (ceiling 8192-12288+ MB) so heavy maps
+    /// (Lighthouse, Streets) do not thrash mip uploads when nonStreamingTextureMemory climbs.
+    /// </summary>
+    public static float ComputeStreamingHeadroomMb(float ceilingMb, bool isUnifiedMemory)
+    {
+        if (isUnifiedMemory
+            || float.IsNaN(ceilingMb)
+            || float.IsInfinity(ceilingMb)
+            || ceilingMb <= AdaptiveHeadroomMinCeilingMb)
+        {
+            return NonStreamingHeadroomMb;
+        }
+
+        float t = Clamp(
+            (ceilingMb - AdaptiveHeadroomMinCeilingMb) / (AdaptiveHeadroomFullCeilingMb - AdaptiveHeadroomMinCeilingMb),
+            0f,
+            1f);
+        return NonStreamingHeadroomMb + t * (MaxNonStreamingHeadroomMb - NonStreamingHeadroomMb);
+    }
+
     public static float ComputeMemoryBudgetMb(
         int gpuVramMb,
         int vramBudgetPercent,
@@ -161,6 +190,41 @@ internal static class MipStreamingMath
         bool isWine,
         int gpuVendorId,
         float dxgiNonLocalBudgetMb,
+        out bool isLowHeadroom,
+        out bool dxgiBudgetRejected)
+    {
+        return ComputeMemoryBudgetMb(
+            gpuVramMb,
+            vramBudgetPercent,
+            explicitBudgetMb,
+            nonStreamingMb,
+            vanillaMapBudgetMb,
+            dxgiLocalBudgetMb,
+            dxgiDedicatedVramMb,
+            systemRamMb,
+            isWine,
+            gpuVendorId,
+            dxgiNonLocalBudgetMb,
+            dxgiLocalUsageMb: 0f,
+            currentTextureMb: 0f,
+            out isLowHeadroom,
+            out dxgiBudgetRejected);
+    }
+
+    public static float ComputeMemoryBudgetMb(
+        int gpuVramMb,
+        int vramBudgetPercent,
+        int explicitBudgetMb,
+        float nonStreamingMb,
+        float vanillaMapBudgetMb,
+        float dxgiLocalBudgetMb,
+        float dxgiDedicatedVramMb,
+        int systemRamMb,
+        bool isWine,
+        int gpuVendorId,
+        float dxgiNonLocalBudgetMb,
+        float dxgiLocalUsageMb,
+        float currentTextureMb,
         out bool isLowHeadroom,
         out bool dxgiBudgetRejected)
     {
@@ -192,6 +256,14 @@ internal static class MipStreamingMath
         float safeNonLocalBudget = float.IsNaN(dxgiNonLocalBudgetMb) || float.IsInfinity(dxgiNonLocalBudgetMb) || dxgiNonLocalBudgetMb <= 0f
             ? 0f
             : dxgiNonLocalBudgetMb;
+
+        float safeDxgiUsage = float.IsNaN(dxgiLocalUsageMb) || float.IsInfinity(dxgiLocalUsageMb) || dxgiLocalUsageMb <= 0f
+            ? 0f
+            : dxgiLocalUsageMb;
+
+        float safeCurrentTex = float.IsNaN(currentTextureMb) || float.IsInfinity(currentTextureMb) || currentTextureMb <= 0f
+            ? 0f
+            : currentTextureMb;
 
         if (gpuVramMb <= 0 && safeDxgiBudget <= 0f)
         {
@@ -287,17 +359,36 @@ internal static class MipStreamingMath
         if (safeVanilla > target)
             target = safeVanilla;
 
-        // Ensure streaming textures keep at least NonStreamingHeadroomMb above non-streaming usage,
-        // without exceeding the safe VRAM ceiling (leaving space for RTs, shadows, DLSS, and DWM).
+        if (target > ceiling)
+            target = ceiling;
+
+        // Keep streaming headroom above Texture.nonStreamingTextureMemory (1024 MB on <= 8 GB / UMA,
+        // scaling up to 2560 MB on 10-16+ GB discrete GPUs). When WDDM has evicted dormant non-streaming
+        // textures out of local VRAM, (currentTextureMb - dxgiLocalUsageMb) isolates dormant texture bloat
+        // invariant to streaming uploads (streamingLoaded cancels out) and lets floorWithHeadroom rise
+        // without starving streaming textures while physical local VRAM stays bounded by ceiling.
         if (safeNonStream > 0f)
         {
-            float floorWithHeadroom = safeNonStream + NonStreamingHeadroomMb;
+            bool isUnified = isUma || isWineUnified;
+            float streamingHeadroom = ComputeStreamingHeadroomMb(ceiling, isUnified);
+            float effectiveCeiling = ceiling;
+            if (!isUnified
+                && safeDxgiBudget > 0f
+                && ceiling > AdaptiveHeadroomMinCeilingMb
+                && safeDxgiUsage > 0f
+                && safeCurrentTex >= safeNonStream)
+            {
+                float dormantCredit = Clamp(
+                    safeCurrentTex - safeDxgiUsage,
+                    0f,
+                    Math.Min(safeNonStream, MaxDormantNonStreamCreditMb));
+                effectiveCeiling = ceiling + dormantCredit;
+            }
+
+            float floorWithHeadroom = Math.Min(safeNonStream + streamingHeadroom, effectiveCeiling);
             if (floorWithHeadroom > target)
                 target = floorWithHeadroom;
         }
-
-        if (target > ceiling)
-            target = ceiling;
 
         float finalBudget = Clamp(target, MinBudgetMb, MaxBudgetMb);
         isLowHeadroom = safeNonStream > 0f && (finalBudget - safeNonStream) < LowHeadroomThresholdMb;
