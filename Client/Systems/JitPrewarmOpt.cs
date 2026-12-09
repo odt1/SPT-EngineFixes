@@ -9,6 +9,7 @@ using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
+using EFT.UI.Screens;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using EngineFixes.Core.JitPrewarm;
@@ -33,7 +34,8 @@ namespace EngineFixes.Systems;
 /// static constructor so <c>GetFunctionPointer()</c> cannot prematurely trigger or permanently poison
 /// raid-only static initializers.</item>
 /// <item>Pauses prewarming during raid loading, raids, post-raid screens, and active 3D Hideout views
-/// (<see cref="PlayerCameraController"/> instantiated), while keeping recording active in Hideout and raids.</item>
+/// (<see cref="PlayerCameraController"/> instantiated while on <see cref="EEftScreenType.Hideout"/> or
+/// <see cref="EEftScreenType.BattleUI"/>), resuming immediately on Stash/Traders/Flea while keeping recording active in Hideout and raids.</item>
 /// <item>Copies a linear O(N) snapshot on the main thread and sorts, serializes, and atomically replaces
 /// the cache on a serialized background writer lane so large caches never hitch the Unity main thread.</item>
 /// </list>
@@ -488,7 +490,15 @@ internal static class JitPrewarmOpt
 
         try
         {
-            return Singleton<PlayerCameraController>.Instantiated;
+            if (!Singleton<PlayerCameraController>.Instantiated)
+                return false;
+
+            EftScreenManager? mgr = EftScreenManager._instance;
+            if (mgr?.CurrentScreenController == null)
+                return false;
+
+            EEftScreenType screen = mgr.CurrentScreenController.ScreenType;
+            return screen == EEftScreenType.Hideout || screen == EEftScreenType.BattleUI;
         }
         catch
         {
