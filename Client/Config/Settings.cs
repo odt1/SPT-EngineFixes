@@ -126,6 +126,9 @@ internal static class Settings
     // Section 5: Memory and Stutter Reduction
     public static ConfigEntry<bool> EnableMemoryAndAllocOpt = null!;
     public static ConfigEntry<bool> PauseRaidGc = null!;
+    public static ConfigEntry<bool> PrewarmJitMethods = null!;
+    public static ConfigEntry<bool> RecordJitMethods = null!;
+    public static ConfigEntry<float> JitPrewarmBudgetMs = null!;
     public static ConfigEntry<int> RaidGcHeadroomGb = null!;
     public static ConfigEntry<bool> CoordinateInventoryGc = null!;
     public static ConfigEntry<int> InventoryGcMinGrowthMb = null!;
@@ -669,8 +672,8 @@ internal static class Settings
 
         EnableMemoryAndAllocOpt = BindStandard(config, SectionMemory,
             "Enable memory and stutter reductions", true,
-            "Master switch for eliminating unnecessary per-frame throwaway memory and coordinating memory cleanup (garbage collection) to reduce mid-raid micro-stutters.\n"
-            + "Impact: CPU + frame pacing (fewer garbage-collection hitches during raids and menus).\n"
+            "Master switch for eliminating unnecessary per-frame throwaway memory, prewarming compiled scripts in the menu, and coordinating memory cleanup (garbage collection) to reduce mid-raid micro-stutters.\n"
+            + "Impact: CPU + frame pacing (fewer first-time script compile stalls and garbage-collection hitches during raids and menus).\n"
             + "Safety: High (all default-ON sub-fixes are lossless; aggressive Raid GC Pause is opt-in).\n"
             + "Default: ON. Recommended: Keep ON.",
             100);
@@ -682,6 +685,30 @@ internal static class Settings
             + "What to know: Requires at least the game's 25 GB usable RAM threshold (blocks 16 GB PCs and 24 GB UMA handhelds with a 4 GB GPU carveout, logging a clear warning if enabled). Keep OFF on heavily modded 32 GB installs where RAM already nears 32 GB (which can push Windows into pagefile swaps) or alongside other GC/RAM-cleaner mods.\n"
             + "Safety: High on 64 GB RAM (or light 32 GB installs with a 2-3 GB safety limit). Default: OFF. Recommended: ON for 64 GB RAM, OFF for 16 GB or heavily modded 32 GB RAM.",
             90);
+
+        PrewarmJitMethods = BindStandard(config, SectionMemory,
+            "Prewarm compiled game scripts in menu", true,
+            "The scripting runtime normally compiles each game and mod function the very first time it runs, which causes sharp micro-stutters the first time a weapon fires, a bot spawns, or an effect plays in a session.\n"
+            + "What it changes: Remembers which scripts compiled in earlier sessions and pre-compiles them in small slices while you sit in the menu (pausing during raids and inside the 3D Hideout), prioritizing scripts that previously ran on the main thread during raids.\n"
+            + "Impact: Frame pacing (eliminates first-encounter script compilation hitches in raids; zero steady-state raid CPU cost).\n"
+            + "Safety: High (skips patched methods and lazy static initializers, quarantines any failing entry, and auto-imports an existing FuckThisJIT cache on first run). Default: ON. Recommended: Keep ON.",
+            85);
+
+        RecordJitMethods = BindAdvanced(config, SectionMemory,
+            "Record newly compiled scripts for future launches", true,
+            "Records which scripts the runtime compiles during menus, Hideout, and raids and saves their build-independent list to BepInEx/cache/ODT-EngineFixes/JitPrewarmMethods.tsv (saved off the main thread so menus never hitch).\n"
+            + "What to know: Turning this OFF detaches the native compile listener completely (zero overhead) while still prewarming everything already in your cache.\n"
+            + "Impact: Negligible (only runs when a script compiles for the very first time in a session).\n"
+            + "Safety: High (live-switchable). Default: ON. Recommended: Keep ON.",
+            84);
+
+        JitPrewarmBudgetMs = BindAdvanced(config, SectionMemory,
+            "Script prewarm menu frame budget (ms)", 4.0f,
+            "Maximum milliseconds per menu frame that script recording and prewarming may share. Lower values keep menu FPS higher; higher values finish the one-time warmup pass sooner.\n"
+            + "What to know: Only runs while in the menu (never in raids or while walking around the 3D Hideout). On FIKA Headless (1 FPS idle menu), EngineFixes automatically uses a larger slice so warmup finishes before players connect.\n"
+            + "Impact: Menu smoothness vs warmup speed (zero raid impact).\n"
+            + "Safety: High (live-switchable). Default: 4.0 ms. Recommended: 4.0 ms (lower to 2.0 ms if you want ultra-high menu FPS).",
+            83, new AcceptableValueRange<float>(0.5f, 16.0f));
 
         RaidGcHeadroomGb = BindAdvanced(config, SectionMemory,
             "Force raid memory cleanup after RAM growth (GB)", 4,

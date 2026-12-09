@@ -22,6 +22,7 @@ namespace EngineFixes;
 [BepInDependency(SmoothieGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FuckThisLoadingScreenGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FuckThesePhysicsGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(FuckThisJitGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(VaultingPerfOpt.BetterClimbingGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FikaHeadlessGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(BotSpawnOpt.BotLoadingFreezeFixGuid, BepInDependency.DependencyFlags.SoftDependency)]
@@ -32,6 +33,7 @@ public sealed class Plugin : BaseUnityPlugin
     private const string SmoothieGuid = "com.tominocz.smoothie";
     private const string FuckThisLoadingScreenGuid = "com.rootdarkarchon.fuckthisloadingscreen";
     private const string FuckThesePhysicsGuid = "com.rootdarkarchon.fuckthesephysics";
+    private const string FuckThisJitGuid = "com.rootdarkarchon.fuckthisjit";
     private const string FikaCoreGuid = "com.fika.core";
     private const string FikaHeadlessGuid = "com.fika.headless";
     private const string SptCustomGuid = "com.SPT.custom";
@@ -75,6 +77,16 @@ public sealed class Plugin : BaseUnityPlugin
                 "section 4",
                 "BepInEx/plugins/FuckThesePhysics",
                 ejectedWarnings))
+            return;
+
+        if (!TryHandleSupersededPlugin(
+                FuckThisJitGuid,
+                "FuckThisJIT",
+                "section 5",
+                "BepInEx/plugins/FuckThisJIT",
+                ejectedWarnings,
+                afterEject: () => NativeBridge.TrySilenceLegacyFtjNative(),
+                extraLogDetail: " Delete BepInEx/plugins/FuckThisJIT to also remove its idle native Mono profiler DLL from startup."))
             return;
 
         Settings.Init(Config);
@@ -154,6 +166,7 @@ public sealed class Plugin : BaseUnityPlugin
                 RaidGcController.Init(_harmony, Logger);
             AssetPoolFixes.Init(_harmony, Logger);
             FrameAllocOpt.Init(_harmony, Logger);
+            JitPrewarmOpt.Init(_harmony, Logger);
             MenuUiOpt.Init(_harmony, Logger);
             LoadingFixes.Init(_harmony, Logger);
             SceneLoadOpt.Init(_harmony, Logger);
@@ -204,6 +217,7 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(SceneLoadOpt.Shutdown);
         SafeCleanup(LoadingFixes.Shutdown);
         SafeCleanup(MenuUiOpt.Shutdown);
+        SafeCleanup(JitPrewarmOpt.Shutdown);
         SafeCleanup(FrameAllocOpt.Shutdown);
         SafeCleanup(AssetPoolFixes.Shutdown);
         if (!RuntimeGate.IsHeadless)
@@ -288,6 +302,9 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
             RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
+            RuntimeGate.MarkUnavailable(Settings.PrewarmJitMethods, reason);
+            RuntimeGate.MarkUnavailable(Settings.RecordJitMethods, reason);
+            RuntimeGate.MarkUnavailable(Settings.JitPrewarmBudgetMs, reason);
             return;
         }
 
@@ -577,6 +594,7 @@ public sealed class Plugin : BaseUnityPlugin
             ViewmodelInterpolation.Apply();
         if (!RuntimeGate.IsHeadless)
             RaidGcController.Apply();
+        JitPrewarmOpt.Apply();
         LoadingFixes.Apply();
         BotSpawnOpt.Apply();
         AudioLoadingOpt.Apply();
@@ -645,6 +663,7 @@ public sealed class Plugin : BaseUnityPlugin
             ShadowCasterCuller.Tick();
         }
         RaidFixes.Tick();
+        JitPrewarmOpt.Tick();
         if (!RuntimeGate.IsHeadless)
         {
             MipStreamingFix.Tick();
@@ -658,6 +677,13 @@ public sealed class Plugin : BaseUnityPlugin
         if (!_initialized || _abortedForConflict)
             return;
         VaultingPerfOpt.OnApplicationFocus(hasFocus);
+    }
+
+    private void OnApplicationQuit()
+    {
+        if (!_initialized || _abortedForConflict)
+            return;
+        SafeCleanup(JitPrewarmOpt.OnApplicationQuit);
     }
 
     private static void FlushPendingWarnings()
@@ -696,6 +722,7 @@ public sealed class Plugin : BaseUnityPlugin
             // 1. Shut down all managed systems symmetrically (each isolated so one failing teardown
             //    never skips Harmony.UnpatchSelf or native patch restoration below).
             SafeCleanup(MenuUiOpt.Shutdown);
+            SafeCleanup(JitPrewarmOpt.Shutdown);
             SafeCleanup(FrameAllocOpt.Shutdown);
             SafeCleanup(AssetPoolFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)
@@ -765,7 +792,9 @@ public sealed class Plugin : BaseUnityPlugin
         string displayName,
         string sectionsLabel,
         string folderHint,
-        List<string> ejectedWarnings)
+        List<string> ejectedWarnings,
+        Action? afterEject = null,
+        string? extraLogDetail = null)
     {
         if (!Chainloader.PluginInfos.TryGetValue(guid, out PluginInfo? pluginInfo))
             return true;
@@ -781,10 +810,12 @@ public sealed class Plugin : BaseUnityPlugin
             return false;
         }
 
+        afterEject?.Invoke();
+
         string ver = pluginInfo.Metadata?.Version?.ToString() ?? "unknown";
         Logger.LogWarning(
             $"EngineFixes includes {displayName} ({sectionsLabel}) and automatically disabled standalone {displayName} {ver} " +
-            $"(all Harmony patches removed) so EngineFixes' updated code runs cleanly. You can safely delete {folderHint}.");
+            $"(all Harmony patches removed) so EngineFixes' updated code runs cleanly. You can safely delete {folderHint}.{extraLogDetail ?? string.Empty}");
         ejectedWarnings.Add($"EngineFixes auto-disabled standalone {displayName}; you can safely delete it.");
         return true;
     }

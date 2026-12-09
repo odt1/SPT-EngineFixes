@@ -348,6 +348,8 @@ internal static class LoadingFixes
         try
         {
             __state = LoadingScope.Begin();
+            if (__state != null)
+                JitPrewarmOpt.OnRaidLoadingStarted();
         }
         catch (Exception ex)
         {

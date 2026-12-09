@@ -194,6 +194,13 @@ internal static class Program
         Run("StreamableBundles index synchronize never replaces a valid cache with less", StreamableBundleTests.TestIndexSynchronizeNeverReplacesAValidCacheWithLess);
         Run("StreamableBundles index save leaves no temporary file", StreamableBundleTests.TestIndexSaveLeavesNoTemporaryFile);
         Run("StreamableBundles live item bundles report only zero flag bytes", StreamableBundleTests.TestLiveItemBundlesReportOnlyZeroFlagBytes);
+        Run("JitPrewarm native C11 ABI layout & queue self-test", JitPrewarmTests.TestNativeAbiAndQueue);
+        Run("JitPrewarm KeyText & TypeKey grammar + suffix DoS protection", JitPrewarmTests.TestKeyTextAndTypeKeyGrammar);
+        Run("JitPrewarm MethodKey grammar & validation", JitPrewarmTests.TestMethodKeyGrammar);
+        Run("JitPrewarm ReflectionKeys round-trip, .cctor guard & hardening", JitPrewarmTests.TestReflectionKeysAndCctorSafety);
+        Run("JitPrewarm MethodStore semantics, canonical merge & sequence guard", JitPrewarmTests.TestMethodStoreSemantics);
+        Run("JitPrewarm MethodStoreFile atomic persistence & async saver", JitPrewarmTests.TestMethodStoreFileAndAsyncSaver);
+        Run("JitPrewarm TimeSlice bounds & overflow protection", JitPrewarmTests.TestTimeSliceBounds);
         Run("BepInEx config section & key character validation", TestBepInExConfigKeys);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
@@ -2488,6 +2495,14 @@ internal static class Program
         CheckF(asmCSharp, "TurnAwayEffector", "_lElbowShift");
         CheckF(asmCSharp, "TurnAwayEffector", "_rElbowShift");
         CheckF(asmCSharp, "WeaponRecoilProcessBase", "_current");
+
+        // JitPrewarmOpt
+        CheckM(asmCSharp, "EFT.TarkovApplication", "OnApplicationLoaded", 0);
+        CheckM(asmCSharp, "EFT.CameraControl.PlayerCameraController", "Destroy", 1);
+        CheckM(mscorlibDll, "System.RuntimeMethodHandle", ".ctor", 1);
+        CheckM(mscorlibDll, "System.RuntimeTypeHandle", ".ctor", 1);
+        CheckM(mscorlibDll, "System.RuntimeMethodHandle", "GetFunctionPointer", 0);
+        CheckM(mscorlibDll, "System.Reflection.MethodBase", "GetMethodFromHandle", 2);
 
         // FrameAllocOpt
         CheckM(sysDll, "Mono.Net.Security.BufferOffsetSize2", "Reset", 0);

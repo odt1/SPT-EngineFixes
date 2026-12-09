@@ -3,6 +3,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using BepInEx.Logging;
+using EngineFixes.Core.JitPrewarm;
 using UnityEngine;
 
 namespace EngineFixes.Core;
@@ -69,6 +70,48 @@ internal static class NativeBridge
         out ulong nonlocalUsageBytes,
         out ulong nonlocalBudgetBytes,
         out ulong dedicatedVramBytes);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesJitRecordSize();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr EngineFixesJitLastError();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesJitInstall();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesJitUninstall();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesJitMarkMainThread();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesJitSetRecording(int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesJitSetPhase(int phase);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesJitSetThreadSuppressed(int suppressed);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesJitDrain([In, Out] JitRecord[] outBuf, int capacity);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesJitDiscardPending();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr EngineFixesJitMethodDeclaringType(IntPtr method);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong EngineFixesJitDroppedCount();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void FtjSetIntDelegate(int value);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void FtjVoidDelegate();
 
     private static volatile bool _vramQueryUnsupported;
     private static uint _cachedGpuVendorId;
@@ -368,6 +411,148 @@ internal static class NativeBridge
         {
             _vramQueryUnsupported = true;
             return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryJitInstall(out string error)
+    {
+        error = string.Empty;
+        if (!Available)
+        {
+            error = $"{DllName} is not loaded.";
+            return false;
+        }
+
+        try
+        {
+            int expectedSize = Marshal.SizeOf<JitRecord>();
+            int nativeSize = EngineFixesJitRecordSize();
+            if (nativeSize != expectedSize)
+            {
+                error = $"JitRecord ABI size mismatch (native={nativeSize}, managed={expectedSize}).";
+                return false;
+            }
+
+            if (EngineFixesJitInstall() == 0)
+            {
+                IntPtr msgPtr = EngineFixesJitLastError();
+                error = msgPtr != IntPtr.Zero
+                    ? (Marshal.PtrToStringUTF8(msgPtr) ?? "EngineFixesJitInstall failed.")
+                    : "EngineFixesJitInstall failed.";
+                return false;
+            }
+
+            EngineFixesJitMarkMainThread();
+            return true;
+        }
+        catch (EntryPointNotFoundException ex)
+        {
+            error = $"JIT profiler export missing in {DllName}: {ex.Message}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+    }
+
+    public static void JitUninstall()
+    {
+        if (!Available)
+            return;
+        try
+        {
+            EngineFixesJitUninstall();
+        }
+        catch
+        {
+            // Ignore during teardown.
+        }
+    }
+
+    public static void JitSetRecording(bool enabled)
+    {
+        if (!Available)
+            return;
+        EngineFixesJitSetRecording(enabled ? 1 : 0);
+    }
+
+    public static void JitSetPhase(bool inRaid)
+    {
+        if (!Available)
+            return;
+        EngineFixesJitSetPhase(inRaid ? 1 : 0);
+    }
+
+    public static void JitSetThreadSuppressed(bool suppressed)
+    {
+        if (!Available)
+            return;
+        EngineFixesJitSetThreadSuppressed(suppressed ? 1 : 0);
+    }
+
+    public static int JitDrain(JitRecord[] buffer, int capacity)
+    {
+        if (!Available || buffer == null || capacity <= 0)
+            return 0;
+        int cap = Math.Min(capacity, buffer.Length);
+        return EngineFixesJitDrain(buffer, cap);
+    }
+
+    public static void JitDiscardPending()
+    {
+        if (!Available)
+            return;
+        EngineFixesJitDiscardPending();
+    }
+
+    public static IntPtr JitMethodDeclaringType(IntPtr method)
+    {
+        if (!Available || method == IntPtr.Zero)
+            return IntPtr.Zero;
+        return EngineFixesJitMethodDeclaringType(method);
+    }
+
+    public static ulong JitDroppedCount()
+    {
+        if (!Available)
+            return 0UL;
+        try
+        {
+            return EngineFixesJitDroppedCount();
+        }
+        catch
+        {
+            return 0UL;
+        }
+    }
+
+    /// <summary>
+    /// Best-effort silencing of standalone <c>FuckThisJIT.Native.dll</c> if it was already loaded
+    /// during standalone plugin <c>Awake()</c> prior to auto-ejection.
+    /// </summary>
+    public static bool TrySilenceLegacyFtjNative()
+    {
+        try
+        {
+            IntPtr mod = GetModuleHandleW("FuckThisJIT.Native.dll");
+            if (mod == IntPtr.Zero)
+                return false;
+
+            IntPtr pSetRec = GetProcAddress(mod, "ftj_set_recording");
+            if (pSetRec != IntPtr.Zero)
+                Marshal.GetDelegateForFunctionPointer<FtjSetIntDelegate>(pSetRec)(0);
+
+            IntPtr pStopTelem = GetProcAddress(mod, "ftj_telemetry_stop");
+            if (pStopTelem != IntPtr.Zero)
+                Marshal.GetDelegateForFunctionPointer<FtjVoidDelegate>(pStopTelem)();
+
+            return true;
         }
         catch
         {

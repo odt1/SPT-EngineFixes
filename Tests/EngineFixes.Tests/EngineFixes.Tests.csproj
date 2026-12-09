@@ -32,6 +32,14 @@
     <Compile Include="..\..\Client\Systems\UnityBundleReader.cs" Link="Shared\UnityBundleReader.cs" />
     <Compile Include="..\..\Client\Systems\FlagPatchStream.cs" Link="Shared\FlagPatchStream.cs" />
     <Compile Include="..\..\Client\Systems\StreamableBundleIndex.cs" Link="Shared\StreamableBundleIndex.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitRecord.cs" Link="Shared\JitRecord.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitTimeSlice.cs" Link="Shared\JitTimeSlice.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitKeyText.cs" Link="Shared\JitKeyText.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitTypeKey.cs" Link="Shared\JitTypeKey.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitMethodKey.cs" Link="Shared\JitMethodKey.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitReflectionKeys.cs" Link="Shared\JitReflectionKeys.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitMethodStore.cs" Link="Shared\JitMethodStore.cs" />
+    <Compile Include="..\..\Client\Core\JitPrewarm\JitMethodStoreFile.cs" Link="Shared\JitMethodStoreFile.cs" />
   </ItemGroup>
 
   <PropertyGroup Condition="Exists('$(SptRoot)BepInEx\core\Mono.Cecil.dll') and Exists('$(SptRoot)BepInEx\core\MonoMod.Utils.dll')">
