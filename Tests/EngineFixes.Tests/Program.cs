@@ -125,6 +125,44 @@ internal static class Program
         Run("Native PatchBytesSafe concurrent patchers + thread churn", TestNativePatchBytesSafeConcurrentAndChurn);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
         Run("Native CombineMipBatches AVX2 & SSE2 exact IEEE-754 parity", TestNativeMipCombineParity);
+        Run("JobBudgetMath ticks, sentinel & floor clamp", BotAndAudioTests.TestJobBudgetTicks);
+        Run("JobBudgetState adopt-native, re-cap & restore lifecycle", BotAndAudioTests.TestJobBudgetCapLifecycle);
+        Run("JobBudgetState never raises above native", BotAndAudioTests.TestJobBudgetNeverRaises);
+        Run("JobBudgetState restore rules (off, vanilla sentinel, foreign write, gone)", BotAndAudioTests.TestJobBudgetRestoreRules);
+        Run("AudioLoadingMath batch size sentinel, clamp & map-loading gate", BotAndAudioTests.TestAudioBatchSizeMapping);
+        Run("BotSpawnPolicy profile delay constant & missing debug file cache", BotAndAudioTests.TestBotSpawnWaitDecisions);
+#if HAS_MONOMOD
+        Run("BotAudioIlPatcher manipulators fail closed on foreign shapes & match live game IL", BotAndAudioTests.TestBotAudioIlManipulators);
+#endif
+        Run("MipFixes camera, GPU-driven & decal biases keep the texture quality term in every mode", MipFixesTests.TestStreamingBiasKeepsQualityTerm);
+        Run("MipFixes decal resync expires after the cap and recopies only improved slices", MipFixesTests.TestDecalResyncExpiryRules);
+        Run("MipFixes pin target follows active mipmap limit", MipFixesTests.TestPinTargetFollowsActiveMipmapLimit);
+        Run("MipFixes residency & request re-assert rules", MipFixesTests.TestResidencyAndReassertRules);
+        Run("MipFixes decal slice copy branches", MipFixesTests.TestDecalSliceCopyBranches);
+        Run("MipFixes icon capture flag is only released when no other render can own it", MipFixesTests.TestIconCaptureFlagReleaseOwnership);
+        Run("Loading frame limit sentinels (0 vanilla, 1-59 -> 60, clamp 360) & priority/frame-cap wants", LoadingTests.TestFrameLimitSentinels);
+        Run("Loading lease restores only an unchanged applied value (external change wins)", LoadingTests.TestLeaseRestoresOnlyUnchangedValue);
+        Run("Loading lease is level-triggered (live retarget, live off/on, foreign write)", LoadingTests.TestLeaseIsLevelTriggered);
+        Run("SceneSchedulePolicy mode precedence (bounded beats parallel) & window clamp", LoadingTests.TestSceneModeResolution);
+        Run("Bounded scenes never launch index 0, honor window & submission order", LoadingTests.TestBoundedScheduleOrderWindowAndFirstScene);
+        Run("Bounded scenes single-scene preset & window above 4", LoadingTests.TestBoundedScheduleSingleSceneAndWindowClamp);
+        Run("Bounded scenes cancel drains in-flight loads without admitting more", LoadingTests.TestBoundedScheduleCancelDrainsInFlight);
+        Run("Bounded scenes launch/scene faults drain then surface", LoadingTests.TestBoundedScheduleScopeEndAndFaults);
+        Run("Bounded scenes scope ending mid-preset finishes the remaining scenes sequentially; token cancel still stops", LoadingTests.TestBoundedScheduleScopeEndFinishesVanillaWay);
+#if HAS_MONOMOD
+        Run("SceneProbeIlPatcher single call site rewrite preserves async catch-leave", LoadingTests.TestSceneProbeIlRewrite);
+#endif
+        Run("StreamableBundles LZ4 block decoder known vectors", StreamableBundleTests.TestLz4DecoderKnownVectors);
+        Run("StreamableBundles LZ4 block decoder rejects malformed blocks", StreamableBundleTests.TestLz4DecoderRejectsMalformedBlocks);
+        Run("StreamableBundles reader finds exact flag offsets (padding, multi-entry, inline blobs)", StreamableBundleTests.TestBundleReaderFindsFlagOffsets);
+        Run("StreamableBundles reader eligibility rules", StreamableBundleTests.TestBundleReaderEligibilityRules);
+        Run("StreamableBundles reader block info layouts (raw/LZ4, info at start/end)", StreamableBundleTests.TestBundleReaderBlockInfoLayouts);
+        Run("StreamableBundles reader yields nothing or throws for what it cannot read", StreamableBundleTests.TestBundleReaderRejectsWhatItCannotRead);
+        Run("StreamableBundles flag stream only turns 0 into 1 across seek/read boundaries", StreamableBundleTests.TestFlagPatchStreamOnlyTurnsZeroIntoOne);
+        Run("StreamableBundles index line round trip & malformed lines", StreamableBundleTests.TestIndexLineRoundTripAndMalformedLines);
+        Run("StreamableBundles index scope, staleness & atomic persistence", StreamableBundleTests.TestIndexScopeStalenessAndPersistence);
+        Run("StreamableBundles index scan rules (rescan only stale, failures, cancellation)", StreamableBundleTests.TestIndexScanRules);
+        Run("StreamableBundles live item bundles report only zero flag bytes", StreamableBundleTests.TestLiveItemBundlesReportOnlyZeroFlagBytes);
         Run("BepInEx config section & key character validation", TestBepInExConfigKeys);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
@@ -1914,7 +1952,7 @@ internal static class Program
             Assert(val.IndexOfAny(forbidden) < 0, $"Forbidden char in section '{val}'");
             sectionCount++;
         }
-        Assert(sectionCount == 7, $"Expected 7 config sections, found {sectionCount}");
+        Assert(sectionCount == 8, $"Expected 8 config sections, found {sectionCount}");
 
         int totalBindCalls = Regex.Matches(src, @"\bBind(?:Standard|Advanced)\(config,").Count;
         int keyCount = 0;
@@ -2142,6 +2180,7 @@ internal static class Program
         using var asmCSharp = new PeMetaIndex(Path.Combine(managedDir, "Assembly-CSharp.dll"));
         using var sptCustom = new PeMetaIndex(Path.Combine(sptPluginsDir, "spt-custom.dll"));
         using var unityCore = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.CoreModule.dll"));
+        using var unityAudio = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.AudioModule.dll"));
         using var unityImgui = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.IMGUIModule.dll"));
         using var unityPost = new PeMetaIndex(Path.Combine(managedDir, "Unity.Postprocessing.Runtime.dll"));
         using var sysDll = new PeMetaIndex(Path.Combine(managedDir, "System.dll"));
@@ -2288,6 +2327,14 @@ internal static class Program
         CheckF(asmCSharp, "TextureQuadTree", "ThreadSkipJob");
         CheckM(asmCSharp, "StaticDeferredDecalRenderer", "get_Instance", 0);
         CheckF(asmCSharp, "StaticDeferredDecalRenderer", "_texturesQuadTrees");
+        CheckM(asmCSharp, "StaticDeferredDecalDrawInstance", "CreateTextureArray", 5, new[] { "textureArray", "width", "height", "format", "textureID" });
+        CheckF(asmCSharp, "StaticDeferredDecalDrawInstance", "_materials");
+        CheckM(asmCSharp, "ItemIconCreator", "RenderModel", 2, new[] { "item", "spriteFactory" });
+        CheckF(asmCSharp, "IconCreatorBase`2", "_memoryCacheIndex");
+        CheckF(asmCSharp, "IconCreatorBase`2", "_isIconCreating");
+        CheckM(asmCSharp, "IconsHash", "GetItemHash", 1, new[] { "item" });
+        CheckM(asmCSharp, "ItemIcon", "get_Sprite", 0);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsGroup", "TextureQualityToMipBias", 1, new[] { "quality" });
         CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "LoadPresetAsync", 1);
         CheckM(asmCSharp, "EFT.ModernLoadScenesFromPreset", "Load", 1);
         CheckM(unityCore, "UnityEngine.Texture2D", "get_loadAllMips", 0);
@@ -2446,6 +2493,49 @@ internal static class Program
         CheckF(asmCSharp, "EFT.Impostors.ImpostorsRenderer", "_drawInstance");
         CheckF(asmCSharp, "EFT.Impostors.ImpostorsRenderer", "_impostorsArray");
         CheckF(asmCSharp, "EFT.Impostors.ImpostorsDrawInstance", "_materialLoader");
+
+        // BotSpawnOpt, AudioLoadingOpt, JobBudgetOpt
+        CheckM(asmCSharp, "EFT.Game.Spawning.SpawnPointsCollection", "CreateFromScene", 2);
+        CheckM(asmCSharp, "EFT.Game.Spawning.SpawnPointsCollection", "FixSpawns", 4, new[] { "logger", "markers", "zones", "parameters" });
+        CheckM(asmCSharp, "EFT.Game.Spawning.SpawnPointMarker", "Create", 2);
+        CheckM(asmCSharp, "FindObjectsProxy", "FindUnityObjectsOfType", 0);
+        CheckM(asmCSharp, "InGameMemoryManagement", "Collect", 5);
+        CheckM(asmCSharp, "InGameMemoryManagement", "GetTotalAllocatedMemoryGB", 0);
+        CheckM(asmCSharp, "BotProfileClient", "LoadBots", 1);
+        CheckM(asmCSharp, "DebugBotData", "Load", 0);
+        CheckM(asmCSharp, "Audio.SpatialSystem.AudioBakeDataReader", "get_HasReachedMaxIterationsPerFrame", 0);
+        CheckM(asmCSharp, "WeaponSoundPlayer", "Init", 1);
+        CheckF(asmCSharp, "WeaponSoundPlayer", "_aimingSoundsBank");
+        CheckF(asmCSharp, "WeaponSoundPlayer", "_verticalMountSounds");
+        CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "get_FrameTicks", 0);
+        CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "set_FrameTicks", 1);
+        CheckM(unityAudio, "UnityEngine.AudioSource", "Play", 1);
+        CheckM(unityAudio, "UnityEngine.AudioSource", "PlayHelper", 2, new[] { "source", null! });
+        CheckM(unityAudio, "UnityEngine.AudioSource", "PlayOneShotHelper", 3, new[] { "source", "clip", null! });
+
+        // LoadingFixes, SceneLoadOpt
+        CheckM(asmCSharp, "EFT.TarkovApplication", "LocalGameMatching", 2, new[] { "timeAndWeather", "inTransition" });
+        CheckM(asmCSharp, "EFT.TarkovApplication", "NetworkGameMatching", 2);
+        CheckM(asmCSharp, "EFT.TarkovApplication", "GameReconnect", 5);
+        CheckM(asmCSharp, "EFT.TarkovApplication", "LoadMapAndData", 4);
+        CheckM(asmCSharp, "EFT.Utilities.ClientMetricsEvents", "SetGameStarted", 0);
+        CheckM(asmCSharp, "EFT.ObjectsFactory", "LoadBundlesAndCreatePools", 6, new[] { "pools" });
+        CheckM(asmCSharp, "EFT.BaseLocalGame`1", "SpawnLoot", 1);
+        CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "Execute", 7, new[] { null!, null!, null!, "loadInParallelMode", "allowSceneActivation" });
+        CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "DirectLoadCoroutine", 2, new[] { "scenes", "progress" });
+        CheckM(asmCSharp, "EFT.LoadScenesFromPresetOperation", "ParallelLoadCoroutine", 2);
+        CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_allowSceneActivation");
+        CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_cancellationToken");
+        CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_loadSceneOperations");
+        CheckF(asmCSharp, "EFT.LoadScenesFromPresetOperation", "_assetsManager");
+        CheckM(asmCSharp, "EFT.AssetsManager.AssetsManager", "LoadScene", 5, new[] { null!, null!, null!, "allowSceneActivation" });
+        CheckM(asmCSharp, "EFT.AssetsManager.AssetsManager+LoadSceneOperation", "Coroutine", 6);
+        CheckM(asmCSharp, "EFT.AssetsManager.BundlesManager", "LoadBundleAsync", 2);
+        CheckM(asmCSharp, "EFT.AssetsManager.BundlesManager", "get_DownloadingUrl", 0);
+        CheckM(asmCSharp, "EFT.AssetsManager.BundlesManager", "get_Manifest", 0);
+        CheckF(asmCSharp, "EFT.AssetsManager.BundlesManager", "_bundles");
+        CheckF(asmCSharp, "EFT.AssetsManager.BundlesManager", "_loadBundleOperations");
+        CheckF(sptCustom, "SPT.Custom.Utils.BundleManager", "Bundles");
 
         Console.WriteLine($"       Verified {checkedCount} critical EFT/Unity/SPT PE metadata targets against live DLLs");
     }
