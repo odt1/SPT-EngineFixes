@@ -803,6 +803,10 @@ internal static class MipStreamingFix
             if (now - _lastBudgetReconcileTime >= BudgetReconcileIntervalSec)
             {
                 _lastBudgetReconcileTime = now;
+                // EFT can settle its texture quality setting without another ChangeTexturesQuality call (seen at
+                // startup: the last call carried High while the setting ended on Medium), so re-derive the
+                // limit from the live setting here; it writes only when the value differs.
+                ReconcileMipLimit(streamingActive: true, GetCurrentTextureQuality());
                 ReconcileMemoryBudgetOnly();
                 if (now - _lastBudgetLogTime >= BudgetStatusLogIntervalSec)
                     LogActiveBudgetStatus(now);
@@ -2262,7 +2266,15 @@ internal static class MipStreamingFix
                 if (QualitySettings.globalTextureMipmapLimit != limit)
                     QualitySettings.globalTextureMipmapLimit = limit;
                 if (changed)
+                {
+                    if (Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value)
+                    {
+                        _log?.LogInfo($"[MipStreamingFix] Texture quality {quality} applied as mipmap limit {limit} "
+                            + $"(nonStream={Texture.nonStreamingTextureMemory / (1024UL * 1024UL)} MB at apply time).");
+                    }
+
                     OnMipLimitModeChanged();
+                }
                 return;
             }
 
@@ -2287,6 +2299,8 @@ internal static class MipStreamingFix
         _ownedMipLimit = 0;
         if (streamingActive && QualitySettings.globalTextureMipmapLimit != 0)
             QualitySettings.globalTextureMipmapLimit = 0;
+        if (Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value)
+            _log?.LogInfo("[MipStreamingFix] Texture quality mipmap limit released (back to EFT's value).");
         OnMipLimitModeChanged();
     }
 
