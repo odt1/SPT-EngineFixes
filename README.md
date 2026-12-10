@@ -147,15 +147,15 @@ Removes avoidable waiting and repeated work while a raid loads, and bot-spawn st
 
 ## Credits
 
-The BTR, planted tripwire, post-death transform sync and first-person sway fixes are ported from **FuckThesePhysics** by rootdarkarchon.
+The BTR, planted tripwire, post-death transform sync, first-person sway fixes, raid loading, bot spawn delay fix, decal/icon recovery, texture-quality limit, streamable item texture, and menu JIT script prewarming features were folded in from **rootdarkarchon**'s **FuckThesePhysics**, **FuckThisLoadingScreen** and **FuckThisJIT**. Thank you my friend!🫡
 
-Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with *a ton* of custom new features and fixes bolted on top.
+---
+
+Many ideas and research initially came from [**Smoothie**](https://sp-mod.com/mod/3132/smoothie) (HUGE thank you **morphox** for inspiration!) and cleanly re-implemented from binary/decomp ground truth from scratch (including fixing upstream issues) with **~10x** of custom new features and fixes bolted on top.
 
 But, **Smoothie** shipped with **12 game-breaking bugs** (hard crashes, corrupted low-level engine patches, thread-sync bugs that scramble swapped data buffers, permanently bricked recycled weapons, corpses waking their ragdoll animation rigs back up, completely broken bot movement in `SAIN` and `ORBIT`, network crashes when exiting to the main menu, missing building boundaries turning whole structures invisible like a wallhack, and a garbage-collector leak that permanently traps dead object references) plus **17 major bugs** that account for *every single issue players have reported* - including broken bot AI that persists even after you turn off bot animation throttling.
 
 **EngineFixes** has none of those.
-
-Raid loading, bot spawn, decal/icon recovery, texture-quality limit, streamable item texture, and menu script prewarming features were folded in from **rootdarkarchon**'s **FuckThisLoadingScreen** and **FuckThisJIT**, which they replace.
 
 ## Disclaimer!
 
@@ -177,6 +177,33 @@ Raid loading, bot spawn, decal/icon recovery, texture-quality limit, streamable 
 
 > [!NOTE]
 > **Upgrading from an older release**: Delete `BepInEx/config/com.odt.enginefixes.cfg` or reset your `EngineFixes` configuration in the `F12` menu if you want a completely fresh config file with the new labels and defaults (existing configs still load safely).
+
+## ❗️LETHAL BOT ISSUES
+
+You've all seen the video where look and turning speed, ADS overswing and other systems are directly bound to your FPS? Sooo...
+
+I ran a full code audit of `EngineFixes 0.30.0` (*AGAIN*) and confirmed zero direct changes to bot aiming, ballistics, hitboxes, foliage/cover occlusion, or AI vision, and zero conflicts with `SAIN`, `COMET`, or `ORBIT`.
+
+Instead, **higher FPS itself triggers real framerate-dependent bugs already sitting inside the base game and `SAIN 4.5.1`**❗️
+
+At ~40-50 FPS those bugs stayed mostly hidden (or actually made bots slower than intended). Crossing **60-120+ FPS** turns them on all at once:
+
+- **Moving Scavs lose their accuracy and aim-time penalties completely above 50-72 FPS** (base game bug, also triggered under `SAIN`).
+- **Bots snap onto you and track your movement 2x-3.6x faster** (`SAIN 4.5.1` bug).
+- **Bot weapon recoil resets 2x-3.6x faster** (`SAIN 4.5.1` bug; `COMET` fixes this for PMCs and AI Player Scavs, **not** regular Scavs).
+- **Bots crouch, stand, and lean around corners 2x-3x faster** (base game + `SAIN 4.5.1` bug; again unpatched for regular Scavs in `COMET`).
+- **Bots check line-of-sight on peeking body parts up to 1.8x more often** (`SAIN 4.5.1` coroutine timing).
+
+---
+
+For now, the best course of action for players would be:
+- Raise global **Scatter Multiplier** (e.g., `+20%` to `+40%`) and **Aim Time / Faster CQB** multipliers slightly.
+- Lower `SAIN`'s **Steering / Turn Smoothing** values (scale them down proportionally to your FPS increase, use A/B disable feature in `F12` menu to measure the FPS difference in realtime).
+- Adjust `SAIN`'s target weights toward stomach/limbs from head/eyes.
+
+---
+
+Here is the [full technical report](docs/fps-bot-lethality-report.md), every finding should be obviously confirmed individually, but the whole picture stands.
 
 ## Practical Troubleshooting Guide
 
@@ -214,7 +241,7 @@ Almost every setting below can be toggled live in `F12` without restarting (chec
 - **Companion client mods**: Composes cleanly with community mods `ozen.Foldables`, `tarkin.doordash` (automatic `HitCollider` trigger yield), `EuroDollarsrublesconverter`, `CaliberUnderName` (those were the only ones that needed specific workarounds on my 100+ client modlist).
 - **Other**: `VRAM Cleaner`, `SPT Speedups`, all **matsix** mods. With `The Bot Loading Freeze Fix` installed, EngineFixes leaves the spawn-point bot zone lookup to it and keeps its other loading fixes. For `Brighter Interiors` disable `Remove redundant per-frame memory allocations`.
 - **Dark's F-This Series**:
-    - SUPERSEDED (auto-disabled at startup; safe to delete standalone copies):
+    - BUILT-IN (auto-disabled at startup; safe to delete standalone copies):
         - F-ThisLoadingScreen: Its loading, bot-spawn and texture features now ship in EngineFixes (sections 3 and 8). If standalone F-ThisLoadingScreen is still installed, EngineFixes automatically disables and unpatches it at startup so EngineFixes' updated code runs cleanly (failing closed if teardown fails); you can safely delete `BepInEx/plugins/FuckThisLoadingScreen`.
         - F-ThesePhysics: Its BTR, tripwire, post-death transform sync, and first-person sway features now ship in EngineFixes (section 4). If standalone F-ThesePhysics is still installed, EngineFixes automatically disables and unpatches it at startup so EngineFixes' updated code runs cleanly (failing closed if teardown fails); you can safely delete `BepInEx/plugins/FuckThesePhysics`.
         - F-ThisJIT: Its menu script prewarming now ships in EngineFixes (section 5, folded into `EngineFixesNative.dll` with automatic one-time import of your existing `BepInEx/config/FuckThisJIT/cache/methods.tsv`). If standalone F-ThisJIT is still installed, EngineFixes automatically disables and unpatches it and silences its native recording flags at startup; delete `BepInEx/plugins/FuckThisJIT` to also remove its idle native profiler DLL from startup.
