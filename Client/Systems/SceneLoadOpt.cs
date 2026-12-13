@@ -84,6 +84,7 @@ internal static class SceneLoadOpt
     {
         _initialized = false;
         _parallelDepth = 0;
+        _pendingParallelCommits = 0;
 
         // A committed preset that has not queued its scenes yet would stall once the patches are gone: send it down the native sequential path.
         foreach (LoadScenesFromPresetOperation operation in ParallelPresets.Drain())
@@ -234,13 +235,13 @@ internal static class SceneLoadOpt
     }
 
     /// <summary>Commits a preset whose parallel flag <see cref="PresetPrefix"/> switched on and closes its pending window.</summary>
-    private static void PresetFinalizer(bool __runOriginal, LoadScenesFromPresetOperation? __result, bool __state)
+    private static void PresetFinalizer(Exception? __exception, LoadScenesFromPresetOperation? __result, bool __state)
     {
         if (!__state)
             return;
 
         _pendingParallelCommits--;
-        if (__runOriginal && __result != null)
+        if (__exception == null && __result != null && __result._loadParallel)
             ParallelPresets.Commit(__result);
     }
 
