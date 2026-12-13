@@ -462,9 +462,10 @@ EXPORT int EngineFixesPatchBytesSafe(void *target, const uint8_t *bytes, size_t 
 
 #endif
 
-#define ENGINEFIXES_CPU_AVX2   (1u << 0)
-#define ENGINEFIXES_CPU_SSE41  (1u << 1)
-#define ENGINEFIXES_CPU_POPCNT (1u << 2)
+#define ENGINEFIXES_CPU_AVX2          (1u << 0)
+#define ENGINEFIXES_CPU_SSE41         (1u << 1)
+#define ENGINEFIXES_CPU_POPCNT        (1u << 2)
+#define ENGINEFIXES_CPU_INVARIANT_TSC (1u << 3)
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 
@@ -509,12 +510,135 @@ EXPORT uint32_t EngineFixesCpuFeatures(void)
         }
     }
 
+    unsigned int extMax = 0, extB = 0, extC = 0, extD = 0;
+    __cpuid(0x80000000u, extMax, extB, extC, extD);
+    if (extMax >= 0x80000007u)
+    {
+        __cpuid(0x80000007u, eax, ebx, ecx, edx);
+        if ((edx & (1u << 8)) != 0)
+            features |= ENGINEFIXES_CPU_INVARIANT_TSC;
+    }
+
     return features;
 }
+
+static uint64_t read_tsc_serialized(void)
+{
+    uint32_t lo, hi;
+    __asm__ __volatile__(
+        "lfence\n\t"
+        "rdtsc"
+        : "=a"(lo), "=d"(hi)
+        :
+        : "memory"
+    );
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+#ifdef _WIN32
+static volatile LONG64 g_cached_tsc_per_us = 0;
+
+static int read_qpc_bracketed(LARGE_INTEGER *qpcOut, uint64_t *tscMidOut)
+{
+    uint64_t tPre = read_tsc_serialized();
+    if (!QueryPerformanceCounter(qpcOut))
+        return 0;
+    uint64_t tPost = read_tsc_serialized();
+    if (tPost < tPre || (tPost - tPre) > 100000ULL)
+        return 0;
+    *tscMidOut = tPre + ((tPost - tPre) >> 1);
+    return 1;
+}
+
+EXPORT uint64_t EngineFixesCalibrateTscPerUs(void)
+{
+    LONG64 cached = InterlockedCompareExchange64(&g_cached_tsc_per_us, 0, 0);
+    if (cached > 0)
+        return (uint64_t)cached;
+
+    if ((EngineFixesCpuFeatures() & ENGINEFIXES_CPU_INVARIANT_TSC) == 0)
+        return 0;
+
+    LARGE_INTEGER freq;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
+        return 0;
+
+    // Collect 3 clean bracketed 2 ms samples (up to 9 attempts), rejecting preempted
+    // endpoints (> 100k cycles per QPC call) or > 5 ms windows, and cache their median.
+    // Fails closed (returns 0 without caching) if 3 clean samples cannot be collected.
+    LONG64 targetTicks = freq.QuadPart / 500;
+    if (targetTicks < 1)
+        targetTicks = 1;
+    LONG64 maxWindowTicks = freq.QuadPart / 200;
+    if (maxWindowTicks < targetTicks * 2)
+        maxWindowTicks = targetTicks * 2;
+
+    uint64_t samples[3];
+    int good = 0;
+
+    for (int attempt = 0; attempt < 9 && good < 3; attempt++)
+    {
+        LARGE_INTEGER q0, q1;
+        uint64_t t0 = 0, t1 = 0;
+        if (!read_qpc_bracketed(&q0, &t0))
+            continue;
+
+        for (;;)
+        {
+            __asm__ __volatile__("pause" ::: "memory");
+            if (!QueryPerformanceCounter(&q1))
+                return 0;
+            if (q1.QuadPart - q0.QuadPart >= targetTicks)
+                break;
+        }
+
+        if (!read_qpc_bracketed(&q1, &t1))
+            continue;
+
+        LONG64 dq = q1.QuadPart - q0.QuadPart;
+        if (dq <= 0 || dq > maxWindowTicks || t1 <= t0)
+            continue;
+
+        uint64_t dt = t1 - t0;
+        double us = ((double)dq * 1000000.0) / (double)freq.QuadPart;
+        if (us <= 0.0)
+            continue;
+
+        double rate = (double)dt / us;
+        if (rate < 100.0 || rate > 20000.0)
+            continue;
+
+        samples[good++] = (uint64_t)(rate + 0.5);
+    }
+
+    if (good < 3)
+        return 0;
+
+    // Median of 3 samples
+    uint64_t a = samples[0], b = samples[1], c = samples[2];
+    if (a > b) { uint64_t tmp = a; a = b; b = tmp; }
+    if (b > c) { uint64_t tmp = b; b = c; c = tmp; }
+    if (a > b) { uint64_t tmp = a; a = b; b = tmp; }
+    uint64_t median = b;
+
+    InterlockedExchange64(&g_cached_tsc_per_us, (LONG64)median);
+    return median;
+}
+#else
+EXPORT uint64_t EngineFixesCalibrateTscPerUs(void)
+{
+    return 0;
+}
+#endif
 
 #else
 
 EXPORT uint32_t EngineFixesCpuFeatures(void)
+{
+    return 0;
+}
+
+EXPORT uint64_t EngineFixesCalibrateTscPerUs(void)
 {
     return 0;
 }

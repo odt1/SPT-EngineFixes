@@ -17,6 +17,8 @@
 #    - lastSlot >= bitCapacity while removedSlot < bitCapacity (removedSlot clears, no OOB)
 #    - both >= bitCapacity (no OOB)
 #    - bitCapacity == 0 / bitsPtr == NULL / ctrl == NULL (safe no-op)
+#    - Wave A1 multi-manager guard: secondary LODGroupManager (rdi != *globalMgrSlot),
+#      globalMgrSlot == NULL, and *globalMgrSlot == NULL must leave bitset 100% untouched
 #    - adjacent bits within the same byte & neighboring bytes untouched
 #    - byte/word/chunk boundaries (0, 1, 7, 8, 31, 32, 63, 64, 255, 256, cap-1, cap)
 #    - full callee-saved GPR + xmm6..xmm15 + rsp + [rsp+0x70] rbx reload verification.
@@ -49,8 +51,9 @@ start = syms['lod_remove_sync']
 end = syms['lod_remove_sync_end']
 back_slot = syms['lod_remove_sync_back_slot'] - start
 cell_slot = syms['lod_remove_sync_cell_slot'] - start
+global_mgr_slot = syms['lod_remove_sync_global_mgr_slot'] - start
 assert start == 0, f'unexpected start {start}'
-assert back_slot % 8 == 0 and cell_slot % 8 == 0
+assert back_slot % 8 == 0 and cell_slot % 8 == 0 and global_mgr_slot % 8 == 0
 
 raw = open(bin_path, 'rb').read()
 assert len(raw) >= end
@@ -84,10 +87,12 @@ def parse_const(name):
     assert m, f'missing const {name} in UnityLodLoopV2Patch.cs'
     return int(m.group(1), 16)
 
-assert parse_const('RemoveTargetRva') == 0x4FD7A0
-assert parse_const('RemoveBackRva')   == 0x4FD7A5
-assert parse_const('RemoveBackSlot')  == back_slot
-assert parse_const('RemoveCellSlot')  == cell_slot
+assert parse_const('GlobalMgrRva')        == 0x1CF96A0
+assert parse_const('RemoveTargetRva')     == 0x4FD7A0
+assert parse_const('RemoveBackRva')       == 0x4FD7A5
+assert parse_const('RemoveBackSlot')      == back_slot
+assert parse_const('RemoveCellSlot')      == cell_slot
+assert parse_const('RemoveGlobalMgrSlot') == global_mgr_slot
 
 def parse_byte_array(name):
     m = re.search(rf'{re.escape(name)}\s*=\s*\{{(.*?)\}}\s*;', src, re.S)
@@ -122,6 +127,7 @@ with open(out_h, 'w', encoding='utf-8') as f:
     f.write(f'static const unsigned char remove_routine[{len(asm)}] = {{{",".join(str(b) for b in asm)}}};\n')
     f.write(f'#define REMOVE_BACK_SLOT 0x{back_slot:X}\n')
     f.write(f'#define REMOVE_CELL_SLOT 0x{cell_slot:X}\n')
+    f.write(f'#define REMOVE_GLOBAL_MGR_SLOT 0x{global_mgr_slot:X}\n')
 
 print(f'bytes OK: RemoveOriginal (5B @ 0x4FD7A0) matches DLL; RemoveRoutine ({len(asm)}B, {len(insns)} baseline insns) matches lod_remove_sync.s & UnityLodLoopV2Patch.cs')
 EOF
@@ -260,13 +266,14 @@ struct BitsetControl {
 extern void run_remove_sync(void *cave, void *mgr, uint64_t removedSlot, uint64_t saved_rbx_val, uint64_t *regs_out);
 extern char remove_sync_back[];
 
-static void *alloc_cave(struct BitsetControl *ctrl)
+static void *alloc_cave(struct BitsetControl *ctrl, void **global_mgr_slot)
 {
     uint8_t *mem = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!mem) { fprintf(stderr, "VirtualAlloc failed\n"); exit(1); }
     memcpy(mem, remove_routine, sizeof(remove_routine));
     *(uint64_t *)(mem + REMOVE_BACK_SLOT) = (uint64_t)(uintptr_t)remove_sync_back;
     *(uint64_t *)(mem + REMOVE_CELL_SLOT) = (uint64_t)(uintptr_t)ctrl;
+    *(uint64_t *)(mem + REMOVE_GLOBAL_MGR_SLOT) = (uint64_t)(uintptr_t)global_mgr_slot;
     DWORD oldp;
     VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &oldp);
     FlushInstructionCache(GetCurrentProcess(), mem, 4096);
@@ -326,11 +333,13 @@ static void run_case(const char *tag, uint32_t cap, uint64_t removed, uint64_t l
         }
     }
 
-    struct BitsetControl ctrl = { 42, cap, cap ? got : NULL };
-    void *cave = alloc_cave(&ctrl);
     struct FakeLodManager mgr;
     memset(&mgr, 0, sizeof(mgr));
     mgr.count = last_slot;
+    void *global_mgr = &mgr;
+
+    struct BitsetControl ctrl = { 42, cap, cap ? got : NULL };
+    void *cave = alloc_cave(&ctrl, &global_mgr);
 
     uint64_t regs[29];
     uint64_t want_rbx = 0xCAFEBABE12345678ULL ^ seed;
@@ -370,20 +379,56 @@ int main(void)
     /* cap == 0 */
     run_case("cap_zero", 0, 5, 10, 123);
 
-    /* ctrl == NULL and bitsPtr == NULL */
+    /* ctrl == NULL, bitsPtr == NULL, and Wave A1 multi-manager guard tests */
     {
         struct FakeLodManager mgr = { {0}, 10 };
+        struct FakeLodManager secondary_mgr = { {0}, 10 };
+        void *global_mgr = &mgr;
+        void *null_global_mgr = NULL;
         uint64_t regs[29];
-        void *cave_null = alloc_cave(NULL);
+        void *cave_null = alloc_cave(NULL, &global_mgr);
         run_remove_sync(cave_null, &mgr, 5, 0xABCDULL, regs);
         verify_regs("ctrl_null", regs, &mgr, 5, 0xABCDULL);
         VirtualFree(cave_null, 0, MEM_RELEASE);
 
         struct BitsetControl ctrl_nb = { 1, 256, NULL };
-        void *cave_nb = alloc_cave(&ctrl_nb);
+        void *cave_nb = alloc_cave(&ctrl_nb, &global_mgr);
         run_remove_sync(cave_nb, &mgr, 5, 0xDCBAULL, regs);
         verify_regs("bits_null", regs, &mgr, 5, 0xDCBAULL);
         VirtualFree(cave_nb, 0, MEM_RELEASE);
+
+        /* Secondary LODGroupManager (Terrain trees): MUST NOT touch global bitset! */
+        uint8_t bits_before[32], bits_test[32];
+        for (int i = 0; i < 32; i++) bits_before[i] = bits_test[i] = (uint8_t)(0x5Au ^ (i * 17));
+        struct BitsetControl ctrl_sec = { 7, 256, bits_test };
+        void *cave_sec = alloc_cave(&ctrl_sec, &global_mgr);
+        run_remove_sync(cave_sec, &secondary_mgr, 5, 0x1122334455667788ULL, regs);
+        verify_regs("secondary_mgr", regs, &secondary_mgr, 5, 0x1122334455667788ULL);
+        if (memcmp(bits_test, bits_before, sizeof(bits_test)) != 0) {
+            fprintf(stderr, "FAIL [secondary_mgr]: bitset mutated by non-global LODGroupManager!\n");
+            exit(1);
+        }
+        VirtualFree(cave_sec, 0, MEM_RELEASE);
+
+        /* *globalMgrSlot == NULL: MUST NOT touch bitset! */
+        void *cave_null_gm = alloc_cave(&ctrl_sec, &null_global_mgr);
+        run_remove_sync(cave_null_gm, &mgr, 5, 0x2233445566778899ULL, regs);
+        verify_regs("global_mgr_ptr_null", regs, &mgr, 5, 0x2233445566778899ULL);
+        if (memcmp(bits_test, bits_before, sizeof(bits_test)) != 0) {
+            fprintf(stderr, "FAIL [global_mgr_ptr_null]: bitset mutated when *globalMgrSlot == NULL!\n");
+            exit(1);
+        }
+        VirtualFree(cave_null_gm, 0, MEM_RELEASE);
+
+        /* globalMgrSlot == NULL: MUST NOT crash or touch bitset! */
+        void *cave_null_slot = alloc_cave(&ctrl_sec, NULL);
+        run_remove_sync(cave_null_slot, &mgr, 5, 0x33445566778899AAULL, regs);
+        verify_regs("global_mgr_slot_null", regs, &mgr, 5, 0x33445566778899AAULL);
+        if (memcmp(bits_test, bits_before, sizeof(bits_test)) != 0) {
+            fprintf(stderr, "FAIL [global_mgr_slot_null]: bitset mutated when globalMgrSlot == NULL!\n");
+            exit(1);
+        }
+        VirtualFree(cave_null_slot, 0, MEM_RELEASE);
     }
 
     /* Randomized 5000-step swap-remove fuzz test against ground-truth array */
@@ -393,10 +438,11 @@ int main(void)
         uint8_t truth[cap + 64];
         memset(bits, 0, sizeof(bits));
         memset(truth, 0, sizeof(truth));
-        struct BitsetControl ctrl = { 0, cap, bits };
-        void *cave = alloc_cave(&ctrl);
         struct FakeLodManager mgr;
         memset(&mgr, 0, sizeof(mgr));
+        void *global_mgr = &mgr;
+        struct BitsetControl ctrl = { 0, cap, bits };
+        void *cave = alloc_cave(&ctrl, &global_mgr);
         uint64_t count = cap + 32; /* starts above cap to test shrinking across cap boundary! */
         uint32_t rng = 0x13579BDFu;
         for (uint64_t i = 1; i < cap; i++) {
@@ -428,7 +474,7 @@ int main(void)
         VirtualFree(cave, 0, MEM_RELEASE);
     }
 
-    printf("harness OK: lod_remove_sync passed all boundary, null/cap, register, and 4127-step swap-remove fuzz tests\n");
+    printf("harness OK: lod_remove_sync passed all boundary, null/cap, A1 multi-manager guard, register, and 4127-step swap-remove fuzz tests\n");
     return 0;
 }
 EOF

@@ -57,7 +57,7 @@ internal static class LodGroupNative
     private const byte ForcedCullMask = 0x80;
 
     // Permanent 16-byte BitsetControl block layout shared with UnityLodLoopV2Patch:
-    //   [+0x00] uint32 passCounter (atomically incremented via lock xadd by lod_loop_v2.s)
+    //   [+0x00] uint32 passCounter (atomically incremented via lock xadd by lodloop.c / lod_loop_v3.s)
     //   [+0x04] uint32 bitCapacity (number of slot bits covered by bitsPtr; always multiple of 256; 0 = inactive)
     //   [+0x08] IntPtr bitsPtr     (page-aligned RW bitset buffer; never VirtualFree'd on growth)
     private const int InitialBitCapacity = 262144; // 32,768 bytes

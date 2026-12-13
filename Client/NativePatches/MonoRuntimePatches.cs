@@ -1,5 +1,7 @@
 using System;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
 using BepInEx.Logging;
 using EngineFixes.Config;
 using EngineFixes.Core;
@@ -11,17 +13,45 @@ namespace EngineFixes.NativePatches;
 /// 84118EDF9E7A43D6B39AAD583715AA2F1):
 /// - FastMonoWriteBarriers: GC_dirty_inner read-before-CAS fast path + mono_gc_wbarrier_set_field
 ///   leaf fast path when suspend policy == PREEMPTIVE (1).
+/// - FastMonoHashtableLookup: mono_conc_hashtable_lookup TSO fast path (RVA 0x8AAF0, keeps
+///   StoreLoad Fence #1, drops 5 redundant LoadLoad/LoadStore fences, inlines aligned hash and
+///   hazard-pointer lookup) + mono_jit_runtime_invoke MainThread 32 KB L1D direct-mapped cache
+///   (RVA 0x2943B9; tools/asm/mono_conc_ht.s).
 /// - SkipMonoCoopGcStubs: 4 cooperative-GC safe-region entry/exit stubs that always no-op under
 ///   Unity's preemptive suspend policy.
 /// </summary>
-internal static class MonoRuntimePatches
+internal static unsafe class MonoRuntimePatches
 {
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+    private static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr GetRootDomainDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr ReadMonoTlsDelegate(IntPtr tlsIndexPtr);
+
     internal const long GcDirtyRva = 0x4E5490;
     internal const long WbarrierRva = 0x1C5560;
     internal const long CoopGcEnterUnbalRva = 0x88110;
     internal const long CoopGcEnterInfoRva = 0x88190;
     internal const long CoopGcExitInternalRva = 0x884C0;
     internal const long CoopGcExitUnbalRva = 0x88790;
+
+    internal const long ConcHtRva = 0x8AAF0;
+    internal const long ConcHtSlowResumeRva = 0x8AB0D;
+    internal const long AlignedAddrHashRva = 0x195F10;
+    internal const long MonoTlsIndexRva = 0x75658C;
+    internal const long MonoHazardTableRva = 0x750D30;
+    internal const long RuntimeInvokeCallRva = 0x2943B9;
+
+    internal const int ConcHtEntryCaveSlot = 0x08;
+    internal const int RiCacheDataSlot = 0x80;
+    internal const int RiCacheLookupSlot = 0x88;
+    internal const int RiCacheBufferBytes = 32768;
+    internal const int RiCacheMainTlsOffset = 0x8000;
+    internal const int RiCacheRootHtOffset = 0x8008;
+    internal const int RiCacheDataAllocBytes = RiCacheBufferBytes + 64;
 
     // mono-2.0-bdwgc!GC_dirty_inner+0x20 (RVA 0x4E5490, 25B; tools/asm/gc_dirty_check.sh)
     internal static readonly byte[] GcDirtyOriginal =
@@ -172,6 +202,80 @@ internal static class MonoRuntimePatches
     {
         (0x28, 0x686718),
         (0x30, 0x884C0),
+    };
+
+    // Wave A7: mono_conc_hashtable_lookup (RVA 0x8AAF0..0x8AB0C, 29B) +
+    // mono_jit_runtime_invoke MainThread 32 KB L1D cache (RVA 0x2943B9, 5B; tools/asm/mono_conc_ht.s)
+    internal static readonly byte[] ConcHtOriginal =
+    {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8B, 0xF1, 0x4C, 0x8B, 0xEA, 0x48, 0x8B, 0xCA,
+    };
+
+    // tools/asm/mono_conc_ht.s -> conc_ht_entry..conc_ht_entry_end (29 bytes; cave slot at 0x08)
+    internal static readonly byte[] ConcHtEntry =
+    {
+        0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0x66, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    };
+
+    // tools/asm/mono_conc_ht.s -> conc_ht_cave..conc_ht_cave_end (312 bytes)
+    internal static readonly byte[] ConcHtCave =
+    {
+        0x48, 0x83, 0x79, 0x10, 0x00, 0x0F, 0x85, 0xE3, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x06, 0x01,
+        0x00, 0x00, 0x48, 0x39, 0x41, 0x08, 0x0F, 0x85, 0xD2, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x05, 0xFD,
+        0x00, 0x00, 0x00, 0x41, 0x8B, 0x00, 0x65, 0x4C, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00, 0x4D,
+        0x8B, 0x0C, 0xC1, 0x4D, 0x85, 0xC9, 0x0F, 0x84, 0xB2, 0x00, 0x00, 0x00, 0x4D, 0x63, 0x51, 0x24,
+        0x45, 0x85, 0xD2, 0x0F, 0x88, 0xA5, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x1D, 0xD8, 0x00, 0x00, 0x00,
+        0x4D, 0x8B, 0x1B, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0x92, 0x00, 0x00, 0x00, 0x4F, 0x8D, 0x14, 0x52,
+        0x4F, 0x8D, 0x1C, 0xD3, 0x89, 0xD0, 0xC1, 0xE8, 0x03, 0x69, 0xC0, 0xB1, 0x79, 0x37, 0x9E, 0x44,
+        0x69, 0xC0, 0xC9, 0x49, 0x03, 0x00, 0x69, 0xC0, 0x00, 0xD2, 0x1B, 0x00, 0x41, 0xC1, 0xF8, 0x10,
+        0x41, 0x31, 0xC0, 0x44, 0x89, 0x44, 0x24, 0x08, 0x48, 0x8B, 0x01, 0x49, 0x89, 0x03, 0xF0, 0x83,
+        0x4C, 0x24, 0x10, 0x00, 0x48, 0x3B, 0x01, 0x75, 0xEF, 0x44, 0x8B, 0x08, 0x41, 0xFF, 0xC9, 0x49,
+        0xC1, 0xE1, 0x04, 0x45, 0x89, 0xC2, 0x49, 0xC1, 0xE2, 0x04, 0x4D, 0x21, 0xCA, 0x48, 0x8B, 0x40,
+        0x08, 0x4E, 0x8B, 0x04, 0x10, 0x4D, 0x85, 0xC0, 0x74, 0x1B, 0x49, 0x39, 0xD0, 0x74, 0x09, 0x49,
+        0x83, 0xC2, 0x10, 0x4D, 0x21, 0xCA, 0xEB, 0xE9, 0x4A, 0x8B, 0x44, 0x10, 0x08, 0x49, 0xC7, 0x03,
+        0x00, 0x00, 0x00, 0x00, 0xC3, 0x49, 0x8B, 0x03, 0x48, 0x3B, 0x01, 0x75, 0x0A, 0x31, 0xC0, 0x49,
+        0xC7, 0x03, 0x00, 0x00, 0x00, 0x00, 0xC3, 0x44, 0x8B, 0x44, 0x24, 0x08, 0xEB, 0x9A, 0x48, 0x89,
+        0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83,
+        0xEC, 0x20, 0x49, 0x89, 0xCE, 0x49, 0x89, 0xD5, 0x48, 0x89, 0xD1, 0xFF, 0x25, 0x1F, 0x00, 0x00,
+        0x00, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    internal static readonly (int Offset, long Rva)[] ConcHtCaveSlots =
+    {
+        (0x118, AlignedAddrHashRva),
+        (0x120, MonoTlsIndexRva),
+        (0x128, MonoHazardTableRva),
+        (0x130, ConcHtSlowResumeRva),
+    };
+
+    // mono_jit_runtime_invoke RVA 0x2943B9: call 0x8AAF0 (5 bytes)
+    internal static readonly byte[] RiCacheCallOriginal =
+    {
+        0xE8, 0x32, 0x67, 0xDF, 0xFF,
+    };
+
+    // tools/asm/mono_conc_ht.s -> ri_cache_cave..ri_cache_cave_end (144 bytes; slots at 0x80, 0x88)
+    internal static readonly byte[] RiCacheCave =
+    {
+        0x4C, 0x8B, 0x15, 0x79, 0x00, 0x00, 0x00, 0x49, 0x3B, 0x9A, 0x00, 0x80, 0x00, 0x00, 0x75, 0x2E,
+        0x49, 0x3B, 0x8A, 0x08, 0x80, 0x00, 0x00, 0x75, 0x25, 0x66, 0xF7, 0x42, 0x20, 0x00, 0x02, 0x75,
+        0x1D, 0x89, 0xD0, 0xC1, 0xE8, 0x04, 0x69, 0xC0, 0xB1, 0x79, 0x37, 0x9E, 0xC1, 0xE8, 0x15, 0xC1,
+        0xE0, 0x04, 0x49, 0x39, 0x14, 0x02, 0x75, 0x0C, 0x49, 0x8B, 0x44, 0x02, 0x08, 0xC3, 0xFF, 0x25,
+        0x44, 0x00, 0x00, 0x00, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0x54, 0x24, 0x20, 0x48, 0x89, 0x44,
+        0x24, 0x28, 0xFF, 0x15, 0x30, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x1A, 0x4C, 0x8B, 0x15,
+        0x1C, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4C, 0x24, 0x20, 0x48, 0x8B, 0x54, 0x24, 0x28, 0x49, 0x89,
+        0x0C, 0x12, 0x49, 0x89, 0x44, 0x12, 0x08, 0x48, 0x83, 0xC4, 0x38, 0xC3, 0x0F, 0x1F, 0x40, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    // tools/asm/mono_conc_ht.s -> read_mono_tls..read_mono_tls_end (16 bytes)
+    internal static readonly byte[] ReadMonoTlsRoutine =
+    {
+        0x8B, 0x01, 0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x04, 0xC1, 0xC3,
     };
 
     private sealed class MonoPatchSlot
@@ -330,6 +434,19 @@ internal static class MonoRuntimePatches
     private static int _typeHashLoggedState = -1;
     private static int _writeBarriersLoggedCount = -1;
     private static int _coopGcLoggedCount = -1;
+    private static int _concHtLoggedCount = -1;
+
+    private static NativePatchEngine.BytePatch? _concHtPatch;
+    private static IntPtr _concHtCaveAddress;
+    private static bool _concHtFailed;
+
+    private static NativePatchEngine.BytePatch? _riCachePatch;
+    private static IntPtr _riCacheCaveAddress;
+    private static IntPtr _riCacheData;
+    private static IntPtr _readMonoTlsAddress;
+    private static ulong _capturedMainTls;
+    private static ulong _capturedRootHt;
+    private static bool _riCacheFailed;
 
     internal static bool IsTypeHashReady => _typeHashReady;
 
@@ -340,6 +457,11 @@ internal static class MonoRuntimePatches
         _typeHashLoggedState = -1;
         _writeBarriersLoggedCount = -1;
         _coopGcLoggedCount = -1;
+        _concHtLoggedCount = -1;
+        _concHtFailed = false;
+        _riCacheFailed = false;
+        _capturedMainTls = 0UL;
+        _capturedRootHt = 0UL;
 
         if (!_ready)
         {
@@ -349,6 +471,8 @@ internal static class MonoRuntimePatches
                 : "mono-2.0-bdwgc.dll build mismatch";
             if (Settings.FastMonoWriteBarriers != null)
                 RuntimeGate.MarkUnavailable(Settings.FastMonoWriteBarriers, reason);
+            if (Settings.FastMonoHashtableLookup != null)
+                RuntimeGate.MarkUnavailable(Settings.FastMonoHashtableLookup, reason);
             if (Settings.SkipMonoCoopGcStubs != null)
                 RuntimeGate.MarkUnavailable(Settings.SkipMonoCoopGcStubs, reason);
             return;
@@ -478,6 +602,242 @@ internal static class MonoRuntimePatches
             _coopGcLoggedCount = coopAppliedCount;
             log.LogInfo($"[MonoRuntimePatches] Coop-GC stubs: {(coopAppliedCount > 0 ? $"ON ({coopAppliedCount}/{CoopGcSlots.Length})" : "OFF")}");
         }
+
+        bool wantConcHt = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastMonoHashtableLookup);
+        SyncHashtableLookup(monoBase, wantConcHt, log);
+    }
+
+    private static void ZeroRiCacheBuffer()
+    {
+        if (_riCacheData == IntPtr.Zero)
+            return;
+
+        ulong* p = (ulong*)_riCacheData.ToPointer();
+        int qwords = RiCacheBufferBytes / 8;
+        for (int i = 0; i < qwords; i++)
+            p[i] = 0UL;
+    }
+
+    private static void SetRiCacheControl(ulong mainTls, ulong rootHt)
+    {
+        if (_riCacheData == IntPtr.Zero)
+            return;
+
+        byte* basePtr = (byte*)_riCacheData.ToPointer();
+        Volatile.Write(ref *(ulong*)(basePtr + RiCacheRootHtOffset), rootHt);
+        Volatile.Write(ref *(ulong*)(basePtr + RiCacheMainTlsOffset), mainTls);
+    }
+
+    private static bool TryResolveMainTlsAndRootHt(IntPtr monoBase, ManualLogSource log, out ulong mainTls, out ulong rootHt)
+    {
+        mainTls = 0UL;
+        rootHt = 0UL;
+
+        if (!RuntimeGate.IsMainThread)
+            return false;
+
+        try
+        {
+            IntPtr pGetRootDomain = GetProcAddress(monoBase, "mono_get_root_domain");
+            if (pGetRootDomain == IntPtr.Zero)
+            {
+                log.LogWarning("[MonoRuntimePatches] mono_get_root_domain export not found; skipping RuntimeInvokeCache.");
+                return false;
+            }
+
+            IntPtr rootDomain = Marshal.GetDelegateForFunctionPointer<GetRootDomainDelegate>(pGetRootDomain)();
+            if (rootDomain == IntPtr.Zero)
+            {
+                log.LogWarning("[MonoRuntimePatches] mono_get_root_domain returned null; skipping RuntimeInvokeCache.");
+                return false;
+            }
+
+            IntPtr runtimeInfo = *(IntPtr*)(rootDomain.ToInt64() + 0x1D8);
+            if (runtimeInfo == IntPtr.Zero)
+            {
+                log.LogWarning("[MonoRuntimePatches] root_domain->runtime_info is null; skipping RuntimeInvokeCache.");
+                return false;
+            }
+
+            IntPtr htPtr = *(IntPtr*)(runtimeInfo.ToInt64() + 0x48);
+            if (htPtr == IntPtr.Zero)
+            {
+                log.LogWarning("[MonoRuntimePatches] runtime_info->runtime_invoke_hash is null; skipping RuntimeInvokeCache.");
+                return false;
+            }
+
+            // Self-verify struct offsets against mono_aligned_addr_hash (0x195F10) and equal_func == NULL.
+            IntPtr expectedHashFunc = new IntPtr(monoBase.ToInt64() + AlignedAddrHashRva);
+            IntPtr actualHashFunc = *(IntPtr*)(htPtr.ToInt64() + 0x08);
+            IntPtr actualEqualFunc = *(IntPtr*)(htPtr.ToInt64() + 0x10);
+            if (actualHashFunc != expectedHashFunc || actualEqualFunc != IntPtr.Zero)
+            {
+                log.LogWarning($"[MonoRuntimePatches] runtime_invoke_hash metadata mismatch (hash=0x{actualHashFunc.ToInt64():X}, eq=0x{actualEqualFunc.ToInt64():X}); skipping RuntimeInvokeCache.");
+                return false;
+            }
+
+            if (_readMonoTlsAddress == IntPtr.Zero)
+            {
+                _readMonoTlsAddress = NativePatchEngine.AllocateCave("Mono.ReadMonoTls", ReadMonoTlsRoutine);
+                if (_readMonoTlsAddress == IntPtr.Zero)
+                {
+                    log.LogError("[MonoRuntimePatches] Failed to allocate ReadMonoTls helper; skipping RuntimeInvokeCache.");
+                    return false;
+                }
+            }
+
+            IntPtr tlsPtr = Marshal.GetDelegateForFunctionPointer<ReadMonoTlsDelegate>(_readMonoTlsAddress)(
+                new IntPtr(monoBase.ToInt64() + MonoTlsIndexRva));
+            if (tlsPtr == IntPtr.Zero)
+            {
+                log.LogWarning("[MonoRuntimePatches] MainThread Mono TLS pointer is null; skipping RuntimeInvokeCache.");
+                return false;
+            }
+
+            // Self-verify tlsPtr against mono_jit_runtime_invoke+0x6B: *(tls + 0x30) == current MonoDomain*.
+            IntPtr tlsDomain = *(IntPtr*)(tlsPtr.ToInt64() + 0x30);
+            if (tlsDomain != rootDomain)
+            {
+                log.LogWarning($"[MonoRuntimePatches] MainThread TLS domain mismatch (tls+0x30=0x{tlsDomain.ToInt64():X}, root=0x{rootDomain.ToInt64():X}); skipping RuntimeInvokeCache.");
+                return false;
+            }
+
+            mainTls = unchecked((ulong)tlsPtr.ToInt64());
+            rootHt = unchecked((ulong)htPtr.ToInt64());
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning($"[MonoRuntimePatches] Failed resolving MainThread TLS / root runtime_invoke_hash: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void SyncHashtableLookup(IntPtr monoBase, bool enable, ManualLogSource log)
+    {
+        bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
+
+        if (!enable)
+        {
+            // Disable Layer 2 first: clear main_tls gate, restore 5B call, then zero the 32 KB cache.
+            if (_riCacheData != IntPtr.Zero)
+                Volatile.Write(ref *(ulong*)((byte*)_riCacheData.ToPointer() + RiCacheMainTlsOffset), 0UL);
+            if (_riCachePatch != null && _riCachePatch.Applied && _riCachePatch.SetEnabled(false, log) && detailed)
+                log.LogInfo($"[MonoRuntimePatches] Mono.RuntimeInvokeCache: OFF (RVA 0x{RuntimeInvokeCallRva:X})");
+            ZeroRiCacheBuffer();
+
+            if (_concHtPatch != null && _concHtPatch.Applied && _concHtPatch.SetEnabled(false, log) && detailed)
+                log.LogInfo($"[MonoRuntimePatches] Mono.ConcHashtableLookup: OFF (RVA 0x{ConcHtRva:X})");
+        }
+        else
+        {
+            // Layer 1: mono_conc_hashtable_lookup TSO fast path (unrestricted 64-bit cave).
+            if (!_concHtFailed)
+            {
+                if (_concHtPatch == null)
+                {
+                    IntPtr target = new IntPtr(monoBase.ToInt64() + ConcHtRva);
+                    if (!NativePatchEngine.VerifyBytes(target, ConcHtOriginal))
+                    {
+                        log.LogWarning($"[MonoRuntimePatches] Original byte mismatch for 'Mono.ConcHashtableLookup' at RVA 0x{ConcHtRva:X}; skipping.");
+                        _concHtFailed = true;
+                    }
+                    else
+                    {
+                        byte[] cave = (byte[])ConcHtCave.Clone();
+                        for (int i = 0; i < ConcHtCaveSlots.Length; i++)
+                        {
+                            var (offset, slotRva) = ConcHtCaveSlots[i];
+                            NativePatchEngine.WriteUInt64(cave, offset, unchecked((ulong)(monoBase.ToInt64() + slotRva)));
+                        }
+
+                        IntPtr caveAddr = NativePatchEngine.AllocateCave("Mono.ConcHashtableLookup", cave);
+                        if (caveAddr == IntPtr.Zero)
+                        {
+                            log.LogError("[MonoRuntimePatches] Failed to allocate cave for 'Mono.ConcHashtableLookup'; skipping.");
+                            _concHtFailed = true;
+                        }
+                        else
+                        {
+                            _concHtCaveAddress = caveAddr;
+                            byte[] entry = (byte[])ConcHtEntry.Clone();
+                            NativePatchEngine.WriteUInt64(entry, ConcHtEntryCaveSlot, unchecked((ulong)caveAddr.ToInt64()));
+                            _concHtPatch = new NativePatchEngine.BytePatch("Mono.ConcHashtableLookup", target, ConcHtOriginal, entry);
+                        }
+                    }
+                }
+
+                if (_concHtPatch != null && !_concHtPatch.Applied && _concHtPatch.SetEnabled(true, log) && detailed)
+                    log.LogInfo($"[MonoRuntimePatches] Mono.ConcHashtableLookup: ON (RVA 0x{ConcHtRva:X}, cave=0x{_concHtCaveAddress.ToInt64():X})");
+            }
+
+            // Layer 2: mono_jit_runtime_invoke MainThread 32 KB direct-mapped L1D cache.
+            if (!_riCacheFailed)
+            {
+                if (_riCachePatch == null)
+                {
+                    IntPtr target = new IntPtr(monoBase.ToInt64() + RuntimeInvokeCallRva);
+                    if (!NativePatchEngine.VerifyBytes(target, RiCacheCallOriginal))
+                    {
+                        log.LogWarning($"[MonoRuntimePatches] Original byte mismatch for 'Mono.RuntimeInvokeCache' at RVA 0x{RuntimeInvokeCallRva:X}; skipping.");
+                        _riCacheFailed = true;
+                    }
+                    else if (!TryResolveMainTlsAndRootHt(monoBase, log, out _capturedMainTls, out _capturedRootHt))
+                    {
+                        _riCacheFailed = true;
+                    }
+                    else
+                    {
+                        if (_riCacheData == IntPtr.Zero)
+                            _riCacheData = NativePatchEngine.AllocateNearData("Mono.RuntimeInvokeCache.Data", IntPtr.Zero, RiCacheDataAllocBytes);
+
+                        if (_riCacheData == IntPtr.Zero)
+                        {
+                            log.LogError("[MonoRuntimePatches] Failed to allocate 32 KB data buffer for 'Mono.RuntimeInvokeCache'; skipping.");
+                            _riCacheFailed = true;
+                        }
+                        else
+                        {
+                            byte[] cave = (byte[])RiCacheCave.Clone();
+                            NativePatchEngine.WriteUInt64(cave, RiCacheDataSlot, unchecked((ulong)_riCacheData.ToInt64()));
+                            NativePatchEngine.WriteUInt64(cave, RiCacheLookupSlot, unchecked((ulong)(monoBase.ToInt64() + ConcHtRva)));
+
+                            IntPtr caveAddr = NativePatchEngine.AllocateNearCave("Mono.RuntimeInvokeCache", target, cave);
+                            if (caveAddr == IntPtr.Zero)
+                            {
+                                log.LogError("[MonoRuntimePatches] Failed to allocate near cave for 'Mono.RuntimeInvokeCache'; skipping.");
+                                _riCacheFailed = true;
+                            }
+                            else
+                            {
+                                _riCacheCaveAddress = caveAddr;
+                                byte[] callPatch = NativePatchEngine.MakeRel32Call(target, caveAddr, RiCacheCallOriginal.Length);
+                                _riCachePatch = new NativePatchEngine.BytePatch("Mono.RuntimeInvokeCache", target, RiCacheCallOriginal, callPatch);
+                            }
+                        }
+                    }
+                }
+
+                if (_riCachePatch != null && !_riCachePatch.Applied)
+                {
+                    ZeroRiCacheBuffer();
+                    SetRiCacheControl(_capturedMainTls, _capturedRootHt);
+                    if (_riCachePatch.SetEnabled(true, log) && detailed)
+                        log.LogInfo($"[MonoRuntimePatches] Mono.RuntimeInvokeCache: ON (RVA 0x{RuntimeInvokeCallRva:X}, cave=0x{_riCacheCaveAddress.ToInt64():X}, data=0x{_riCacheData.ToInt64():X})");
+                }
+            }
+
+            if (_concHtFailed && _riCacheFailed && Settings.FastMonoHashtableLookup != null)
+                RuntimeGate.MarkUnavailable(Settings.FastMonoHashtableLookup, "native hashtable lookup patch failed");
+        }
+
+        int appliedCount = (_concHtPatch != null && _concHtPatch.Applied ? 1 : 0)
+            + (_riCachePatch != null && _riCachePatch.Applied ? 1 : 0);
+        if (appliedCount != _concHtLoggedCount && (_concHtLoggedCount >= 0 || appliedCount > 0))
+        {
+            _concHtLoggedCount = appliedCount;
+            log.LogInfo($"[MonoRuntimePatches] Concurrent hashtable lookup: {(appliedCount > 0 ? $"ON ({appliedCount}/2)" : "OFF")}");
+        }
     }
 
     internal static void Shutdown(ManualLogSource log, bool skipTypeHashRehash = false)
@@ -494,6 +854,27 @@ internal static class MonoRuntimePatches
         {
             NativeBridge.TryMonoTypeHashSetEnabled(false, out _, out _, out _, out _, out _);
         }
+
+        if (_riCacheData != IntPtr.Zero)
+            Volatile.Write(ref *(ulong*)((byte*)_riCacheData.ToPointer() + RiCacheMainTlsOffset), 0UL);
+        if (_riCachePatch != null && _riCachePatch.Applied)
+            _riCachePatch.SetEnabled(false, log);
+        ZeroRiCacheBuffer();
+        if (_concHtPatch != null && _concHtPatch.Applied)
+            _concHtPatch.SetEnabled(false, log);
+
+        _riCachePatch = null;
+        _riCacheCaveAddress = IntPtr.Zero;
+        _riCacheData = IntPtr.Zero;
+        _readMonoTlsAddress = IntPtr.Zero;
+        _capturedMainTls = 0UL;
+        _capturedRootHt = 0UL;
+        _riCacheFailed = false;
+
+        _concHtPatch = null;
+        _concHtCaveAddress = IntPtr.Zero;
+        _concHtFailed = false;
+
         for (int i = 0; i < CoopGcSlots.Length; i++)
             CoopGcSlots[i].Shutdown(log);
         for (int i = 0; i < WriteBarrierSlots.Length; i++)
@@ -504,6 +885,7 @@ internal static class MonoRuntimePatches
         _typeHashLoggedState = -1;
         _writeBarriersLoggedCount = -1;
         _coopGcLoggedCount = -1;
+        _concHtLoggedCount = -1;
     }
 
     private static bool IsPreloaderGcDirtyApplied()

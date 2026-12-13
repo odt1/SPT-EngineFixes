@@ -37,6 +37,7 @@ internal static class RaidGcController
     // Raid GC pause state
     private static bool _wePausedGc;
     private static bool _loggedInsufficientRam;
+    private static bool _loggedNonIncrementalGc;
     private static bool _ramThresholdChecked;
     private static long _raidBaselineBytes;
     private static float _lastHeadroomCheckTime;
@@ -302,6 +303,7 @@ internal static class RaidGcController
         _lastHeadroomCheckTime = 0f;
         _externalEnabledUnchangedChecks = 0;
         _loggedInsufficientRam = false;
+        _loggedNonIncrementalGc = false;
         _ramThresholdChecked = false;
         _lastSliceTime = -1000.0;
         _lastGcCount = 0;
@@ -627,10 +629,23 @@ internal static class RaidGcController
                 return true;
             }
 
-            if (GarbageCollector.GCMode != GarbageCollector.Mode.Disabled || !GarbageCollector.isIncremental)
+            if (GarbageCollector.GCMode != GarbageCollector.Mode.Disabled)
             {
                 _inInventoryScreen = false;
                 return true;
+            }
+
+            if (!GarbageCollector.isIncremental)
+            {
+                _inInventoryScreen = false;
+                InventorySlicesSkipped++;
+                if (!_loggedNonIncrementalGc)
+                {
+                    _loggedNonIncrementalGc = true;
+                    _log?.LogInfo(
+                        "[RaidGcController] Non-incremental GC mode detected (e.g. gc-max-time-slice=0 in boot.config); suppressing SPT inventory GC re-enable so PauseRaidGc remains active.");
+                }
+                return false;
             }
 
             long usedBytes = GetManagedHeapBytes();

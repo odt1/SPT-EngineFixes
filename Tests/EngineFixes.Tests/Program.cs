@@ -27,6 +27,9 @@ internal static class Program
     private static extern uint EngineFixesCpuFeatures();
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong EngineFixesCalibrateTscPerUs();
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe int EngineFixesPatchBytesSafe(void* target, byte* bytes, UIntPtr len);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
@@ -1475,8 +1478,25 @@ internal static class Program
     private static void TestNativeCpuFeatures()
     {
         uint feat = EngineFixesCpuFeatures();
-        Console.WriteLine($"       EngineFixesCpuFeatures = 0x{feat:X} (AVX2={(feat & 1) != 0}, SSE4.1={(feat & 2) != 0}, POPCNT={(feat & 4) != 0})");
-        Assert((feat & ~7u) == 0, "unexpected reserved CPU feature bits");
+        bool hasAvx2 = (feat & 1u) != 0;
+        bool hasSse41 = (feat & 2u) != 0;
+        bool hasPopcnt = (feat & 4u) != 0;
+        bool hasInvariantTsc = (feat & 8u) != 0;
+        Console.WriteLine($"       EngineFixesCpuFeatures = 0x{feat:X} (AVX2={hasAvx2}, SSE4.1={hasSse41}, POPCNT={hasPopcnt}, InvariantTSC={hasInvariantTsc})");
+        Assert((feat & ~15u) == 0, "unexpected reserved CPU feature bits");
+
+        ulong tscPerUs1 = EngineFixesCalibrateTscPerUs();
+        ulong tscPerUs2 = EngineFixesCalibrateTscPerUs();
+        if (hasInvariantTsc)
+        {
+            Assert(tscPerUs1 >= 100UL && tscPerUs1 <= 20000UL, $"EngineFixesCalibrateTscPerUs out of range: {tscPerUs1}");
+            Assert(tscPerUs2 == tscPerUs1, $"EngineFixesCalibrateTscPerUs must cache its result ({tscPerUs1} vs {tscPerUs2})");
+            Console.WriteLine($"       EngineFixesCalibrateTscPerUs = {tscPerUs1} ticks/us");
+        }
+        else
+        {
+            Assert(tscPerUs1 == 0UL && tscPerUs2 == 0UL, $"Expected 0 ticks/us without InvariantTSC, got {tscPerUs1}");
+        }
     }
 
     private static void TestNativeDxgiVramQuery()
@@ -2318,6 +2338,7 @@ internal static class Program
         using var sysDll = new PeMetaIndex(Path.Combine(managedDir, "System.dll"));
         using var mscorlibDll = new PeMetaIndex(Path.Combine(managedDir, "mscorlib.dll"));
         using var newtonsoftDll = new PeMetaIndex(Path.Combine(managedDir, "Newtonsoft.Json.dll"));
+        using var nlogDll = new PeMetaIndex(Path.Combine(managedDir, "NLog.dll"));
 
         int checkedCount = 0;
         void CheckM(PeMetaIndex a, string t, string m, int? p = null, string[]? pn = null) { a.RequireMethod(t, m, p, pn); checkedCount++; }
@@ -2673,9 +2694,80 @@ internal static class Program
         CheckM(asmCSharp, "EFT.Hideout.ImprovementController", "Update", 1);
         CheckM(asmCSharp, "AmbientLight", "DrawStencilShadow", 3);
         CheckM(asmCSharp, "AmbientLight", "DrawStencilShadow", 4);
+        CheckM(asmCSharp, "AmbientLight", "RuntimeDrawStaticSourcesOptimized", 3);
+        CheckM(asmCSharp, "AnalyticSource", "UpdateSettings", 0);
         CheckM(asmCSharp, "EFT.GameWorld", "PlayerTick", 1);
         CheckM(asmCSharp, "EFT.GameWorld", "AfterPlayerTick", 1);
         CheckM(asmCSharp, "EFT.GameWorld", "DoOtherWorldTick", 1);
+
+        // NLogTimerCoalesceOpt (A3)
+        CheckM(nlogDll, "NLog.Targets.Wrappers.AsyncTargetWrapper", "InitializeTarget", 0);
+        CheckM(nlogDll, "NLog.Targets.Wrappers.AsyncTargetWrapper", "StartLazyWriterTimer", 0);
+        CheckM(nlogDll, "NLog.Targets.Wrappers.AsyncTargetWrapper", "ProcessPendingEvents", 1);
+        CheckM(nlogDll, "NLog.Targets.Wrappers.AsyncTargetWrapper", "StopLazyWriterThread", 0);
+        CheckF(nlogDll, "NLog.Targets.Wrappers.AsyncTargetWrapper", "_timerLockObject");
+        CheckF(nlogDll, "NLog.Targets.Wrappers.AsyncTargetWrapper", "_lazyWriterTimer");
+
+        // AreaLightBatchOpt (C1)
+        CheckM(asmCSharp, "AreaLight", "OnEnable", 0);
+        CheckM(asmCSharp, "AreaLight", "OnDisable", 0);
+        CheckM(asmCSharp, "AreaLight", "OnDestroy", 0);
+        CheckM(asmCSharp, "AreaLight", "PreCull", 1);
+
+        // RenderPassOpt (C3-C5)
+        CheckM(asmCSharp, "DistortCameraFX", "DrawRenderers", 2);
+        CheckM(asmCSharp, "DistortCameraFX", "OnPreCull", 0);
+        CheckM(asmCSharp, "DistortCameraFX", "OnRenderImage", 2);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "CameraRender", 1);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "RemoveCommandBuffersForCamera", 1);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "UpdateInstancesBuffers", 0);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "ReInitialize", 0);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "ClearCamerasData", 0);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "ClearDecals", 0);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "RemoveDecal", 2);
+        CheckM(asmCSharp, "PrismEffects", "OnRenderImageInternal", 2);
+        CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessLayer", "OnRenderImage", 2);
+        CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessLayer", "BuildCommandBuffers", 0);
+        CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessLayer", "InitLegacy", 0);
+        CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessLayer", "RemoveBuffers", 0);
+        CheckM(asmCSharp, "RainScreenDrops", "OnRenderImage", 2);
+        CheckM(asmCSharp, "ScreenWater", "OnRenderImage", 2);
+        CheckM(unityPost, "SSAAPropagator", "FillCommandBuffer", 3);
+        CheckM(unityPost, "SSAAPropagatorOpaque", "OnRenderImage", 2);
+        CheckM(unityPost, "SSAA", "Switch", 1);
+        CheckM(unityPost, "SSAAImpl", "Awake", 0);
+        CheckM(unityPost, "SSAAImpl", "ApplySwitch", 0);
+        CheckM(unityPost, "SSAAImpl", "OnRenderImage", 2);
+        CheckM(asmCSharp, "DistantShadow", "CheckCommandBuffers", 0);
+        CheckM(asmCSharp, "DistantShadow", "DisableFeature", 0);
+        CheckM(asmCSharp, "DistantShadow", "EnableFeature", 0);
+        CheckM(asmCSharp, "ThermalVision", "Init", 0);
+        CheckM(asmCSharp, "ThermalVision", "OnPreCull", 0);
+        CheckM(asmCSharp, "BSG.CameraEffects.NightVision", "Init", 0);
+        CheckM(asmCSharp, "BSG.CameraEffects.NightVision", "OnPreCull", 0);
+        CheckM(asmCSharp, "BSG.CameraEffects.NightVision", "OnDisable", 0);
+        CheckM(asmCSharp, "WaterRendererv2", "CameraRender", 1);
+        CheckM(asmCSharp, "UltimateBloom", "CreateMaterials", 0);
+        CheckM(asmCSharp, "UltimateBloom", "ComputeResolutionRelativeData", 0);
+        CheckM(asmCSharp, "UltimateBloom", "ForceShadersReload", 0);
+        CheckM(asmCSharp, "UltimateBloom", "CachedDownsample", 4);
+        CheckM(asmCSharp, "UltimateBloom", "CachedUpsample", 5);
+
+        // OpticFixes (D1-D3)
+        CheckM(asmCSharp, "EFT.Animations.ProceduralWeaponAnimation", "method_1", 0);
+        CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "OpticCameraManagerOnCollimatorDisabled", 1);
+        CheckM(unityPost, "SSAA", "DisableCollimatorRenderer", 1);
+        CheckF(unityPost, "SSAA", "_objectId");
+        CheckF(unityPost, "SSAA", "_collimatorRenderer");
+        CheckF(unityPost, "SSAA", "_prop");
+        CheckM(unityPost, "SSAAPropagator", "SetLensRenderer", 3, new[] { "opticLensRenderer", "sightNonLensRenderers", "otherWeaponRenderers" });
+        CheckF(unityPost, "SSAAPropagator", "_opticLensRenderer");
+        CheckF(unityPost, "SSAAPropagator", "_opticLensMaterial");
+        CheckF(unityPost, "SSAAPropagator", "_sightNonLensRenderers");
+        CheckF(unityPost, "SSAAPropagator", "_sightNonLensRenderersMaterials");
+        CheckF(unityPost, "SSAAPropagator", "_otherWeaponRenderers");
+        CheckF(unityPost, "SSAAPropagator", "_otherWeaponRenderersMaterials");
+        CheckF(unityPost, "SSAAPropagator", "_collimatorRenderer");
 
         // MenuUiOpt (Wave 7A + Wave 7B)
         CheckM(asmCSharp, "EFT.MongoID", "ConvertTimeStamp", 1);
@@ -3598,12 +3690,36 @@ internal static class Program
             "Settings.RaidGcHeadroomGb",
             "Settings.InventoryGcMinGrowthMb",
             "Settings.InventoryGcCooldownSec",
+            "Settings.JobWorkerSpinUs",
+            "Settings.FixOpticScopeRendering",
+            "Settings.FastOpticDepthPrepass",
         };
         foreach (string key in requiredHeadlessMarks)
         {
             Assert(headlessMark.Value.Contains(key, StringComparison.Ordinal),
                 $"MarkHeadlessSkippedConfigs missing {key}");
         }
+
+        // 2b. Wave A2/A3/D1 source invariants:
+        Assert(gcSrc.Contains("!GarbageCollector.isIncremental", StringComparison.Ordinal)
+            && gcSrc.Contains("InventorySlicesSkipped++", StringComparison.Ordinal),
+            "RaidGcController must suppress SPT inventory STW GC when GCMode == Disabled && !isIncremental");
+
+        string nlogSrc = File.ReadAllText(Path.Combine(systemsDir, "NLogTimerCoalesceOpt.cs"));
+        string nlogCode = Regex.Replace(nlogSrc, @"//[^\r\n]*", string.Empty);
+        Assert(!Regex.IsMatch(nlogCode, @"TimeToSleepBetweenBatches\s*=(?!=)"),
+            "NLogTimerCoalesceOpt must NEVER mutate TimeToSleepBetweenBatches (keeps idle targets on-demand)");
+
+        string opticSrc = File.ReadAllText(Path.Combine(systemsDir, "OpticFixes.cs"));
+        Assert(opticSrc.Contains("BoneRelatesToOptics", StringComparison.Ordinal)
+            && opticSrc.Contains("SetLensCollimator(null)", StringComparison.Ordinal)
+            && opticSrc.Contains("Custom/DepthWriter", StringComparison.Ordinal)
+            && opticSrc.Contains("DetectDerpOverlap", StringComparison.Ordinal),
+            "OpticFixes must enforce BoneRelatesToOptics sibling guard, SetLensCollimator(null), Custom/DepthWriter, and DERP overlap yield");
+        string opticWithoutGuid = opticSrc.Replace("com.Shibatsu.DynamicExternalResolution", string.Empty, StringComparison.Ordinal);
+        Assert(!opticWithoutGuid.Contains("Shibatsui", StringComparison.OrdinalIgnoreCase)
+            && !opticWithoutGuid.Contains("DynamicExternalResolution", StringComparison.OrdinalIgnoreCase),
+            "OpticFixes must remain 100% clean-room MIT with zero upstream DERP code");
 
         // 3. Track 1 P1 #1 & #3: JitPrewarmOpt guards late OnApplicationLoaded and enlarges Headless shutdown drain budget.
         string jitSrc = File.ReadAllText(Path.Combine(systemsDir, "JitPrewarmOpt.cs"));

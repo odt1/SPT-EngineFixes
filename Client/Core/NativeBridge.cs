@@ -15,6 +15,7 @@ internal static class NativeBridge
     public const uint CpuFeatureAvx2 = 1u << 0;
     public const uint CpuFeatureSse41 = 1u << 1;
     public const uint CpuFeaturePopcnt = 1u << 2;
+    public const uint CpuFeatureInvariantTsc = 1u << 3;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryW(string lpLibFileName);
@@ -38,6 +39,9 @@ internal static class NativeBridge
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern uint EngineFixesCpuFeatures();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong EngineFixesCalibrateTscPerUs();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe void EngineFixesClassifyLodCells(
@@ -144,6 +148,7 @@ internal static class NativeBridge
     public static bool HasAvx2 => (CpuFeatures & CpuFeatureAvx2) != 0;
     public static bool HasSse41 => (CpuFeatures & CpuFeatureSse41) != 0;
     public static bool HasPopcnt => (CpuFeatures & CpuFeaturePopcnt) != 0;
+    public static bool HasInvariantTsc => (CpuFeatures & CpuFeatureInvariantTsc) != 0;
 
     public static void Init(ManualLogSource log)
     {
@@ -227,6 +232,39 @@ internal static class NativeBridge
             isAvx2 = false;
         }
         return GetExportAddress("EngineFixesCombineMipBatchesSse2");
+    }
+
+    public static IntPtr GetLodLoopV3Address(out bool isAvx2)
+    {
+        // Compiled EngineFixesLodLoopV3Avx2 uses POPCNT (GCC target("avx2") emits popcnt).
+        isAvx2 = HasAvx2 && HasPopcnt;
+        if (isAvx2)
+        {
+            IntPtr avx2 = GetExportAddress("EngineFixesLodLoopV3Avx2");
+            if (avx2 != IntPtr.Zero)
+                return avx2;
+            isAvx2 = false;
+        }
+        return GetExportAddress("EngineFixesLodLoopV3Sse2");
+    }
+
+    public static IntPtr GetUpdateStreamingRenderersAddress()
+    {
+        return GetExportAddress("EngineFixesUpdateStreamingRenderers");
+    }
+
+    public static ulong CalibrateTscPerUs()
+    {
+        if (!Available || !HasInvariantTsc)
+            return 0UL;
+        try
+        {
+            return EngineFixesCalibrateTscPerUs();
+        }
+        catch
+        {
+            return 0UL;
+        }
     }
 
     private static bool DetectWineRuntime()

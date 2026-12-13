@@ -25,15 +25,27 @@
 #   [+0x08] uint8_t* bitsPtr   (bit i == 1 iff slot i is force-culled by StaticLodCuller)
 #
 # Operation:
+#   0. Multi-manager guard (Wave A1): if globalMgrSlot == NULL || *globalMgrSlot == NULL ||
+#      this (rdi) != *globalMgrSlot, skip bitset update cleanly (protects secondary Unity
+#      Terrain tree LODGroupManagers from mutating StaticLodCuller's global bitset).
 #   1. If lastSlot < bitCapacity: read srcBit = bit[lastSlot] and clear bit[lastSlot] = 0.
 #      Else: srcBit = 0.
 #   2. If removedSlot < lastSlot && removedSlot < bitCapacity: bit[removedSlot] = srcBit.
 #      (When removedSlot == lastSlot, step 1 already cleared bit[removedSlot].)
 
 .globl lod_remove_sync, lod_remove_sync_end
-.globl lod_remove_sync_back_slot, lod_remove_sync_cell_slot
+.globl lod_remove_sync_back_slot, lod_remove_sync_cell_slot, lod_remove_sync_global_mgr_slot
 
 lod_remove_sync:
+    mov       r10, qword ptr [rip + lod_remove_sync_global_mgr_slot]
+    test      r10, r10
+    jz        .Lr_done
+    mov       rax, qword ptr [r10]
+    test      rax, rax
+    jz        .Lr_done
+    cmp       rdi, rax
+    jne       .Lr_done
+
     mov       r10, qword ptr [rip + lod_remove_sync_cell_slot]
     test      r10, r10
     jz        .Lr_done
@@ -93,5 +105,7 @@ lod_remove_sync:
 lod_remove_sync_back_slot:
     .quad 0
 lod_remove_sync_cell_slot:
+    .quad 0
+lod_remove_sync_global_mgr_slot:
     .quad 0
 lod_remove_sync_end:

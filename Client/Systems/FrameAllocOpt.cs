@@ -85,7 +85,70 @@ internal static class FrameAllocOpt
     }
 
     internal static long TlsBuffersReused, GuiLayoutsReused, UnderbarrelLookups, StringIsNullOrEmptyFast;
-    internal static long CloudBuffersReused, ImprovementsSkipped, StencilDrawsFast, PlayerTicksFast;
+    internal static long CloudBuffersReused, ImprovementsSkipped, StencilDrawsFast, AnalyticDrawsFast, PlayerTicksFast;
+
+    private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
+
+    private struct Frustum6
+    {
+        public float Nx0, Ny0, Nz0, D0, Ax0, Ay0, Az0;
+        public float Nx1, Ny1, Nz1, D1, Ax1, Ay1, Az1;
+        public float Nx2, Ny2, Nz2, D2, Ax2, Ay2, Az2;
+        public float Nx3, Ny3, Nz3, D3, Ax3, Ay3, Az3;
+        public float Nx4, Ny4, Nz4, D4, Ax4, Ay4, Az4;
+        public float Nx5, Ny5, Nz5, D5, Ax5, Ay5, Az5;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Frustum6 FromPlanes(Plane[] planes)
+        {
+            Frustum6 f = default;
+            Vector3 n = planes[0].normal;
+            f.Nx0 = n.x; f.Ny0 = n.y; f.Nz0 = n.z; f.D0 = planes[0].distance;
+            f.Ax0 = Math.Abs(n.x); f.Ay0 = Math.Abs(n.y); f.Az0 = Math.Abs(n.z);
+
+            n = planes[1].normal;
+            f.Nx1 = n.x; f.Ny1 = n.y; f.Nz1 = n.z; f.D1 = planes[1].distance;
+            f.Ax1 = Math.Abs(n.x); f.Ay1 = Math.Abs(n.y); f.Az1 = Math.Abs(n.z);
+
+            n = planes[2].normal;
+            f.Nx2 = n.x; f.Ny2 = n.y; f.Nz2 = n.z; f.D2 = planes[2].distance;
+            f.Ax2 = Math.Abs(n.x); f.Ay2 = Math.Abs(n.y); f.Az2 = Math.Abs(n.z);
+
+            n = planes[3].normal;
+            f.Nx3 = n.x; f.Ny3 = n.y; f.Nz3 = n.z; f.D3 = planes[3].distance;
+            f.Ax3 = Math.Abs(n.x); f.Ay3 = Math.Abs(n.y); f.Az3 = Math.Abs(n.z);
+
+            n = planes[4].normal;
+            f.Nx4 = n.x; f.Ny4 = n.y; f.Nz4 = n.z; f.D4 = planes[4].distance;
+            f.Ax4 = Math.Abs(n.x); f.Ay4 = Math.Abs(n.y); f.Az4 = Math.Abs(n.z);
+
+            n = planes[5].normal;
+            f.Nx5 = n.x; f.Ny5 = n.y; f.Nz5 = n.z; f.D5 = planes[5].distance;
+            f.Ax5 = Math.Abs(n.x); f.Ay5 = Math.Abs(n.y); f.Az5 = Math.Abs(n.z);
+            return f;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool IntersectsAabb(float cx, float cy, float cz, float ex, float ey, float ez)
+        {
+            if (Nx0 * cx + Ny0 * cy + Nz0 * cz + D0 + (Ax0 * ex + Ay0 * ey + Az0 * ez) < 0f) return false;
+            if (Nx1 * cx + Ny1 * cy + Nz1 * cz + D1 + (Ax1 * ex + Ay1 * ey + Az1 * ez) < 0f) return false;
+            if (Nx2 * cx + Ny2 * cy + Nz2 * cz + D2 + (Ax2 * ex + Ay2 * ey + Az2 * ez) < 0f) return false;
+            if (Nx3 * cx + Ny3 * cy + Nz3 * cz + D3 + (Ax3 * ex + Ay3 * ey + Az3 * ez) < 0f) return false;
+            if (Nx4 * cx + Ny4 * cy + Nz4 * cz + D4 + (Ax4 * ex + Ay4 * ey + Az4 * ez) < 0f) return false;
+            if (Nx5 * cx + Ny5 * cy + Nz5 * cz + D5 + (Ax5 * ex + Ay5 * ey + Az5 * ez) < 0f) return false;
+            return true;
+        }
+    }
+
+    private struct AnalyticCacheEntry
+    {
+        public AnalyticSource Source;
+        public float Cx, Cy, Cz;
+        public float Ex, Ey, Ez;
+        public float MaxSqrDist, MinSqrDist, InvSqrDistRange;
+        public byte Flags; // bit 0 = DynamicAnalyticSource, bit 1 = HasCulling
+    }
 
     private static volatile bool _initialized;
     private static ManualLogSource? _log;
@@ -123,6 +186,53 @@ internal static class FrameAllocOpt
     private static int _stencilFogAttenuationId;
     private static readonly List<StencilShadow> _stencilSortedSnapshot = new();
     private static int _stencilSortedVersion = -1;
+
+    // 4d-ii. AmbientLight.RuntimeDrawStaticSourcesOptimized
+    private static AccessTools.FieldRef<List<AnalyticSource>?>? _ambientStaticSourcesRef;
+    private static AccessTools.FieldRef<List<AnalyticSource>, int>? _analyticListVersion;
+    private static AccessTools.FieldRef<Mesh?>? _ambientQubeMesh;
+    private static AccessTools.FieldRef<AmbientLight, Material?>? _ambientAnalyticMat;
+    private static int _analyticCullId;
+    private static int _analyticZTestId;
+    private static int _analyticCullingFadeId;
+    private static AnalyticCacheEntry[] _analyticCache = Array.Empty<AnalyticCacheEntry>();
+    private static int _analyticCacheCount;
+    private static List<AnalyticSource>? _cachedStaticList;
+    private static int _cachedStaticListVersion = -1;
+    private static int _cachedStaticListCount = -1;
+    private static int _analyticSettingsGen;
+    private static int _cachedAnalyticSettingsGen = -1;
+
+    private static AccessTools.FieldRef<UnityEngine.Object, IntPtr>? BindCachedPtr()
+    {
+        try
+        {
+            return AccessTools.FieldRefAccess<UnityEngine.Object, IntPtr>("m_CachedPtr");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsUnityAlive(UnityEngine.Object? obj)
+    {
+        if (obj is null)
+            return false;
+        return CachedPtrRef != null ? CachedPtrRef(obj) != IntPtr.Zero : obj != null;
+    }
+
+    private static void ClearAnalyticCache()
+    {
+        if (_analyticCacheCount > 0 && _analyticCache.Length > 0)
+            Array.Clear(_analyticCache, 0, Math.Min(_analyticCacheCount, _analyticCache.Length));
+        _analyticCacheCount = 0;
+        _cachedStaticList = null;
+        _cachedStaticListVersion = -1;
+        _cachedStaticListCount = -1;
+        _cachedAnalyticSettingsGen = -1;
+    }
 
     // 4e. GameWorld player ticks
     private static readonly Action<Player> CachedPlayerTick = static player =>
@@ -179,6 +289,7 @@ internal static class FrameAllocOpt
         _cachedNoneStyle = null;
         _stencilSortedSnapshot.Clear();
         _stencilSortedVersion = -1;
+        ClearAnalyticCache();
         _cloudCache = new ConditionalWeakTable<CommandBufferManager, CloudManagerCache>();
     }
 
@@ -196,6 +307,10 @@ internal static class FrameAllocOpt
         _ambientClearStencilMat = null;
         _ambientWriteStencilMat = null;
         _ambientQuadMesh = null;
+        _ambientStaticSourcesRef = null;
+        _analyticListVersion = null;
+        _ambientQubeMesh = null;
+        _ambientAnalyticMat = null;
         _log = null;
         OnRaidEnd();
     }
@@ -1349,11 +1464,71 @@ internal static class FrameAllocOpt
 
             harmony.Patch(mDrawAll, prefix: new HarmonyMethod(pDrawAll));
             harmony.Patch(mDrawUnit, prefix: new HarmonyMethod(pDrawUnit));
+
+            EnableAmbientLightAnalyticSourceTrim(harmony, tAmbient);
         }
         catch (Exception ex)
         {
             _log?.LogWarning($"[FrameAllocOpt] AmbientLight.DrawStencilShadow trim skipped: {ex.Message}");
         }
+    }
+
+    private static void EnableAmbientLightAnalyticSourceTrim(Harmony harmony, Type tAmbient)
+    {
+        try
+        {
+            var mDrawStatic = AccessTools.Method(
+                tAmbient,
+                nameof(AmbientLight.RuntimeDrawStaticSourcesOptimized),
+                new[] { typeof(CommandBuffer), typeof(Vector3), typeof(Plane[]) });
+            var mUpdateSettings = AccessTools.Method(
+                typeof(AnalyticSource),
+                nameof(AnalyticSource.UpdateSettings),
+                Type.EmptyTypes);
+            var fStaticSources = AccessTools.Field(tAmbient, "_runtimeStaticSources");
+            var fQubeMesh = AccessTools.Field(tAmbient, "_qubeMesh");
+            var fAnalyticMat = AccessTools.Field(tAmbient, "_analyticSourceMaterial");
+            var fListVersion = AccessTools.Field(typeof(List<AnalyticSource>), "_version");
+
+            if (mDrawStatic == null || fStaticSources == null || fQubeMesh == null
+                || fAnalyticMat == null || fListVersion == null)
+            {
+                _log?.LogWarning("[FrameAllocOpt] AmbientLight analytic source members missing, skipping");
+                return;
+            }
+
+            _ambientStaticSourcesRef = AccessTools.StaticFieldRefAccess<List<AnalyticSource>?>(fStaticSources);
+            _analyticListVersion = AccessTools.FieldRefAccess<List<AnalyticSource>, int>("_version");
+            _ambientQubeMesh = AccessTools.StaticFieldRefAccess<Mesh?>(fQubeMesh);
+            _ambientAnalyticMat = AccessTools.FieldRefAccess<AmbientLight, Material?>("_analyticSourceMaterial");
+            _analyticCullId = Shader.PropertyToID("_Cull");
+            _analyticZTestId = Shader.PropertyToID("_ZTest");
+            _analyticCullingFadeId = Shader.PropertyToID("_CullingFade");
+
+            var pDrawStatic = AccessTools.Method(typeof(FrameAllocOpt), nameof(AmbientRuntimeDrawStaticSourcesPrefix));
+            if (pDrawStatic == null) return;
+            harmony.Patch(mDrawStatic, prefix: new HarmonyMethod(pDrawStatic));
+
+            if (mUpdateSettings != null)
+            {
+                var pUpdateSettings = AccessTools.Method(typeof(FrameAllocOpt), nameof(AnalyticSourceUpdateSettingsPostfix));
+                if (pUpdateSettings != null)
+                    harmony.Patch(mUpdateSettings, postfix: new HarmonyMethod(pUpdateSettings));
+            }
+        }
+        catch (Exception ex)
+        {
+            _ambientStaticSourcesRef = null;
+            _analyticListVersion = null;
+            _ambientQubeMesh = null;
+            _ambientAnalyticMat = null;
+            _log?.LogWarning($"[FrameAllocOpt] AmbientLight analytic source trim skipped: {ex.Message}");
+        }
+    }
+
+    private static void AnalyticSourceUpdateSettingsPostfix()
+    {
+        _analyticSettingsGen++;
     }
 
     private static bool AmbientDrawStencilAllPrefix(
@@ -1376,7 +1551,8 @@ internal static class FrameAllocOpt
         var getVersion = _sortedSetVersion;
         var getRemoveList = _ambientRemoveList;
         if (objects == null || sorted == null || getVersion == null || getRemoveList == null
-            || _ambientQuadMesh == null || _ambientClearStencilMat == null || _ambientWriteStencilMat == null)
+            || _ambientQuadMesh == null || _ambientClearStencilMat == null || _ambientWriteStencilMat == null
+            || frustrumPlanes == null || frustrumPlanes.Length < 6)
         {
             return true;
         }
@@ -1385,6 +1561,8 @@ internal static class FrameAllocOpt
         try
         {
             var removeList = getRemoveList(__instance);
+            Frustum6 frustum = Frustum6.FromPlanes(frustrumPlanes);
+
             if (AmbientLight.UseSortedSources)
             {
                 if (sorted.Count == 0)
@@ -1415,7 +1593,7 @@ internal static class FrameAllocOpt
                 began = true;
                 for (var i = 0; i < _stencilSortedSnapshot.Count; i++)
                 {
-                    ProcessStencilShadow(__instance, cmdBuf, _stencilSortedSnapshot[i], camPos, frustrumPlanes, removeList);
+                    ProcessStencilShadow(__instance, cmdBuf, _stencilSortedSnapshot[i], camPos, in frustum, removeList);
                 }
             }
             else
@@ -1436,7 +1614,7 @@ internal static class FrameAllocOpt
                 began = true;
                 foreach (var item in objects)
                 {
-                    ProcessStencilShadow(__instance, cmdBuf, item, camPos, frustrumPlanes, removeList);
+                    ProcessStencilShadow(__instance, cmdBuf, item, camPos, in frustum, removeList);
                 }
             }
 
@@ -1475,25 +1653,54 @@ internal static class FrameAllocOpt
         CommandBuffer cmdBuf,
         StencilShadow item,
         Vector3 camPos,
-        Plane[] frustrumPlanes,
+        in Frustum6 frustum,
         List<UnityEngine.Object> removeList)
     {
-        if ((bool)item && (bool)item.gameObject && item.isActiveAndEnabled)
-        {
-            if (!item.Renderer)
-            {
-                item.Awake();
-            }
-
-            if (GeometryUtility.TestPlanesAABB(frustrumPlanes, item.Bounds))
-            {
-                DrawStencilShadowUnitFast(instance, cmdBuf, item, camPos, disableColorPass: false);
-            }
-        }
-        else
+        if (!IsUnityAlive(item))
         {
             removeList.Add(item);
+            return;
         }
+
+        // Guard lazy-init and DynamicStencilShadow (whose Bounds getter reads Renderer.bounds)
+        // via pure-managed m_CachedPtr before reading Bounds.
+        Renderer? renderer = item.Renderer;
+        if (!IsUnityAlive(renderer))
+        {
+            if (!(bool)item.gameObject || !item.isActiveAndEnabled)
+            {
+                removeList.Add(item);
+                return;
+            }
+
+            item.Awake();
+            renderer = item.Renderer;
+            if (!IsUnityAlive(renderer))
+                return;
+        }
+
+        // Distance cutoff first (pure managed float math rejects ~85-90% with zero native calls),
+        // then pure-managed 6-plane AABB test, deferring Unity active/gameObject checks to survivors.
+        Bounds bounds = item.Bounds;
+        Vector3 center = bounds.center;
+        float dx = center.x - camPos.x;
+        float dy = center.y - camPos.y;
+        float dz = center.z - camPos.z;
+        AmbientLight.CullingSettings? culling = item.Culling;
+        if (culling == null || !culling.PassCulling(dx * dx + dy * dy + dz * dz, out float fadeValue))
+            return;
+
+        Vector3 ext = bounds.extents;
+        if (!frustum.IntersectsAabb(center.x, center.y, center.z, ext.x, ext.y, ext.z))
+            return;
+
+        if (!(bool)item.gameObject || !item.isActiveAndEnabled)
+        {
+            removeList.Add(item);
+            return;
+        }
+
+        DrawStencilShadowEmitFast(instance, cmdBuf, item, renderer!, fadeValue, disableColorPass: false);
     }
 
     private static bool AmbientDrawStencilUnitPrefix(
@@ -1528,15 +1735,30 @@ internal static class FrameAllocOpt
         bool disableColorPass)
     {
         var bounds = ss.Bounds;
-        if (!ss.Culling.PassCulling((bounds.center - camPos).sqrMagnitude, out var fadeValue))
+        Vector3 center = bounds.center;
+        float dx = center.x - camPos.x;
+        float dy = center.y - camPos.y;
+        float dz = center.z - camPos.z;
+        if (!ss.Culling.PassCulling(dx * dx + dy * dy + dz * dz, out var fadeValue))
         {
             return false;
         }
 
+        DrawStencilShadowEmitFast(instance, cmdBuf, ss, ss.Renderer, fadeValue, disableColorPass);
+        return true;
+    }
+
+    private static void DrawStencilShadowEmitFast(
+        AmbientLight instance,
+        CommandBuffer cmdBuf,
+        StencilShadow ss,
+        Renderer renderer,
+        float fadeValue,
+        bool disableColorPass)
+    {
         var quadMesh = _ambientQuadMesh!();
         var clearMat = _ambientClearStencilMat!(instance);
         var writeMat = _ambientWriteStencilMat!(instance);
-        var renderer = ss.Renderer;
 
         cmdBuf.BeginSample(_stencilShadowsUnitMarker);
         try
@@ -1558,8 +1780,260 @@ internal static class FrameAllocOpt
         {
             cmdBuf.EndSample(_stencilShadowsUnitMarker);
         }
+    }
 
-        return true;
+    private static void RebuildAnalyticCache(List<AnalyticSource> list, int version)
+    {
+        int count = list.Count;
+        int prevCount = _analyticCacheCount;
+        if (_analyticCache.Length < count)
+        {
+            int newCap = Math.Max(64, Math.Max(count, _analyticCache.Length * 2));
+            _analyticCache = new AnalyticCacheEntry[newCap];
+        }
+
+        int written = 0;
+        for (int i = 0; i < count; i++)
+        {
+            AnalyticSource? src = list[i];
+            if (!IsUnityAlive(src))
+                continue;
+
+            Bounds b = src!.Bounds;
+            Vector3 c = b.center;
+            Vector3 e = b.extents;
+            AmbientLight.CullingSettings? culling = src.Culling;
+            byte flags = src is DynamicAnalyticSource ? (byte)1 : (byte)0;
+
+            if (culling != null)
+            {
+                flags |= 2;
+                _analyticCache[written++] = new AnalyticCacheEntry
+                {
+                    Source = src,
+                    Cx = c.x,
+                    Cy = c.y,
+                    Cz = c.z,
+                    Ex = e.x,
+                    Ey = e.y,
+                    Ez = e.z,
+                    MaxSqrDist = culling._maxSqrtDistance,
+                    MinSqrDist = culling._minSqrtDistance,
+                    InvSqrDistRange = culling._invSqrtDistRange,
+                    Flags = flags,
+                };
+            }
+            else
+            {
+                _analyticCache[written++] = new AnalyticCacheEntry
+                {
+                    Source = src,
+                    Cx = c.x,
+                    Cy = c.y,
+                    Cz = c.z,
+                    Ex = e.x,
+                    Ey = e.y,
+                    Ez = e.z,
+                    Flags = flags,
+                };
+            }
+        }
+
+        if (written < prevCount)
+            Array.Clear(_analyticCache, written, prevCount - written);
+
+        _analyticCacheCount = written;
+        _cachedStaticList = list;
+        _cachedStaticListVersion = version;
+        _cachedStaticListCount = count;
+        _cachedAnalyticSettingsGen = _analyticSettingsGen;
+    }
+
+    private static bool AmbientRuntimeDrawStaticSourcesPrefix(
+        AmbientLight __instance,
+        CommandBuffer cmdBuf,
+        Vector3 camPos,
+        Plane[] frustrumPlanes)
+    {
+        if (!_initialized || !RuntimeGate.GateTrimVanillaFrameAllocs)
+        {
+            if (_analyticCacheCount > 0)
+                ClearAnalyticCache();
+            return true;
+        }
+
+        var getList = _ambientStaticSourcesRef;
+        var getVersion = _analyticListVersion;
+        var getQube = _ambientQubeMesh;
+        var getMat = _ambientAnalyticMat;
+        if (getList == null || getVersion == null || getQube == null || getMat == null
+            || frustrumPlanes == null || frustrumPlanes.Length < 6)
+        {
+            return true;
+        }
+
+        try
+        {
+            List<AnalyticSource>? list = getList();
+            if (list == null || list.Count == 0)
+            {
+                if (_analyticCacheCount > 0)
+                    ClearAnalyticCache();
+                AnalyticDrawsFast++;
+                return false;
+            }
+
+            Mesh? qubeMesh = getQube();
+            Material? analyticMat = getMat(__instance);
+            if (qubeMesh == null || analyticMat == null)
+                return true;
+
+            int version = getVersion(list);
+            if (!ReferenceEquals(list, _cachedStaticList)
+                || version != _cachedStaticListVersion
+                || list.Count != _cachedStaticListCount
+                || _analyticSettingsGen != _cachedAnalyticSettingsGen)
+            {
+                RebuildAnalyticCache(list, version);
+            }
+
+            int count = _analyticCacheCount;
+            if (count == 0)
+            {
+                AnalyticDrawsFast++;
+                return false;
+            }
+
+            Frustum6 frustum = Frustum6.FromPlanes(frustrumPlanes);
+            bool enableAutoculling = AnalyticSource.EnableAutoculling;
+            float camX = camPos.x;
+            float camY = camPos.y;
+            float camZ = camPos.z;
+            AnalyticCacheEntry[] cache = _analyticCache;
+
+            for (int i = 0; i < count; i++)
+            {
+                ref readonly AnalyticCacheEntry e = ref cache[i];
+                if ((e.Flags & 2) == 0)
+                    continue;
+
+                float cx, cy, cz, ex, ey, ez, maxSqr, minSqr, invRange;
+                if ((e.Flags & 1) == 0)
+                {
+                    cx = e.Cx; cy = e.Cy; cz = e.Cz;
+                    maxSqr = e.MaxSqrDist;
+
+                    float dx = cx - camX;
+                    float dy = cy - camY;
+                    float dz = cz - camZ;
+                    float sqrDist = dx * dx + dy * dy + dz * dz;
+                    if (sqrDist > maxSqr)
+                        continue;
+
+                    ex = e.Ex; ey = e.Ey; ez = e.Ez;
+                    if (!frustum.IntersectsAabb(cx, cy, cz, ex, ey, ez))
+                        continue;
+
+                    AnalyticSource source = e.Source;
+                    if (enableAutoculling && !source.IsAutocullVisible)
+                        continue;
+
+                    minSqr = e.MinSqrDist;
+                    invRange = e.InvSqrDistRange;
+                    float fadeValue = sqrDist < minSqr ? 1f : (sqrDist - maxSqr) * invRange;
+                    EmitAnalyticSource(__instance, cmdBuf, source, camPos, qubeMesh, analyticMat, cx, cy, cz, ex, ey, ez, fadeValue);
+                }
+                else
+                {
+                    AnalyticSource source = e.Source;
+                    if (enableAutoculling && !source.IsAutocullVisible)
+                        continue;
+
+                    Bounds b = source.Bounds;
+                    Vector3 c = b.center;
+                    cx = c.x; cy = c.y; cz = c.z;
+                    float dx = cx - camX;
+                    float dy = cy - camY;
+                    float dz = cz - camZ;
+                    float sqrDist = dx * dx + dy * dy + dz * dz;
+                    AmbientLight.CullingSettings? culling = source.Culling;
+                    if (culling == null || !culling.PassCulling(sqrDist, out float fadeValue))
+                        continue;
+
+                    Vector3 ext = b.extents;
+                    ex = ext.x; ey = ext.y; ez = ext.z;
+                    if (!frustum.IntersectsAabb(cx, cy, cz, ex, ey, ez))
+                        continue;
+
+                    EmitAnalyticSource(__instance, cmdBuf, source, camPos, qubeMesh, analyticMat, cx, cy, cz, ex, ey, ez, fadeValue);
+                }
+            }
+
+            AnalyticDrawsFast++;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            ClearAnalyticCache();
+            RuntimeGate.Fail(Settings.TrimVanillaFrameAllocs, ex, "AmbientLight.RuntimeDrawStaticSourcesOptimized");
+            return true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EmitAnalyticSource(
+        AmbientLight instance,
+        CommandBuffer cmdBuf,
+        AnalyticSource source,
+        Vector3 camPos,
+        Mesh qubeMesh,
+        Material analyticMat,
+        float cx,
+        float cy,
+        float cz,
+        float ex,
+        float ey,
+        float ez,
+        float fadeValue)
+    {
+        // Single m_CachedPtr check replaces two UnityEngine.Object.op_Inequality P/Invokes.
+        if (!IsUnityAlive(source))
+            return;
+        MaterialPropertyBlock? mpb = source.MaterialPropertyBlock;
+        if (mpb == null)
+            return;
+
+        // Pure-managed inline AABB containment (avoids native Bounds.Contains_Injected P/Invoke).
+        if (camPos.x >= cx - ex && camPos.x <= cx + ex
+            && camPos.y >= cy - ey && camPos.y <= cy + ey
+            && camPos.z >= cz - ez && camPos.z <= cz + ez)
+        {
+            cmdBuf.SetGlobalFloat(_analyticCullId, 1f);
+            cmdBuf.SetGlobalFloat(_analyticZTestId, 5f);
+        }
+        else
+        {
+            cmdBuf.SetGlobalFloat(_analyticCullId, 2f);
+            cmdBuf.SetGlobalFloat(_analyticZTestId, 2f);
+        }
+
+        StencilShadow? linked = source.LinkedStencilShadow;
+        bool hasLinked = !ReferenceEquals(linked, null) && IsUnityAlive(linked);
+        if (hasLinked)
+        {
+            if (IsUnityAlive(linked!.Renderer) && linked.Culling != null)
+            {
+                DrawStencilShadowUnitFast(instance, cmdBuf, linked, camPos, disableColorPass: true);
+            }
+            else
+            {
+                hasLinked = false;
+            }
+        }
+
+        int shaderPass = source.ShaderPath + (hasLinked ? 3 : 0);
+        mpb.SetFloat(_analyticCullingFadeId, fadeValue);
+        cmdBuf.DrawMesh(qubeMesh, source.LocalToWorldMatrix, analyticMat, 0, shaderPass, mpb);
     }
 
     // -------------------------------------------------------------------------

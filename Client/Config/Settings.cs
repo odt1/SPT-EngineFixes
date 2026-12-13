@@ -61,6 +61,7 @@ internal static class Settings
     public static ConfigEntry<int> JobWorkerThreads = null!;
     public static ConfigEntry<bool> FastMonoTypeHash = null!;
     public static ConfigEntry<bool> FastMonoWriteBarriers = null!;
+    public static ConfigEntry<bool> FastMonoHashtableLookup = null!;
     public static ConfigEntry<bool> SkipMonoCoopGcStubs = null!;
     public static ConfigEntry<bool> FastUnityCoreLoops = null!;
     public static ConfigEntry<bool> FastUnityLodLoopV2 = null!;
@@ -70,6 +71,7 @@ internal static class Settings
     public static ConfigEntry<bool> FastUnityJobWait = null!;
     public static ConfigEntry<bool> FastUnityMipStreaming = null!;
     public static ConfigEntry<int> JobWaitSpinUs = null!;
+    public static ConfigEntry<int> JobWorkerSpinUs = null!;
 
     // Section 2: Visibility, Lighting, and Shadows
     public static ConfigEntry<bool> EnableCullingAndShadows = null!;
@@ -88,6 +90,8 @@ internal static class Settings
     public static ConfigEntry<bool> PauseHiddenMenuVideos = null!;
     public static ConfigEntry<bool> FixAmbientAndSpawnLeaks = null!;
     public static ConfigEntry<bool> TrimIdleGpuPasses = null!;
+    public static ConfigEntry<bool> FixOpticScopeRendering = null!;
+    public static ConfigEntry<bool> FastOpticDepthPrepass = null!;
     public static ConfigEntry<bool> OptimizeVolumetricLights = null!;
     public static ConfigEntry<bool> FixMipStreaming = null!;
     public static ConfigEntry<bool> MipStreamingUseDxgiBudget = null!;
@@ -136,6 +140,7 @@ internal static class Settings
     public static ConfigEntry<int> InventoryGcCooldownSec = null!;
     public static ConfigEntry<bool> ReuseTlsBuffers = null!;
     public static ConfigEntry<bool> ReuseEmptyGuiLayout = null!;
+    public static ConfigEntry<bool> CoalesceAsyncLogTimers = null!;
     public static ConfigEntry<bool> TrimVanillaFrameAllocs = null!;
     public static ConfigEntry<bool> FixAssetPoolLeaks = null!;
     public static ConfigEntry<bool> FlushItemPoolsOnRaidExit = null!;
@@ -215,6 +220,14 @@ internal static class Settings
             + "Safety: Lossless (identical memory tracking behavior). Default: ON. Recommended: Keep ON.",
             80);
 
+        FastMonoHashtableLookup = BindAdvanced(config, SectionNative,
+            "Speed up script runtime method and table lookups", true,
+            "Every time the game engine calls into a managed C# script (Update, OnPreCull, physics, animation, and UI callbacks), the scripting runtime looks up the method wrapper in a concurrent hash table guarded by six heavy CPU-wide memory fences.\n"
+            + "What it changes: Removes five redundant read fences on x86-64 while keeping full thread-safety barriers, inlines the hash and hazard-pointer lookup, and adds a small main-thread L1 cache for repeated engine-to-script calls.\n"
+            + "Impact: CPU (steady main-thread and worker-thread speedup across raids and menus).\n"
+            + "Safety: Lossless on x86-64 (exact lock-free semantics, live-switchable). Default: ON. Recommended: Keep ON.",
+            78);
+
         SkipMonoCoopGcStubs = BindAdvanced(config, SectionNative,
             "Skip unused script thread checks", true,
             "The game's scripting runtime runs four safety-checkpoint functions repeatedly on every thread for a thread-pausing feature that this Windows version of the game does not even use.\n"
@@ -286,6 +299,14 @@ internal static class Settings
             + "What to know: Testing showed 500 microseconds is fastest on 6+ core CPUs because the main thread helps finish render jobs instead of waiting for OS wakeups. On 4-core CPUs/laptops running a local SPT server, lowering to 0-50 microseconds can prevent the main thread spin from starving worker threads.\n"
             + "Safety: High (live-switchable). Default: -1 (500 microseconds). Recommended: Leave at -1 (or 0-50 on 4-core CPUs).",
             40, new AcceptableValueRange<int>(-1, 1000));
+
+        JobWorkerSpinUs = BindAdvanced(config, SectionNative,
+            "Background worker idle spin time in microseconds (-1 for auto, 0 for off)", -1,
+            "Controls how long Unity background job workers briefly pause-wait between bursts of raid rendering work before sleeping in the OS kernel (which adds 15-30 us wakeup latency per burst).\n"
+            + "Auto (-1): Off (0 us) on 4-8 logical thread CPUs (never starves 4-core laptops or handhelds), 50 us on 6C/12T CPUs, and 75 us on 8C/16T+ CPUs. Automatically forced to 0 outside raids, when Alt-Tabbed out of the game, or on FIKA Headless.\n"
+            + "Impact: CPU frame pacing and job wakeup latency during raids.\n"
+            + "Safety: High (live-switchable, bounded hardware timestamp counter, deadlock-free). Default: -1 (auto). Recommended: Leave at -1 (or 0 on laptops to save battery/heat).",
+            38, new AcceptableValueRange<int>(-1, 250));
 
         // =====================================================================
         // Section 2: Visibility, Lighting, and Shadows
@@ -399,11 +420,26 @@ internal static class Settings
 
         TrimIdleGpuPasses = BindAdvanced(config, SectionRendering,
             "Skip inactive screen effects and finished shadow blends", true,
-            "Full-screen post-processing effects (bleeding overlay, death fade, grayscale, heat distortion) still run full-screen GPU copies every frame even when you are healthy and the effect strength is zero. Completed distant shadow transitions also kept sampling two shadow maps forever.\n"
-            + "What it changes: Skips those fullscreen passes while their intensity is zero and switches distant shadows to a single lookup once a transition finishes.\n"
-            + "Impact: GPU (free GPU frame-time reduction with zero visual difference).\n"
-            + "Safety: Lossless (effects turn on immediately the instant you bleed, overheat, etc.). Default: ON. Recommended: Keep ON.",
+            "Full-screen post-processing effects (bleeding overlay, death fade, grayscale, heat distortion, dry rain overlays, and idle post-process blits) still run full-screen GPU copies and command buffers every frame even when their intensity is zero. Completed distant shadow transitions also kept sampling two shadow maps forever.\n"
+            + "What it changes: Skips inactive fullscreen passes and zero-particle distortion/empty command buffers while idle, lazily allocates Prism effects buffers only when needed, caches static decal command buffers with frustum culling, and switches distant shadows to a single lookup once a transition finishes.\n"
+            + "Impact: CPU + GPU + VRAM (free frame-time and VRAM reduction with zero visual difference).\n"
+            + "Safety: Lossless (effects turn on immediately the instant you bleed, rain starts, overheat, etc.). Default: ON. Recommended: Keep ON.",
             70);
+
+        FixOpticScopeRendering = BindAdvanced(config, SectionRendering,
+            "Disable hidden backup scope camera and fix black lens bug", true,
+            "Fixes two vanilla magnified-scope bugs: when aiming through a non-magnified backup sight on a hybrid or canted setup, the hidden magnified picture-in-picture camera stayed enabled and kept rendering the whole map a second time off-screen; and disabling a collimator sight accidentally cleared the scope lens instead of the collimator, causing intermittent black lenses.\n"
+            + "Impact: Huge CPU + GPU gain when aiming through backup sights on hybrid optics, plus eliminates vanilla black-lens glitches.\n"
+            + "Safety: Lossless bug fixes (preserves thermal/rangefinder/camera sights like T-12W, MP-155 Ultima, and PAG-17). Default: ON. Recommended: Keep ON.",
+            67);
+
+        FastOpticDepthPrepass = BindAdvanced(config, SectionRendering,
+            "Use minimal 1-pass depth prepass for magnified scopes", true,
+            "When aiming through a magnified scope, the game redraws your entire weapon, hands, and all attachments with full lighting shaders into a stub pass just to fill the depth buffer for scope masking.\n"
+            + "What it changes: Draws that depth mask with a minimal depth-only shader instead of full lighting shaders.\n"
+            + "Impact: CPU + GPU (cuts ~100+ redundant shaded weapon draws every scoped frame with zero visual difference).\n"
+            + "Safety: Lossless (live-switchable, compatible with third-party optic mods). Default: ON. Recommended: Keep ON.",
+            66);
 
         OptimizeVolumetricLights = BindAdvanced(config, SectionRendering,
             "Skip unused light beams and fix scope lighting textures", true,
@@ -763,6 +799,14 @@ internal static class Settings
             + "Impact: CPU + stutters (reduces continuous per-frame memory churn from installed mods).\n"
             + "Safety: Lossless (does not affect F12 or any mod windows). Default: ON. Recommended: Keep ON.",
             55);
+
+        CoalesceAsyncLogTimers = BindAdvanced(config, SectionMemory,
+            "Coalesce async log flush timers", true,
+            "When the game or a mod writes frequent log messages, the logging library re-arms a shared .NET timer on every single message, creating a global lock storm between game threads and the background timer thread.\n"
+            + "What it changes: Coalesces repeated timer re-arms per log target while keeping normal on-demand idle behavior (zero idle polling).\n"
+            + "Impact: CPU (eliminates multi-millisecond log lock stalls from chatty mods or game systems).\n"
+            + "Safety: Lossless (all log messages still flush cleanly to disk within milliseconds). Default: ON. Recommended: Keep ON.",
+            52);
 
         TrimVanillaFrameAllocs = BindAdvanced(config, SectionMemory,
             "Remove redundant per-frame memory allocations", true,

@@ -23,6 +23,10 @@ namespace EngineFixes.NativePatches;
 ///      over redundant Chase-Lev Load(top)->Load(bottom) `lock or dword [rsp], 0` fences on x86-64 TSO.
 ///    - Unity.LaneGutsEmptyFast (RVA 0x578460; tools/asm/ujob_lane_guts.s): skips bottom
 ///      decrement/publish stores and `lock or [rsp], r13d` when the owning lane is already empty.
+///    - Unity.LaneGutsWorkerSpin (RVA 0x5785D7; tools/asm/ujob_worker_spin.s): bounded PAUSE
+///      worker idle spin at esi == 9 (before the 10th final steal) for primary g_jobQueue workers
+///      during focused in-raid gameplay on >8 logical-thread CPUs with InvariantTSC; live-gated
+///      to 0 outside raids, on Alt-Tab, on Headless, or on A/B disable.
 /// 2. JobWorkerThreads (managed JobsUtility.JobWorkerCount override when !RuntimeGate.DisabledAll):
 ///    saves the original JobsUtility.JobWorkerCount before overriding and restores it cleanly on
 ///    toggle, A/B disable, or Shutdown().
@@ -47,6 +51,19 @@ internal static unsafe class UnityJobWaitPatch
 
     internal const int LaneGutsNonEmptySlot = 0x38;
     internal const int LaneGutsEmptySlot = 0x40;
+
+    internal const long GJobQueueRva = 0x1CF9850;
+    internal const long WorkerSpinRva = 0x5785D7;
+    internal const long WorkerSpinRetryPauseRva = 0x578699;
+    internal const long WorkerSpinWakeResetRva = 0x578696;
+    internal const long WorkerSpinSleepRva = 0x5785E4;
+    internal const long WorkerSpinExitRva = 0x5786AF;
+
+    internal const int WorkerSpinCtrlBlockSlot = 0xF8;
+    internal const int WorkerSpinRetryPauseSlot = 0x100;
+    internal const int WorkerSpinWakeResetSlot = 0x108;
+    internal const int WorkerSpinSleepSlot = 0x110;
+    internal const int WorkerSpinExitSlot = 0x118;
 
     private const long DefaultSpinNsRva = 0x1BFF938;
     private const ulong MaxSaneDefaultSpinNs = 50_000_000UL;
@@ -86,6 +103,35 @@ internal static unsafe class UnityJobWaitPatch
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
 
+    // UnityPlayer!lane_guts RVA 0x5785D7..0x5785E3 (13 bytes)
+    internal static readonly byte[] WorkerSpinOriginal =
+    {
+        0x8B, 0xC6, 0xFF, 0xC6, 0x83, 0xF8, 0x0A, 0x0F, 0x8C, 0xB5, 0x00, 0x00, 0x00,
+    };
+
+    // tools/asm/ujob_worker_spin.s (288 bytes; slots at 0xF8, 0x100, 0x108, 0x110, 0x118)
+    internal static readonly byte[] WorkerSpinRoutine =
+    {
+        0x89, 0xF0, 0xFF, 0xC6, 0x83, 0xF8, 0x09, 0x0F, 0x8C, 0xCC, 0x00, 0x00, 0x00, 0x0F, 0x8F, 0xD2,
+        0x00, 0x00, 0x00, 0x4C, 0x8B, 0x1D, 0xDE, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0x03, 0x4D, 0x85, 0xC0,
+        0x0F, 0x84, 0xB3, 0x00, 0x00, 0x00, 0x4D, 0x3B, 0x73, 0x08, 0x0F, 0x85, 0xA9, 0x00, 0x00, 0x00,
+        0x41, 0x83, 0x7E, 0x3C, 0x00, 0x0F, 0x85, 0xB0, 0x00, 0x00, 0x00, 0x41, 0x8B, 0x46, 0x40, 0x41,
+        0x3B, 0x46, 0x38, 0x0F, 0x87, 0x9C, 0x00, 0x00, 0x00, 0x39, 0x2F, 0x0F, 0x85, 0x8E, 0x00, 0x00,
+        0x00, 0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0, 0x49, 0x89, 0xC0, 0x45, 0x8B, 0x8E,
+        0x00, 0x03, 0x00, 0x00, 0x4D, 0x8B, 0x96, 0x40, 0x03, 0x00, 0x00, 0x49, 0x8B, 0x06, 0x48, 0x8B,
+        0x88, 0x00, 0x01, 0x00, 0x00, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3,
+        0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3, 0x90, 0xF3,
+        0x90, 0xF3, 0x90, 0xF3, 0x90, 0x41, 0x83, 0x7E, 0x3C, 0x00, 0x75, 0x4F, 0x39, 0x2F, 0x75, 0x3F,
+        0x45, 0x39, 0x8E, 0x00, 0x03, 0x00, 0x00, 0x75, 0x36, 0x4D, 0x39, 0x96, 0x40, 0x03, 0x00, 0x00,
+        0x75, 0x2D, 0x49, 0x8B, 0x06, 0x48, 0x39, 0x88, 0x00, 0x01, 0x00, 0x00, 0x75, 0x21, 0x41, 0x8B,
+        0x46, 0x40, 0x41, 0x3B, 0x46, 0x38, 0x77, 0x1D, 0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09,
+        0xD0, 0x4C, 0x29, 0xC0, 0x49, 0x3B, 0x03, 0x72, 0x9C, 0xFF, 0x25, 0x21, 0x00, 0x00, 0x00, 0xFF,
+        0x25, 0x23, 0x00, 0x00, 0x00, 0xFF, 0x25, 0x25, 0x00, 0x00, 0x00, 0xFF, 0x25, 0x27, 0x00, 0x00,
+        0x00, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
     // tools/asm/ujob_wait_spin.s (168 bytes; slots at 0x88, 0x90, 0x98, 0xA0)
     internal static readonly byte[] Routine =
     {
@@ -102,21 +148,31 @@ internal static unsafe class UnityJobWaitPatch
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
 
-    // Native job-scheduler patch state (spin loop + TSO fence NOPs + lane_guts empty fast path)
+    // Native job-scheduler patch state (spin loop + TSO fence NOPs + lane_guts empty/worker-spin caves)
     private static NativePatchEngine.BytePatch? _patch;
     private static NativePatchEngine.BytePatch? _tryDequeueTsoPatch;
     private static NativePatchEngine.BytePatch? _laneTryStealTsoPatch;
     private static NativePatchEngine.BytePatch? _laneGutsPatch;
+    private static NativePatchEngine.BytePatch? _workerSpinPatch;
     private static IntPtr _caveAddress;
     private static IntPtr _laneGutsCaveAddress;
+    private static IntPtr _workerSpinCaveAddress;
     private static IntPtr _spinCell;
+    private static IntPtr _workerSpinCtrlBlock;
     private static bool _nativeReady;
     private static bool _nativeFailed;
     private static bool _tsoInitialized;
+    private static bool _workerSpinInitialized;
+    private static bool _workerSpinFailed;
     private static int _loggedActiveCount;
     private static bool _defaultSpinObserved;
     private static ulong _defaultSpinNs;
     private static long _lastWrittenTicks = -1;
+    private static bool _tscCalibrated;
+    private static ulong _tscPerUs;
+    private static ulong _lastObservedPrimaryCtrl;
+    private static ulong _lastWrittenWorkerSpinTicks = ulong.MaxValue;
+    private static volatile bool _hasFocus = true;
 
     // Managed JobsUtility.JobWorkerCount state
     private static int _maxWorkers;
@@ -126,21 +182,62 @@ internal static unsafe class UnityJobWaitPatch
     private static int _appliedWorkers;
     private static bool _workerErrorLogged;
 
+    internal static int ResolveWorkerSpinUs(int settingValue, int processorCount)
+    {
+        if (settingValue >= 0)
+            return Math.Min(settingValue, 250);
+        if (processorCount <= 8)
+            return 0;
+        if (processorCount <= 12)
+            return 50;
+        return 75;
+    }
+
+    internal static void OnApplicationFocus(bool hasFocus)
+    {
+        _hasFocus = hasFocus;
+        SyncWorkerSpinTicks(log: null);
+    }
+
     internal static void Init(ManualLogSource log)
     {
         _nativeReady = BuildVerifier.UnityPlayerMatched && BuildVerifier.UnityPlayerBase != IntPtr.Zero && NativeBridge.Available;
         _nativeFailed = false;
         _tsoInitialized = false;
+        _workerSpinInitialized = false;
+        _workerSpinFailed = false;
         _loggedActiveCount = 0;
         _lastWrittenTicks = -1;
+        _tscCalibrated = false;
+        _tscPerUs = 0UL;
+        _lastObservedPrimaryCtrl = 0UL;
+        _lastWrittenWorkerSpinTicks = ulong.MaxValue;
         _workerErrorLogged = false;
 
-        if (!_nativeReady && Settings.FastUnityJobWait != null)
+        try
+        {
+            _hasFocus = Application.isFocused;
+        }
+        catch
+        {
+            _hasFocus = true;
+        }
+
+        if (!_nativeReady)
         {
             string reason = !NativeBridge.Available
                 ? "EngineFixesNative.dll unavailable"
                 : "UnityPlayer.dll build mismatch";
-            RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
+            if (Settings.FastUnityJobWait != null)
+                RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
+            if (Settings.JobWaitSpinUs != null)
+                RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
+            if (Settings.JobWorkerSpinUs != null)
+                RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
+        }
+        else if (!RuntimeGate.IsHeadless && !NativeBridge.HasInvariantTsc && Settings.JobWorkerSpinUs != null)
+        {
+            RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, "disabled: CPU lacks InvariantTSC");
         }
     }
 
@@ -196,6 +293,149 @@ internal static unsafe class UnityJobWaitPatch
         }
     }
 
+    private static void InitWorkerSpinPatch(ManualLogSource log)
+    {
+        if (_workerSpinInitialized || _workerSpinFailed)
+            return;
+        if (RuntimeGate.IsHeadless || !NativeBridge.HasInvariantTsc)
+            return;
+
+        _workerSpinInitialized = true;
+
+        IntPtr unityBase = BuildVerifier.UnityPlayerBase;
+        IntPtr target = new IntPtr(unityBase.ToInt64() + WorkerSpinRva);
+        if (!NativePatchEngine.VerifyBytes(target, WorkerSpinOriginal))
+        {
+            log.LogWarning($"[UnityJobWaitPatch] Byte mismatch at lane_guts worker spin RVA 0x{WorkerSpinRva:X}; skipping.");
+            _workerSpinFailed = true;
+            return;
+        }
+
+        if (_workerSpinCtrlBlock == IntPtr.Zero)
+        {
+            _workerSpinCtrlBlock = NativePatchEngine.AllocateNearData("Unity.LaneGutsWorkerSpin.Ctrl", target, 16);
+            if (_workerSpinCtrlBlock == IntPtr.Zero)
+            {
+                log.LogError("[UnityJobWaitPatch] Failed to allocate control block for LaneGutsWorkerSpin; skipping.");
+                _workerSpinFailed = true;
+                return;
+            }
+
+            ulong* ctrl = (ulong*)_workerSpinCtrlBlock.ToPointer();
+            Volatile.Write(ref ctrl[0], 0UL);
+            Volatile.Write(ref ctrl[1], 0UL);
+        }
+
+        // Populate primaryCtrlPtr and initial budget (0 out of raid) BEFORE installing the jump.
+        SyncWorkerSpinTicks(log);
+
+        byte[] code = (byte[])WorkerSpinRoutine.Clone();
+        NativePatchEngine.WriteUInt64(code, WorkerSpinCtrlBlockSlot, unchecked((ulong)_workerSpinCtrlBlock.ToInt64()));
+        NativePatchEngine.WriteUInt64(code, WorkerSpinRetryPauseSlot, unchecked((ulong)(unityBase.ToInt64() + WorkerSpinRetryPauseRva)));
+        NativePatchEngine.WriteUInt64(code, WorkerSpinWakeResetSlot, unchecked((ulong)(unityBase.ToInt64() + WorkerSpinWakeResetRva)));
+        NativePatchEngine.WriteUInt64(code, WorkerSpinSleepSlot, unchecked((ulong)(unityBase.ToInt64() + WorkerSpinSleepRva)));
+        NativePatchEngine.WriteUInt64(code, WorkerSpinExitSlot, unchecked((ulong)(unityBase.ToInt64() + WorkerSpinExitRva)));
+
+        IntPtr caveAddr = NativePatchEngine.AllocateNearCave("Unity.LaneGutsWorkerSpin", target, code);
+        if (caveAddr == IntPtr.Zero)
+        {
+            log.LogError("[UnityJobWaitPatch] Failed to allocate cave for LaneGutsWorkerSpin; skipping.");
+            _workerSpinFailed = true;
+            return;
+        }
+
+        _workerSpinCaveAddress = caveAddr;
+        byte[] jump = NativePatchEngine.MakeRel32Jump(target, caveAddr, WorkerSpinOriginal.Length);
+        _workerSpinPatch = new NativePatchEngine.BytePatch("Unity.LaneGutsWorkerSpin", target, WorkerSpinOriginal, jump);
+    }
+
+    private static ulong TryReadPrimaryJobQueueCtrl()
+    {
+        IntPtr unityBase = BuildVerifier.UnityPlayerBase;
+        if (!BuildVerifier.UnityPlayerMatched || unityBase == IntPtr.Zero
+            || (ulong)(GJobQueueRva + 8) > BuildVerifier.UnityPlayerImageSize)
+        {
+            return 0UL;
+        }
+
+        IntPtr jobQueuePtr = *(IntPtr*)(unityBase.ToInt64() + GJobQueueRva);
+        if (jobQueuePtr == IntPtr.Zero)
+            return 0UL;
+
+        return *(ulong*)(jobQueuePtr.ToInt64() + 0x20);
+    }
+
+    private static void ZeroWorkerSpinBudget()
+    {
+        if (_workerSpinCtrlBlock == IntPtr.Zero)
+            return;
+
+        ulong* ctrl = (ulong*)_workerSpinCtrlBlock.ToPointer();
+        Volatile.Write(ref ctrl[0], 0UL);
+        _lastWrittenWorkerSpinTicks = 0UL;
+    }
+
+    private static void SyncWorkerSpinTicks(ManualLogSource? log)
+    {
+        if (_workerSpinCtrlBlock == IntPtr.Zero)
+            return;
+
+        ulong* ctrl = (ulong*)_workerSpinCtrlBlock.ToPointer();
+
+        if (_lastObservedPrimaryCtrl == 0UL)
+        {
+            ulong primaryCtrl = TryReadPrimaryJobQueueCtrl();
+            if (primaryCtrl != 0UL)
+            {
+                _lastObservedPrimaryCtrl = primaryCtrl;
+                Volatile.Write(ref ctrl[1], primaryCtrl);
+            }
+        }
+
+        bool allowed = _nativeReady
+            && !RuntimeGate.DisabledAll
+            && !RuntimeGate.IsHeadless
+            && NativeBridge.HasInvariantTsc
+            && RuntimeGate.InRaid
+            && _hasFocus
+            && Settings.EnableNativePatches != null
+            && Settings.FastUnityJobWait != null
+            && RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastUnityJobWait)
+            && !RuntimeGate.IsUnavailable(Settings.JobWorkerSpinUs)
+            && !RuntimeGate.IsFailed(Settings.JobWorkerSpinUs);
+
+        int settingUs = Settings.JobWorkerSpinUs != null ? Settings.JobWorkerSpinUs.Value : -1;
+        int resolvedUs = allowed ? ResolveWorkerSpinUs(settingUs, Environment.ProcessorCount) : 0;
+
+        ulong desiredTicks = 0UL;
+        if (resolvedUs > 0 && _lastObservedPrimaryCtrl != 0UL)
+        {
+            if (!_tscCalibrated)
+            {
+                _tscCalibrated = true;
+                _tscPerUs = NativeBridge.CalibrateTscPerUs();
+            }
+
+            if (_tscPerUs > 0UL)
+                desiredTicks = (ulong)resolvedUs * _tscPerUs;
+        }
+
+        if (_lastWrittenWorkerSpinTicks == desiredTicks && Volatile.Read(ref ctrl[0]) == desiredTicks)
+            return;
+
+        Volatile.Write(ref ctrl[0], desiredTicks);
+        ulong prev = _lastWrittenWorkerSpinTicks;
+        _lastWrittenWorkerSpinTicks = desiredTicks;
+
+        if (log != null && (desiredTicks > 0UL || (prev != ulong.MaxValue && prev > 0UL)))
+        {
+            if (desiredTicks > 0UL)
+                log.LogInfo($"[UnityJobWaitPatch] lane_guts worker idle spin = {resolvedUs} us ({desiredTicks} TSC ticks @ {_tscPerUs}/us)");
+            else
+                log.LogInfo("[UnityJobWaitPatch] lane_guts worker idle spin = 0 us (paused)");
+        }
+    }
+
     private static int CountAppliedPatches()
     {
         int n = 0;
@@ -203,7 +443,13 @@ internal static unsafe class UnityJobWaitPatch
         if (_tryDequeueTsoPatch != null && _tryDequeueTsoPatch.Applied) n++;
         if (_laneTryStealTsoPatch != null && _laneTryStealTsoPatch.Applied) n++;
         if (_laneGutsPatch != null && _laneGutsPatch.Applied) n++;
+        if (_workerSpinPatch != null && _workerSpinPatch.Applied) n++;
         return n;
+    }
+
+    private static int ExpectedPatchCount()
+    {
+        return (!RuntimeGate.IsHeadless && NativeBridge.HasInvariantTsc) ? 5 : 4;
     }
 
     internal static void Apply(ManualLogSource log)
@@ -217,6 +463,10 @@ internal static unsafe class UnityJobWaitPatch
         bool wantSpin = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastUnityJobWait);
         if (!wantSpin)
         {
+            // Zero spinTscTicks BEFORE restoring the 13B jump so spinning workers exit within ~200 ns.
+            ZeroWorkerSpinBudget();
+            if (_workerSpinPatch != null && _workerSpinPatch.Applied)
+                _workerSpinPatch.SetEnabled(false, log);
             if (_laneGutsPatch != null && _laneGutsPatch.Applied)
                 _laneGutsPatch.SetEnabled(false, log);
             if (_laneTryStealTsoPatch != null && _laneTryStealTsoPatch.Applied)
@@ -233,12 +483,13 @@ internal static unsafe class UnityJobWaitPatch
                 if (remaining == 0)
                     log.LogInfo("[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: OFF");
                 else
-                    log.LogWarning($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: partial OFF ({remaining}/4 still applied)");
+                    log.LogWarning($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: partial OFF ({remaining}/{ExpectedPatchCount()} still applied)");
             }
             return;
         }
 
         InitTsoPatches(log);
+        InitWorkerSpinPatch(log);
 
         int spinUs = Settings.JobWaitSpinUs != null ? Settings.JobWaitSpinUs.Value : -1;
 
@@ -295,6 +546,8 @@ internal static unsafe class UnityJobWaitPatch
             SyncSpinTicks(log, spinUs);
         }
 
+        SyncWorkerSpinTicks(log);
+
         if (_patch != null && !_patch.Applied)
             _patch.SetEnabled(true, log);
         if (_tryDequeueTsoPatch != null && !_tryDequeueTsoPatch.Applied)
@@ -303,18 +556,21 @@ internal static unsafe class UnityJobWaitPatch
             _laneTryStealTsoPatch.SetEnabled(true, log);
         if (_laneGutsPatch != null && !_laneGutsPatch.Applied)
             _laneGutsPatch.SetEnabled(true, log);
+        if (_workerSpinPatch != null && !_workerSpinPatch.Applied)
+            _workerSpinPatch.SetEnabled(true, log);
 
         int applied = CountAppliedPatches();
         if (applied != _loggedActiveCount)
         {
             _loggedActiveCount = applied;
+            int expected = ExpectedPatchCount();
             if (applied > 0)
             {
                 bool detailed = Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value;
                 if (detailed)
-                    log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4; spinCave=0x{_caveAddress.ToInt64():X}, cell=0x{_spinCell.ToInt64():X}, laneGutsCave=0x{_laneGutsCaveAddress.ToInt64():X})");
+                    log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/{expected}; spinCave=0x{_caveAddress.ToInt64():X}, cell=0x{_spinCell.ToInt64():X}, laneGutsCave=0x{_laneGutsCaveAddress.ToInt64():X}, workerSpinCave=0x{_workerSpinCaveAddress.ToInt64():X}, workerCtrl=0x{_workerSpinCtrlBlock.ToInt64():X})");
                 else
-                    log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/4)");
+                    log.LogInfo($"[UnityJobWaitPatch] ujob_wait_for spin & TSO fences: ON ({applied}/{expected})");
             }
             else
             {
@@ -325,6 +581,10 @@ internal static unsafe class UnityJobWaitPatch
 
     internal static void Shutdown(ManualLogSource log)
     {
+        // Zero spinTscTicks BEFORE restoring the 13B jump so spinning workers exit cleanly.
+        ZeroWorkerSpinBudget();
+        if (_workerSpinPatch != null && _workerSpinPatch.Applied)
+            _workerSpinPatch.SetEnabled(false, log);
         if (_laneGutsPatch != null && _laneGutsPatch.Applied)
             _laneGutsPatch.SetEnabled(false, log);
         if (_laneTryStealTsoPatch != null && _laneTryStealTsoPatch.Applied)
@@ -338,14 +598,23 @@ internal static unsafe class UnityJobWaitPatch
         _tryDequeueTsoPatch = null;
         _laneTryStealTsoPatch = null;
         _laneGutsPatch = null;
+        _workerSpinPatch = null;
         _caveAddress = IntPtr.Zero;
         _laneGutsCaveAddress = IntPtr.Zero;
+        _workerSpinCaveAddress = IntPtr.Zero;
         _spinCell = IntPtr.Zero;
+        _workerSpinCtrlBlock = IntPtr.Zero;
         _nativeReady = false;
         _nativeFailed = false;
         _tsoInitialized = false;
+        _workerSpinInitialized = false;
+        _workerSpinFailed = false;
         _loggedActiveCount = 0;
         _lastWrittenTicks = -1;
+        _tscCalibrated = false;
+        _tscPerUs = 0UL;
+        _lastObservedPrimaryCtrl = 0UL;
+        _lastWrittenWorkerSpinTicks = ulong.MaxValue;
         _defaultSpinObserved = false;
         _defaultSpinNs = 0;
 

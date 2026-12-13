@@ -32,8 +32,14 @@ internal static class RuntimeGate
     // Hot volatile gates for worker-reachable hooks (synced on main thread)
     public static volatile bool GateReuseTlsBuffers;
     public static volatile bool GateReuseEmptyGuiLayout;
+    public static volatile bool GateCoalesceAsyncLogTimers;
     public static volatile bool GateTrimVanillaFrameAllocs;
     public static volatile bool GateCacheCloudCommandBuffers;
+    public static volatile bool GateOptimizeLightSystems;
+    public static volatile bool GateFixAmbientAndSpawnLeaks;
+    public static volatile bool GateTrimIdleGpuPasses;
+    public static volatile bool GateFixOpticScopeRendering;
+    public static volatile bool GateFastOpticDepthPrepass;
     public static volatile bool GateOptimizeVolumetricLights;
     public static volatile bool GateFixMipStreaming;
     public static volatile bool GateFastMongoIdParse;
@@ -150,8 +156,14 @@ internal static class RuntimeGate
 
             GateReuseTlsBuffers = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseTlsBuffers);
             GateReuseEmptyGuiLayout = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseEmptyGuiLayout);
+            GateCoalesceAsyncLogTimers = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.CoalesceAsyncLogTimers);
             GateTrimVanillaFrameAllocs = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.TrimVanillaFrameAllocs);
             GateCacheCloudCommandBuffers = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.CacheCloudCommandBuffers);
+            GateOptimizeLightSystems = IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.OptimizeLightSystems);
+            GateFixAmbientAndSpawnLeaks = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks);
+            GateTrimIdleGpuPasses = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.TrimIdleGpuPasses);
+            GateFixOpticScopeRendering = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixOpticScopeRendering);
+            GateFastOpticDepthPrepass = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FastOpticDepthPrepass);
             GateOptimizeVolumetricLights = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.OptimizeVolumetricLights);
             GateFixMipStreaming = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixMipStreaming);
 
@@ -275,8 +287,14 @@ internal static class RuntimeGate
             _isHeadless = false;
             GateReuseTlsBuffers = false;
             GateReuseEmptyGuiLayout = false;
+            GateCoalesceAsyncLogTimers = false;
             GateTrimVanillaFrameAllocs = false;
             GateCacheCloudCommandBuffers = false;
+            GateOptimizeLightSystems = false;
+            GateFixAmbientAndSpawnLeaks = false;
+            GateTrimIdleGpuPasses = false;
+            GateFixOpticScopeRendering = false;
+            GateFastOpticDepthPrepass = false;
             GateOptimizeVolumetricLights = false;
             GateFixMipStreaming = false;
             GateFastMongoIdParse = false;

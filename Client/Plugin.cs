@@ -28,6 +28,7 @@ namespace EngineFixes;
 [BepInDependency(BotSpawnOpt.BotLoadingFreezeFixGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FikaCoreGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(SptCustomGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(OpticFixes.DerpGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string SmoothieGuid = "com.tominocz.smoothie";
@@ -158,6 +159,7 @@ public sealed class Plugin : BaseUnityPlugin
             UnityLoopPatches.Init(Logger);
             if (!isHeadless)
             {
+                UnityCullReorderPatches.Init(Logger);
                 UnityLodLoopV2Patch.Init(Logger);
                 UnityShaderPatches.Init(Logger);
                 UnityLightPatches.Init(Logger);
@@ -176,11 +178,14 @@ public sealed class Plugin : BaseUnityPlugin
             if (!isHeadless)
             {
                 LightSystemsOpt.Init(_harmony, Logger);
+                AreaLightBatchOpt.Init(_harmony, Logger);
                 ShadowCasterCuller.Init(_harmony, Logger);
             }
             RaidFixes.Init(_harmony, Logger);
             if (!isHeadless)
             {
+                RenderPassOpt.Init(_harmony, Logger);
+                OpticFixes.Init(_harmony, Logger);
                 VolumetricLightOpt.Init(_harmony, Logger);
                 MipStreamingFix.Init(_harmony, Logger);
             }
@@ -194,6 +199,7 @@ public sealed class Plugin : BaseUnityPlugin
                 RaidGcController.Init(_harmony, Logger);
             AssetPoolFixes.Init(_harmony, Logger);
             FrameAllocOpt.Init(_harmony, Logger);
+            NLogTimerCoalesceOpt.Init(_harmony, Logger);
             JitPrewarmOpt.Init(_harmony, Logger);
             JsonPerfOpt.Init(_harmony, Logger);
             MenuUiOpt.Init(_harmony, Logger);
@@ -253,6 +259,7 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(MenuUiOpt.Shutdown);
         SafeCleanup(JsonPerfOpt.Shutdown);
         SafeCleanup(JitPrewarmOpt.Shutdown);
+        SafeCleanup(NLogTimerCoalesceOpt.Shutdown);
         SafeCleanup(FrameAllocOpt.Shutdown);
         SafeCleanup(AssetPoolFixes.Shutdown);
         if (!RuntimeGate.IsHeadless)
@@ -267,11 +274,14 @@ public sealed class Plugin : BaseUnityPlugin
         {
             SafeCleanup(MipStreamingFix.Shutdown);
             SafeCleanup(VolumetricLightOpt.Shutdown);
+            SafeCleanup(OpticFixes.Shutdown);
+            SafeCleanup(RenderPassOpt.Shutdown);
         }
         SafeCleanup(RaidFixes.Shutdown);
         if (!RuntimeGate.IsHeadless)
         {
             SafeCleanup(ShadowCasterCuller.Shutdown);
+            SafeCleanup(AreaLightBatchOpt.Shutdown);
             SafeCleanup(LightSystemsOpt.Shutdown);
         }
         SafeCleanup(CullingManagerOpt.Shutdown);
@@ -295,6 +305,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
             SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
             SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
+            SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
         }
         SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
         SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger));
@@ -330,6 +341,7 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.EnableNativePatches, reason);
             RuntimeGate.MarkUnavailable(Settings.FastMonoTypeHash, reason);
             RuntimeGate.MarkUnavailable(Settings.FastMonoWriteBarriers, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastMonoHashtableLookup, reason);
             RuntimeGate.MarkUnavailable(Settings.SkipMonoCoopGcStubs, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityCoreLoops, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityLodLoopV2, reason);
@@ -338,6 +350,8 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+            RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
+            RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
             RuntimeGate.MarkUnavailable(Settings.PrewarmJitMethods, reason);
             RuntimeGate.MarkUnavailable(Settings.RecordJitMethods, reason);
@@ -349,6 +363,7 @@ public sealed class Plugin : BaseUnityPlugin
         {
             const string reason = "disabled: mono build mismatch";
             RuntimeGate.MarkUnavailable(Settings.FastMonoWriteBarriers, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastMonoHashtableLookup, reason);
             RuntimeGate.MarkUnavailable(Settings.SkipMonoCoopGcStubs, reason);
         }
 
@@ -362,6 +377,8 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+            RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
+            RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         }
     }
@@ -376,6 +393,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.FastUnityShaderProps, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+        RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
         RuntimeGate.MarkUnavailable(Settings.CullerWarmupMode, reason);
         RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
@@ -386,6 +404,8 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.DistantShadowSunDeg, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseHiddenMenuVideos, reason);
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixOpticScopeRendering, reason);
+        RuntimeGate.MarkUnavailable(Settings.FastOpticDepthPrepass, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
         RuntimeGate.MarkUnavailable(Settings.FixMipStreaming, reason);
         RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
@@ -532,10 +552,17 @@ public sealed class Plugin : BaseUnityPlugin
                 if (wasInHideout && !RuntimeGate.IsHeadless)
                     MipStreamingFix.OnWorldDispose();
                 // Always clear systems that can observe objects before OnGameStarted (pre-raid aborts)
-                // or inside Hideout (Shooting Range viewmodel smoothing) so no GameWorld refs leak.
+                // or inside Hideout (Shooting Range viewmodel smoothing, AmbientLight, AreaLights, RenderPassOpt)
+                // so no GameWorld or scene refs leak.
                 PhysicsGateOpt.OnRaidEnd();
+                FrameAllocOpt.OnRaidEnd();
                 if (!RuntimeGate.IsHeadless)
+                {
+                    AreaLightBatchOpt.OnRaidEnd();
+                    RenderPassOpt.OnRaidEnd();
                     ViewmodelInterpolation.OnRaidEnd();
+                    OpticFixes.OnRaidEnd();
+                }
             }
             RuntimeGate.RequestApplyFixes();
         }
@@ -584,12 +611,15 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
         {
             LightSystemsOpt.OnRaidEnd();
+            AreaLightBatchOpt.OnRaidEnd();
             ShadowCasterCuller.OnRaidEnd();
             CullerBuildCache.Clear();
         }
         RaidFixes.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
         {
+            RenderPassOpt.OnRaidEnd();
+            OpticFixes.OnRaidEnd();
             VolumetricLightOpt.OnRaidEnd();
             MipStreamingFix.OnRaidEnd(preserveActiveSceneConfig);
             StreamableBundles.OnRaidEnd();
@@ -622,6 +652,7 @@ public sealed class Plugin : BaseUnityPlugin
         UnityLoopPatches.Apply(Logger);
         if (!RuntimeGate.IsHeadless)
         {
+            UnityCullReorderPatches.Apply(Logger);
             UnityLodLoopV2Patch.Apply(Logger);
             UnityShaderPatches.Apply(Logger);
             UnityLightPatches.Apply(Logger);
@@ -639,11 +670,14 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
         {
             LightSystemsOpt.Apply();
+            AreaLightBatchOpt.Apply();
             ShadowCasterCuller.Apply();
         }
         RaidFixes.Apply();
         if (!RuntimeGate.IsHeadless)
         {
+            RenderPassOpt.Apply();
+            OpticFixes.Apply();
             VolumetricLightOpt.Apply();
             MipStreamingFix.Apply();
         }
@@ -653,6 +687,7 @@ public sealed class Plugin : BaseUnityPlugin
             ViewmodelInterpolation.Apply();
         if (!RuntimeGate.IsHeadless)
             RaidGcController.Apply();
+        NLogTimerCoalesceOpt.Apply();
         JitPrewarmOpt.Apply();
         JsonPerfOpt.Apply();
         LoadingFixes.Apply();
@@ -718,10 +753,14 @@ public sealed class Plugin : BaseUnityPlugin
             else if (wasInHideout)
             {
                 PhysicsGateOpt.OnRaidEnd();
+                FrameAllocOpt.OnRaidEnd();
                 if (!RuntimeGate.IsHeadless)
                 {
                     MipStreamingFix.OnWorldDispose();
+                    AreaLightBatchOpt.OnRaidEnd();
+                    RenderPassOpt.OnRaidEnd();
                     ViewmodelInterpolation.OnRaidEnd();
+                    OpticFixes.OnRaidEnd();
                 }
             }
             RuntimeGate.RequestApplyFixes();
@@ -753,6 +792,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         if (!_initialized || _abortedForConflict)
             return;
+        UnityJobWaitPatch.OnApplicationFocus(hasFocus);
         VaultingPerfOpt.OnApplicationFocus(hasFocus);
     }
 
@@ -762,6 +802,7 @@ public sealed class Plugin : BaseUnityPlugin
         if (!_initialized || _abortedForConflict)
             return;
         SafeCleanup(JitPrewarmOpt.OnApplicationQuit);
+        SafeCleanup(NLogTimerCoalesceOpt.OnApplicationQuit);
     }
 
     private static void FlushPendingWarnings()
@@ -805,6 +846,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(MenuUiOpt.Shutdown);
             SafeCleanup(JsonPerfOpt.Shutdown);
             SafeCleanup(JitPrewarmOpt.Shutdown);
+            SafeCleanup(NLogTimerCoalesceOpt.Shutdown);
             SafeCleanup(FrameAllocOpt.Shutdown);
             SafeCleanup(AssetPoolFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)
@@ -819,11 +861,14 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 SafeCleanup(MipStreamingFix.Shutdown);
                 SafeCleanup(VolumetricLightOpt.Shutdown);
+                SafeCleanup(OpticFixes.Shutdown);
+                SafeCleanup(RenderPassOpt.Shutdown);
             }
             SafeCleanup(RaidFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)
             {
                 SafeCleanup(ShadowCasterCuller.Shutdown);
+                SafeCleanup(AreaLightBatchOpt.Shutdown);
                 SafeCleanup(LightSystemsOpt.Shutdown);
             }
             SafeCleanup(CullingManagerOpt.Shutdown);
@@ -858,6 +903,7 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
                 SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
                 SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
+                SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
             }
             SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
             SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger, _applicationQuitting));
