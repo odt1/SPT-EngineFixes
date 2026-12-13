@@ -29,6 +29,9 @@ internal static class AreaLightBatchOpt
     private const uint KwSpecular = 1u << 3;
     private const uint KwShadowCubePlanes = 1u << 4;
     private const uint KwInvertedShadowCubePlanes = 1u << 5;
+    private const uint FlagDrawShadowRenderer = 1u << 6;
+    private const uint FlagShadowRendererInverted = 1u << 7;
+    private const int PassShift = 8;
 
     private struct Frustum6
     {
@@ -95,12 +98,44 @@ internal static class AreaLightBatchOpt
         public float Ex, Ey, Ez;
     }
 
+    private struct LightRenderSnapshot
+    {
+        public int InstanceId;
+        public uint FlagsAndPass;
+        public float Intensity;
+        public Color Color;
+        public float SpecularScale;
+        public float Hardness;
+        public float AtanFov;
+        public Vector3 LightPos;
+        public Vector3 LightDir;
+        public Matrix4x4 M0;
+        public Matrix4x4 M1;
+        public Matrix4x4 M2;
+        public Matrix4x4 M3;
+        public Mesh? Cube;
+        public Material? ProxyMaterial;
+        public float ShadowFeather;
+        public float InvertedShadowFeather;
+        public Vector4[]? ShadowCubePlanesRef;
+        public Vector4[]? InvertedShadowCubePlanesRef;
+        public ulong ShadowPlanesHash;
+        public ulong InvertedShadowPlanesHash;
+        public MeshRenderer? ShadowRendererToDraw;
+        public Material? ShadowRendererMaterial;
+    }
+
     private sealed class CameraBatchState
     {
         public readonly WeakReference<Camera> CameraRef;
         public CommandBuffer? Buffer;
         public bool Attached;
         public bool DepthModeSet;
+        public bool HasCachedRecord;
+        public bool CachedIsOptic;
+        public bool CachedIsGamma;
+        public int CachedCount;
+        public LightRenderSnapshot[] CachedSnapshots = Array.Empty<LightRenderSnapshot>();
 
         public CameraBatchState(Camera cam)
         {
@@ -108,8 +143,27 @@ internal static class AreaLightBatchOpt
             Buffer = new CommandBuffer { name = "AreaLights (Batched)" };
         }
 
+        public void InvalidateCache()
+        {
+            HasCachedRecord = false;
+            if (CachedCount > 0 && CachedSnapshots.Length > 0)
+            {
+                Array.Clear(CachedSnapshots, 0, Math.Min(CachedCount, CachedSnapshots.Length));
+            }
+            CachedCount = 0;
+        }
+
+        public void EnsureSnapshotCapacity(int count)
+        {
+            if (CachedSnapshots.Length < count)
+            {
+                Array.Resize(ref CachedSnapshots, Math.Max(16, Math.Max(count, CachedSnapshots.Length * 2)));
+            }
+        }
+
         public void Dispose(bool removeFromCamera)
         {
+            InvalidateCache();
             CommandBuffer? buf = Buffer;
             Buffer = null;
             if (buf != null)
@@ -131,6 +185,8 @@ internal static class AreaLightBatchOpt
     internal static long LightsDrawn;
     internal static long LightsCulled;
     internal static long CameraBatchesRun;
+    internal static long BatchesCacheHit;
+    internal static long BatchesRebuilt;
 
     private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
     private static readonly Plane[] ScratchPlanes = new Plane[6];
@@ -139,6 +195,7 @@ internal static class AreaLightBatchOpt
     private static readonly List<int> DeadCameraIds = new(4);
 
     private static LightEntry[] _entries = Array.Empty<LightEntry>();
+    private static int[] _visibleIndices = Array.Empty<int>();
     private static int _entryCount;
 
     private static ManualLogSource? _log;
@@ -287,6 +344,7 @@ internal static class AreaLightBatchOpt
         if (_entryCount > 0 && _entries.Length > 0)
             Array.Clear(_entries, 0, Math.Min(_entryCount, _entries.Length));
         _entryCount = 0;
+        _visibleIndices = Array.Empty<int>();
         IndexById.Clear();
 
         _initialized = false;
@@ -429,6 +487,18 @@ internal static class AreaLightBatchOpt
         if (IndexById.TryGetValue(id, out int idx))
         {
             RemoveEntryAt(idx);
+            InvalidateAllCameraCaches();
+        }
+    }
+
+    private static void InvalidateAllCameraCaches()
+    {
+        if (CameraBatches.Count == 0)
+            return;
+
+        foreach (KeyValuePair<int, CameraBatchState> pair in CameraBatches)
+        {
+            pair.Value.InvalidateCache();
         }
     }
 
@@ -563,13 +633,22 @@ internal static class AreaLightBatchOpt
             Frustum6 frustum = Frustum6.FromPlanes(ScratchPlanes);
             bool isGamma = QualitySettings.activeColorSpace == ColorSpace.Gamma;
 
-            CameraBatchState? batch = null;
-            CommandBuffer? buf = null;
+            if (_visibleIndices.Length < count)
+            {
+                Array.Resize(ref _visibleIndices, Math.Max(32, Math.Max(count, _visibleIndices.Length * 2)));
+            }
+
+            CameraBatchState? batch = TryGetCameraBatch(cam, camId);
+            bool cacheMatches = batch != null
+                && batch.HasCachedRecord
+                && batch.Attached
+                && batch.CachedIsOptic == isOptic
+                && batch.CachedIsGamma == isGamma;
+
             int visibleCount = 0;
             int culledCount = 0;
-            uint activeKwMask = 0;
-            bool hasKwState = false;
 
+            // Pass 1: pure-managed visibility culling + exact steady-state cache comparison (zero CB icalls).
             for (int i = 0; i < count; i++)
             {
                 ref LightEntry entry = ref _entries[i];
@@ -618,108 +697,180 @@ internal static class AreaLightBatchOpt
                     continue;
                 }
 
-                if (buf == null)
-                {
-                    batch = GetOrCreateCameraBatch(cam, camId);
-                    buf = batch.Buffer!;
-                    buf.Clear();
-                    buf.DisableShaderKeyword("SCENEVIEWCAMERA");
-                    if (isOptic)
-                        buf.EnableShaderKeyword("OPTICCAMERA");
-                    else
-                        buf.DisableShaderKeyword("OPTICCAMERA");
-                }
-
-                uint desiredMask = 0;
-                if (area.m_Negative) desiredMask |= KwNegative;
-                if (area.m_Ambient) desiredMask |= KwAmbient;
-                if (area.m_Spot) desiredMask |= KwSpotlight;
-                if (area.m_Specular && !area.m_Negative && !area.m_Ambient) desiredMask |= KwSpecular;
-                if (area.bool_1) desiredMask |= KwShadowCubePlanes;
-                if (area.bool_2) desiredMask |= KwInvertedShadowCubePlanes;
-
-                if (!hasKwState)
-                {
-                    EmitAllLightKeywords(buf, desiredMask);
-                    activeKwMask = desiredMask;
-                    hasKwState = true;
-                }
-                else if (desiredMask != activeKwMask)
-                {
-                    EmitChangedLightKeywords(buf, desiredMask, desiredMask ^ activeKwMask);
-                    activeKwMask = desiredMask;
-                }
-
-                buf.SetGlobalVector(_idLightPos, area.vector3_3);
-                buf.SetGlobalVector(_idLightDir, area.vector3_4);
-                Color scaledColor = isGamma
-                    ? color * intensity
-                    : new Color(
-                        Mathf.GammaToLinearSpace(color.r * intensity),
-                        Mathf.GammaToLinearSpace(color.g * intensity),
-                        Mathf.GammaToLinearSpace(color.b * intensity),
-                        1f);
-                buf.SetGlobalVector(_idLightColor, scaledColor);
-                buf.SetGlobalFloat(_idSpecularScale, area.m_SpecularScale);
-                buf.SetGlobalFloat(_idHardness, area.m_Hardness);
-                buf.SetGlobalFloat(_idAtanFov, area._atanFov);
-
                 if (!ReferenceEquals(entry.LastLutMaterial, proxyMat))
                 {
                     area.SetUpLUTs();
                     entry.LastLutMaterial = proxyMat;
                 }
 
-                buf.SetGlobalFloat(_idLightAsQuad, 0f);
-                buf.SetGlobalMatrix(_idLightVerts, area.matrix4x4_0);
-                buf.SetGlobalMatrix(_idShadowProjectionMatrix, area.matrix4x4_3);
-                buf.SetGlobalMatrix(_idClipCube, area.matrix4x4_2);
+                _visibleIndices[visibleCount] = i;
 
-                if (area.m_Shadows)
+                if (cacheMatches)
                 {
-                    area.SetUpShadowmapForSampling(buf);
+                    if (visibleCount >= batch!.CachedCount
+                        || area.m_Shadows
+                        || area.IsShadowCubeAnimated
+                        || !SnapshotMatches(in batch.CachedSnapshots[visibleCount], entry.InstanceId, area, intensity, color, cube!, proxyMat!))
+                    {
+                        cacheMatches = false;
+                    }
                 }
 
-                if (area.IsShadowCubeAnimated)
-                {
-                    area.FillShadowCubePlanes(area.ShadowCube, area._shadowCubePlanes, ref area._lastShadowCubeBounds);
-                }
-
-                if (area.bool_1)
-                {
-                    buf.SetGlobalFloat(_idShadowPlaneFeather, area.ShadowFeather);
-                    buf.SetGlobalVectorArray(_idShadowPlanes, area._shadowCubePlanes);
-                }
-
-                if (area.bool_2)
-                {
-                    buf.SetGlobalFloat(_idInvertedShadowPlaneFeather, area.InvertedShadowFeather);
-                    buf.SetGlobalVectorArray(_idInvertedShadowPlanes, area._invertedShadowCubePlanes);
-                }
-
-                if (area.bool_3)
-                {
-                    buf.DrawRenderer(area.ShadowRendererToDraw, area.ShadowRendererMaterial);
-                }
-                else
-                {
-                    buf.DrawMesh(cube, area.matrix4x4_1, proxyMat, 0, 0);
-                }
-
-                int pass = area.int_1;
-                if (area.bool_3)
-                {
-                    pass += 2;
-                    if (area.IsShadowRendererInverted)
-                        pass += 2;
-                }
-
-                buf.DrawMesh(cube, area.matrix4x4_1, proxyMat, 0, pass);
                 visibleCount++;
             }
 
-            if (visibleCount > 0 && batch != null && buf != null)
+            if (visibleCount == 0)
             {
+                DetachCameraBatchIfPresent(cam, camId);
+            }
+            else if (cacheMatches && visibleCount == batch!.CachedCount)
+            {
+                // Steady state: exact ordered visible light set and every parameter match the attached CommandBuffer.
+                if (!batch.DepthModeSet)
+                {
+                    cam.depthTextureMode |= DepthTextureMode.Depth;
+                    batch.DepthModeSet = true;
+                }
+
+                BatchesCacheHit++;
+            }
+            else
+            {
+                batch ??= GetOrCreateCameraBatch(cam, camId);
+                CommandBuffer buf = batch.Buffer!;
+                buf.Clear();
+                buf.DisableShaderKeyword("SCENEVIEWCAMERA");
+                if (isOptic)
+                    buf.EnableShaderKeyword("OPTICCAMERA");
+                else
+                    buf.DisableShaderKeyword("OPTICCAMERA");
+
+                int prevCachedCount = batch.CachedCount;
+                batch.EnsureSnapshotCapacity(visibleCount);
+
+                uint activeKwMask = 0;
+                bool hasKwState = false;
+                bool anyDynamic = false;
+
+                // Pass 2: record batched CommandBuffer and capture exact snapshots when cacheable.
+                for (int v = 0; v < visibleCount; v++)
+                {
+                    ref LightEntry entry = ref _entries[_visibleIndices[v]];
+                    AreaLight area = entry.Light;
+                    float intensity = area.m_Intensity;
+                    Color color = area.m_Color;
+                    Mesh cube = area.m_Cube!;
+                    Material proxyMat = area.m_ProxyMaterial!;
+
+                    uint flagsAndPass = BuildFlagsAndPass(area);
+                    uint desiredMask = flagsAndPass & 0x3Fu;
+                    bool drawShadowRenderer = (flagsAndPass & FlagDrawShadowRenderer) != 0;
+
+                    if (!hasKwState)
+                    {
+                        EmitAllLightKeywords(buf, desiredMask);
+                        activeKwMask = desiredMask;
+                        hasKwState = true;
+                    }
+                    else if (desiredMask != activeKwMask)
+                    {
+                        EmitChangedLightKeywords(buf, desiredMask, desiredMask ^ activeKwMask);
+                        activeKwMask = desiredMask;
+                    }
+
+                    buf.SetGlobalVector(_idLightPos, area.vector3_3);
+                    buf.SetGlobalVector(_idLightDir, area.vector3_4);
+                    Color scaledColor = isGamma
+                        ? color * intensity
+                        : new Color(
+                            Mathf.GammaToLinearSpace(color.r * intensity),
+                            Mathf.GammaToLinearSpace(color.g * intensity),
+                            Mathf.GammaToLinearSpace(color.b * intensity),
+                            1f);
+                    buf.SetGlobalVector(_idLightColor, scaledColor);
+                    buf.SetGlobalFloat(_idSpecularScale, area.m_SpecularScale);
+                    buf.SetGlobalFloat(_idHardness, area.m_Hardness);
+                    buf.SetGlobalFloat(_idAtanFov, area._atanFov);
+
+                    buf.SetGlobalFloat(_idLightAsQuad, 0f);
+                    buf.SetGlobalMatrix(_idLightVerts, area.matrix4x4_0);
+                    buf.SetGlobalMatrix(_idShadowProjectionMatrix, area.matrix4x4_3);
+                    buf.SetGlobalMatrix(_idClipCube, area.matrix4x4_2);
+
+                    if (area.m_Shadows)
+                    {
+                        anyDynamic = true;
+                        area.SetUpShadowmapForSampling(buf);
+                    }
+
+                    if (area.IsShadowCubeAnimated)
+                    {
+                        anyDynamic = true;
+                        area.FillShadowCubePlanes(area.ShadowCube, area._shadowCubePlanes, ref area._lastShadowCubeBounds);
+                    }
+
+                    if (area.bool_1)
+                    {
+                        buf.SetGlobalFloat(_idShadowPlaneFeather, area.ShadowFeather);
+                        buf.SetGlobalVectorArray(_idShadowPlanes, area._shadowCubePlanes);
+                    }
+
+                    if (area.bool_2)
+                    {
+                        buf.SetGlobalFloat(_idInvertedShadowPlaneFeather, area.InvertedShadowFeather);
+                        buf.SetGlobalVectorArray(_idInvertedShadowPlanes, area._invertedShadowCubePlanes);
+                    }
+
+                    if (drawShadowRenderer)
+                    {
+                        buf.DrawRenderer(area.ShadowRendererToDraw, area.ShadowRendererMaterial);
+                    }
+                    else
+                    {
+                        buf.DrawMesh(cube, area.matrix4x4_1, proxyMat, 0, 0);
+                    }
+
+                    int pass = area.int_1;
+                    if (drawShadowRenderer)
+                    {
+                        pass += 2;
+                        if (area.IsShadowRendererInverted)
+                            pass += 2;
+                    }
+
+                    buf.DrawMesh(cube, area.matrix4x4_1, proxyMat, 0, pass);
+
+                    if (!anyDynamic)
+                    {
+                        CaptureSnapshot(
+                            ref batch.CachedSnapshots[v],
+                            entry.InstanceId,
+                            flagsAndPass,
+                            area,
+                            intensity,
+                            color,
+                            cube,
+                            proxyMat);
+                    }
+                }
+
+                if (anyDynamic)
+                {
+                    batch.CachedCount = Math.Max(prevCachedCount, visibleCount);
+                    batch.InvalidateCache();
+                }
+                else
+                {
+                    if (prevCachedCount > visibleCount)
+                    {
+                        Array.Clear(batch.CachedSnapshots, visibleCount, prevCachedCount - visibleCount);
+                    }
+                    batch.CachedIsOptic = isOptic;
+                    batch.CachedIsGamma = isGamma;
+                    batch.CachedCount = visibleCount;
+                    batch.HasCachedRecord = true;
+                }
+
                 if (!batch.Attached)
                 {
                     cam.AddCommandBuffer(AreaLightEvent, buf);
@@ -731,10 +882,8 @@ internal static class AreaLightBatchOpt
                     cam.depthTextureMode |= DepthTextureMode.Depth;
                     batch.DepthModeSet = true;
                 }
-            }
-            else
-            {
-                DetachCameraBatchIfPresent(cam, camId);
+
+                BatchesRebuilt++;
             }
 
             LightsDrawn += visibleCount;
@@ -748,7 +897,7 @@ internal static class AreaLightBatchOpt
         }
     }
 
-    private static CameraBatchState GetOrCreateCameraBatch(Camera cam, int camId)
+    private static CameraBatchState? TryGetCameraBatch(Camera cam, int camId)
     {
         if (CameraBatches.TryGetValue(camId, out CameraBatchState? existing))
         {
@@ -758,6 +907,15 @@ internal static class AreaLightBatchOpt
             existing.Dispose(removeFromCamera: true);
             CameraBatches.Remove(camId);
         }
+
+        return null;
+    }
+
+    private static CameraBatchState GetOrCreateCameraBatch(Camera cam, int camId)
+    {
+        CameraBatchState? existing = TryGetCameraBatch(cam, camId);
+        if (existing != null)
+            return existing;
 
         var state = new CameraBatchState(cam);
         CameraBatches[camId] = state;
@@ -769,6 +927,7 @@ internal static class AreaLightBatchOpt
         if (!CameraBatches.TryGetValue(camId, out CameraBatchState? existing))
             return;
 
+        existing.InvalidateCache();
         if (existing.Attached && existing.Buffer != null)
         {
             existing.Buffer.Clear();
@@ -805,6 +964,186 @@ internal static class AreaLightBatchOpt
         return a.m00 == b.m00 && a.m01 == b.m01 && a.m02 == b.m02 && a.m03 == b.m03
             && a.m10 == b.m10 && a.m11 == b.m11 && a.m12 == b.m12 && a.m13 == b.m13
             && a.m20 == b.m20 && a.m21 == b.m21 && a.m22 == b.m22 && a.m23 == b.m23;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool MatrixEqualsFull(in Matrix4x4 a, in Matrix4x4 b)
+    {
+        return a.m00 == b.m00 && a.m01 == b.m01 && a.m02 == b.m02 && a.m03 == b.m03
+            && a.m10 == b.m10 && a.m11 == b.m11 && a.m12 == b.m12 && a.m13 == b.m13
+            && a.m20 == b.m20 && a.m21 == b.m21 && a.m22 == b.m22 && a.m23 == b.m23
+            && a.m30 == b.m30 && a.m31 == b.m31 && a.m32 == b.m32 && a.m33 == b.m33;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint BuildFlagsAndPass(AreaLight area)
+    {
+        uint flags = 0;
+        if (area.m_Negative) flags |= KwNegative;
+        if (area.m_Ambient) flags |= KwAmbient;
+        if (area.m_Spot) flags |= KwSpotlight;
+        if (area.m_Specular && !area.m_Negative && !area.m_Ambient) flags |= KwSpecular;
+        if (area.bool_1) flags |= KwShadowCubePlanes;
+        if (area.bool_2) flags |= KwInvertedShadowCubePlanes;
+        if (area.bool_3 && IsUnityAlive(area.ShadowRendererToDraw) && IsUnityAlive(area.ShadowRendererMaterial))
+            flags |= FlagDrawShadowRenderer;
+        if (area.IsShadowRendererInverted) flags |= FlagShadowRendererInverted;
+        flags |= (uint)(area.int_1 & 0xFF) << PassShift;
+        return flags;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong HashVector4Array(Vector4[]? arr)
+    {
+        if (arr == null)
+            return 0UL;
+
+        ulong h = 14695981039346656037UL ^ (ulong)arr.Length;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            Vector4 v = arr[i];
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(v.x)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(v.y)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(v.z)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(v.w)) * 1099511628211UL;
+        }
+        return h;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SnapshotMatches(
+        in LightRenderSnapshot snap,
+        int instanceId,
+        AreaLight area,
+        float intensity,
+        Color color,
+        Mesh cube,
+        Material proxyMat)
+    {
+        uint flagsAndPass = BuildFlagsAndPass(area);
+        if (snap.InstanceId != instanceId
+            || snap.FlagsAndPass != flagsAndPass
+            || snap.Intensity != intensity
+            || snap.Color.r != color.r || snap.Color.g != color.g || snap.Color.b != color.b || snap.Color.a != color.a
+            || snap.SpecularScale != area.m_SpecularScale
+            || snap.Hardness != area.m_Hardness
+            || snap.AtanFov != area._atanFov
+            || !ReferenceEquals(snap.Cube, cube)
+            || !ReferenceEquals(snap.ProxyMaterial, proxyMat))
+        {
+            return false;
+        }
+
+        Vector3 pos = area.vector3_3;
+        Vector3 dir = area.vector3_4;
+        if (snap.LightPos.x != pos.x || snap.LightPos.y != pos.y || snap.LightPos.z != pos.z
+            || snap.LightDir.x != dir.x || snap.LightDir.y != dir.y || snap.LightDir.z != dir.z)
+        {
+            return false;
+        }
+
+        if (!MatrixEqualsFull(in snap.M0, in area.matrix4x4_0)
+            || !MatrixEqualsFull(in snap.M1, in area.matrix4x4_1)
+            || !MatrixEqualsFull(in snap.M2, in area.matrix4x4_2)
+            || !MatrixEqualsFull(in snap.M3, in area.matrix4x4_3))
+        {
+            return false;
+        }
+
+        if (area.bool_1)
+        {
+            if (snap.ShadowFeather != area.ShadowFeather
+                || !ReferenceEquals(snap.ShadowCubePlanesRef, area._shadowCubePlanes)
+                || snap.ShadowPlanesHash != HashVector4Array(area._shadowCubePlanes))
+            {
+                return false;
+            }
+        }
+
+        if (area.bool_2)
+        {
+            if (snap.InvertedShadowFeather != area.InvertedShadowFeather
+                || !ReferenceEquals(snap.InvertedShadowCubePlanesRef, area._invertedShadowCubePlanes)
+                || snap.InvertedShadowPlanesHash != HashVector4Array(area._invertedShadowCubePlanes))
+            {
+                return false;
+            }
+        }
+
+        if ((flagsAndPass & FlagDrawShadowRenderer) != 0)
+        {
+            if (!ReferenceEquals(snap.ShadowRendererToDraw, area.ShadowRendererToDraw)
+                || !ReferenceEquals(snap.ShadowRendererMaterial, area.ShadowRendererMaterial))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void CaptureSnapshot(
+        ref LightRenderSnapshot snap,
+        int instanceId,
+        uint flagsAndPass,
+        AreaLight area,
+        float intensity,
+        Color color,
+        Mesh cube,
+        Material proxyMat)
+    {
+        snap.InstanceId = instanceId;
+        snap.FlagsAndPass = flagsAndPass;
+        snap.Intensity = intensity;
+        snap.Color = color;
+        snap.SpecularScale = area.m_SpecularScale;
+        snap.Hardness = area.m_Hardness;
+        snap.AtanFov = area._atanFov;
+        snap.LightPos = area.vector3_3;
+        snap.LightDir = area.vector3_4;
+        snap.M0 = area.matrix4x4_0;
+        snap.M1 = area.matrix4x4_1;
+        snap.M2 = area.matrix4x4_2;
+        snap.M3 = area.matrix4x4_3;
+        snap.Cube = cube;
+        snap.ProxyMaterial = proxyMat;
+
+        if (area.bool_1)
+        {
+            snap.ShadowFeather = area.ShadowFeather;
+            snap.ShadowCubePlanesRef = area._shadowCubePlanes;
+            snap.ShadowPlanesHash = HashVector4Array(area._shadowCubePlanes);
+        }
+        else
+        {
+            snap.ShadowFeather = 0f;
+            snap.ShadowCubePlanesRef = null;
+            snap.ShadowPlanesHash = 0UL;
+        }
+
+        if (area.bool_2)
+        {
+            snap.InvertedShadowFeather = area.InvertedShadowFeather;
+            snap.InvertedShadowCubePlanesRef = area._invertedShadowCubePlanes;
+            snap.InvertedShadowPlanesHash = HashVector4Array(area._invertedShadowCubePlanes);
+        }
+        else
+        {
+            snap.InvertedShadowFeather = 0f;
+            snap.InvertedShadowCubePlanesRef = null;
+            snap.InvertedShadowPlanesHash = 0UL;
+        }
+
+        if ((flagsAndPass & FlagDrawShadowRenderer) != 0)
+        {
+            snap.ShadowRendererToDraw = area.ShadowRendererToDraw;
+            snap.ShadowRendererMaterial = area.ShadowRendererMaterial;
+        }
+        else
+        {
+            snap.ShadowRendererToDraw = null;
+            snap.ShadowRendererMaterial = null;
+        }
     }
 
     private static void RefreshWorldBounds(ref LightEntry entry, Mesh cube, in Matrix4x4 m)

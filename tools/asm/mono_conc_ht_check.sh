@@ -535,11 +535,11 @@ int main(void) {
     if (clob || r != (void *)0x7001ULL || g_l2_lookup_calls != 7) { fprintf(stderr, "FAIL L2 m1 corrupted\n"); return 1; }
 
     /* 4g2. Direct-mapped collision eviction: two distinct FakeMethods hashing to same 11-bit slot */
-    FakeMethod *pool = (FakeMethod *)calloc(4096, sizeof(FakeMethod));
+    FakeMethod *pool = (FakeMethod *)calloc(16384, sizeof(FakeMethod));
     if (!pool) return 1;
     uint32_t m1_slot = ((((uint32_t)(uintptr_t)&m1 >> 4) * 0x9E3779B1u) >> 21);
     FakeMethod *m_collide = NULL;
-    for (int i = 0; i < 4096; i++) {
+    for (int i = 0; i < 16384; i++) {
         uint32_t s = ((((uint32_t)(uintptr_t)&pool[i] >> 4) * 0x9E3779B1u) >> 21);
         if (s == m1_slot && &pool[i] != &m1) { m_collide = &pool[i]; break; }
     }
