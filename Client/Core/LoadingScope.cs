@@ -19,10 +19,19 @@ internal static class LoadingScope
     /// <summary>An attempt that never reaches a terminal event is closed after this many seconds.</summary>
     internal const double TimeoutSeconds = 600.0;
 
+    /// <summary>
+    /// Extended timeout when FIKA is installed so long ready-lobby waits (WaitForHostToStart /
+    /// WaitForOtherPlayersToLoad) do not prematurely close the loading scope before loot and bot spawning begin.
+    /// </summary>
+    internal const double FikaTimeoutSeconds = 3600.0;
+
+    private static readonly long DefaultTimeoutTicks = (long)(TimeoutSeconds * Stopwatch.Frequency);
+    private static readonly long FikaTimeoutTicks = (long)(FikaTimeoutSeconds * Stopwatch.Frequency);
+
     private static readonly LoadingScopeCore Core = new(
         () => RuntimeGate.IsMainThread,
         Stopwatch.GetTimestamp,
-        (long)(TimeoutSeconds * Stopwatch.Frequency));
+        () => RuntimeGate.IsFikaInstalled ? FikaTimeoutTicks : DefaultTimeoutTicks);
 
     /// <summary>An attempt is open. Safe from any thread.</summary>
     public static bool IsLoading => Core.IsLoading;

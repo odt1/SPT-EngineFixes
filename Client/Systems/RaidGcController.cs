@@ -62,8 +62,8 @@ internal static class RaidGcController
         _initialized = true;
         _log = log;
         _lastGcCount = GC.CollectionCount(0);
-
-        TryWrapInventoryGc();
+        // Defer wrapping SPT.Custom.MemoryCollectionPatch until PauseRaidGc + CoordinateInventoryGc
+        // are actually enabled (Apply / OnRaidStart), so PauseRaidGc=false leaves SPT's patch untouched.
     }
 
     public static void OnRaidStart()
@@ -71,9 +71,13 @@ internal static class RaidGcController
         if (!_initialized || RuntimeGate.IsHeadless)
             return;
 
-        // Retry once on raid start in case SPT.Custom initialized after EngineFixes.
-        if (!InventoryTargetResolved)
+        if (!InventoryTargetResolved
+            && InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid > 0
+            && HasSufficientRam()
+            && WantsInventoryGcWrap())
+        {
             TryWrapInventoryGc();
+        }
 
         long heapBytes = GetManagedHeapBytes();
         _raidBaselineBytes = heapBytes;
@@ -245,6 +249,14 @@ internal static class RaidGcController
         if (IsPauseToggleUserRequested() && !sufficientRam)
             NotifyInsufficientRamIfNeeded();
 
+        if (!InventoryTargetResolved
+            && InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid > 0
+            && sufficientRam
+            && WantsInventoryGcWrap())
+        {
+            TryWrapInventoryGc();
+        }
+
         bool wantPaused = RuntimeGate.InRaid
             && !RuntimeGate.InHideout
             && RuntimeGate.IsRaidToggleOn(Settings.PauseRaidGc)
@@ -339,6 +351,15 @@ internal static class RaidGcController
             && Settings.PauseRaidGc.Value
             && !RuntimeGate.IsFailed(Settings.PauseRaidGc)
             && !RuntimeGate.IsUnavailable(Settings.PauseRaidGc);
+    }
+
+    private static bool WantsInventoryGcWrap()
+    {
+        return IsPauseToggleUserRequested()
+            && Settings.CoordinateInventoryGc != null
+            && Settings.CoordinateInventoryGc.Value
+            && !RuntimeGate.IsFailed(Settings.CoordinateInventoryGc)
+            && !RuntimeGate.IsUnavailable(Settings.CoordinateInventoryGc);
     }
 
     private static bool HasSufficientRam()

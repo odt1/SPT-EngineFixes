@@ -8,6 +8,8 @@ using EFT;
 using EFT.Airdrop;
 using EFT.CameraControl;
 using EFT.Hideout;
+using EFT.InventoryLogic;
+using EFT.SynchronizableObjects;
 using EFT.UI;
 using EngineFixes.Config;
 using EngineFixes.Core;
@@ -46,6 +48,10 @@ internal static class RaidFixes
     // Landed airdrop rigidbody tracking (strictly int Transform instance IDs; zero ServerAirDrop refs)
     private static readonly HashSet<int> LandedAirdropIds = new();
 
+    // Truly dead player tracking (strictly int Player instance IDs populated on Player.OnDead;
+    // keeps FIKA Revive downed players, whose IsAlive is false without OnDead, completely untouched)
+    private static readonly HashSet<int> DeadPlayerIds = new();
+
     // Idle screen-effect tracking (only components explicitly disabled by EngineFixes are re-enabled)
     private static readonly Dictionary<int, WeakReference<MonoBehaviour>> DisabledScreenEffects = new();
     private static readonly List<WeakReference<DistortCameraFX>> DisabledDistortFx = new();
@@ -83,7 +89,7 @@ internal static class RaidFixes
             _preCullSubscribed = true;
         }
 
-        InstallAmbientAndLeakPatches(harmony, includeAmbientLight: !isHeadless);
+        InstallAmbientAndLeakPatches(harmony, includeVisualGuards: !isHeadless);
         if (!isHeadless)
         {
             InstallMenuVideoPatches(harmony);
@@ -107,6 +113,7 @@ internal static class RaidFixes
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
         LandedAirdropIds.Clear();
+        DeadPlayerIds.Clear();
         ClearEffectDiscoveryCache();
         _pendingMenuVideoPauseRetries = 0;
 
@@ -133,6 +140,7 @@ internal static class RaidFixes
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
         LandedAirdropIds.Clear();
+        DeadPlayerIds.Clear();
         _pendingMenuVideoPauseRetries = 0;
     }
 
@@ -230,6 +238,7 @@ internal static class RaidFixes
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
         LandedAirdropIds.Clear();
+        DeadPlayerIds.Clear();
         _pendingMenuVideoPauseRetries = 0;
 
         _log = null;
@@ -429,19 +438,34 @@ internal static class RaidFixes
     }
 
     // =========================================================================
-    // 2. Off-Camera AmbientLight Skip & Spawn / Airdrop Leak Fixes
+    // 2. Off-Camera AmbientLight Skip, Raid Leak, Sync Union, Dead-Bot & Hideout NRE Fixes
     // =========================================================================
 
-    private static void InstallAmbientAndLeakPatches(Harmony harmony, bool includeAmbientLight)
+    private static void InstallAmbientAndLeakPatches(Harmony harmony, bool includeVisualGuards)
     {
         try
         {
-            if (includeAmbientLight)
+            if (includeVisualGuards)
             {
                 PatchPrefix(
                     harmony,
                     AccessTools.Method(typeof(AmbientLight), nameof(AmbientLight.method_1), Type.EmptyTypes),
                     nameof(AmbientLightMethod1Prefix));
+
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(typeof(StaticDeferredDecalRenderer), nameof(StaticDeferredDecalRenderer.RegisterDecal), new[] { typeof(StaticDeferredDecal), typeof(bool) }),
+                    nameof(StaticDeferredDecalNullGuardPrefix));
+
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(typeof(StaticDeferredDecalRenderer), nameof(StaticDeferredDecalRenderer.UnregisterDecal), new[] { typeof(StaticDeferredDecal), typeof(bool) }),
+                    nameof(StaticDeferredDecalNullGuardPrefix));
+
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(typeof(CameraManager), nameof(CameraManager.method_10), Type.EmptyTypes),
+                    nameof(CameraManagerMethod10Prefix));
             }
 
             PatchPostfix(
@@ -471,6 +495,62 @@ internal static class RaidFixes
                 harmony,
                 AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.ReturnToPool), Type.EmptyTypes),
                 nameof(ServerAirDropReturnToPoolPostfix));
+
+            // Clear explicit-layout SynchronizableObjectPacket union scratch structs immediately after each
+            // offline sync pass and sanitize static/active sync objects before Dispose clears their lists.
+            PatchFinalizer(
+                harmony,
+                AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.UpdateOfflineClientLogic), new[] { typeof(ClientAirDrop) }),
+                nameof(ServerAirDropUpdateOfflineFinalizer),
+                Priority.Last);
+
+            PatchFinalizer(
+                harmony,
+                AccessTools.Method(typeof(ServerPlane), nameof(ServerPlane.UpdateOfflineClientLogic), new[] { typeof(ClientAirPlane) }),
+                nameof(ServerPlaneUpdateOfflineFinalizer),
+                Priority.Last);
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(SynchronizableObjectLogicProcessor), nameof(SynchronizableObjectLogicProcessor.Dispose), Type.EmptyTypes),
+                nameof(SynchronizableObjectLogicProcessorDisposePrefix),
+                Priority.First);
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(GameWorld), nameof(GameWorld.Dispose), Type.EmptyTypes),
+                nameof(GameWorldDisposeSyncObjectsPrefix),
+                Priority.First);
+
+            // Prevent delayed post-death hands transitions (e.g. MedsController.DropWithDelay 600 ms race)
+            // from tearing dropped weapons off corpses, spawning floating weapons, or throwing post-Dispose bot NREs.
+            // Player.OnDead prefix records truly dead players so FIKA Revive downed players (IsAlive == false
+            // without OnDead) still transition to EmptyHandsController cleanly and revive without soft-locking.
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(Player), nameof(Player.OnDead), new[] { typeof(EDamageType) }),
+                nameof(PlayerOnDeadPrefix),
+                Priority.First);
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(Player), nameof(Player.DropCurrentController), new[] { typeof(Action), typeof(bool), typeof(Item) }),
+                nameof(PlayerDropCurrentControllerPrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(Player.MedsController.MedsInHandsOperation), nameof(Player.MedsController.MedsInHandsOperation.HideWeapon), new[] { typeof(Action) }),
+                nameof(MedsInHandsOperationHideWeaponPrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(Player), nameof(Player.SetSlotItem), new[] { typeof(EquipmentSlot), typeof(Callback<IHandsController>) }),
+                nameof(PlayerSetSlotItemPrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(BotWeaponManager), nameof(BotWeaponManager.UpdateHandsController), new[] { typeof(IHandsController), typeof(bool).MakeByRefType() }),
+                nameof(BotWeaponManagerUpdateHandsControllerPrefix));
         }
         catch (Exception ex)
         {
@@ -649,14 +729,18 @@ internal static class RaidFixes
     {
         try
         {
-            if (__instance._syncObject == null)
+            bool featureOn = RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks);
+            if (featureOn && __instance != null)
+                __instance._offlineSyncPacket = default;
+
+            if (__instance == null || __instance._syncObject == null)
                 return;
 
             Transform? tr = __instance.SyncObjectTransform;
             if (tr != null)
                 LandedAirdropIds.Remove(tr.GetInstanceID());
 
-            if (!RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+            if (!featureOn)
                 return;
 
             Rigidbody? rb = __instance.SyncObjectRigidbody;
@@ -666,6 +750,439 @@ internal static class RaidFixes
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(ServerAirDropReturnToPoolPostfix));
+        }
+    }
+
+    /// <summary>
+    /// Zeroes <c>ServerAirDrop._offlineSyncPacket</c> immediately after <c>UpdateOfflineClientLogic</c> hands the
+    /// scratch struct by ref to <c>ClientAirDrop.UpdateSyncObjectData</c>, so the explicit-layout union never leaves
+    /// an integer (<c>EAirdropType</c>) aliased over <c>TripwireDataPacket.GrenadeTemplateId</c> (<c>string</c>)
+    /// on the Mono heap where <c>mono_unity_liveness_calculation_from_statics</c> can dereference it.
+    /// </summary>
+    private static Exception? ServerAirDropUpdateOfflineFinalizer(ServerAirDrop __instance, Exception? __exception)
+    {
+        if (__instance != null
+            && RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            __instance._offlineSyncPacket = default;
+        }
+
+        return __exception;
+    }
+
+    /// <summary>
+    /// Symmetric explicit-layout union sanitization for <c>ServerPlane._offlineSyncPacket</c>, clearing the
+    /// scratch struct immediately after <c>UpdateOfflineClientLogic</c> hands it by ref to <c>ClientAirPlane</c>.
+    /// </summary>
+    private static Exception? ServerPlaneUpdateOfflineFinalizer(ServerPlane __instance, Exception? __exception)
+    {
+        if (__instance != null
+            && RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            __instance._offlineSyncPacket = default;
+        }
+
+        return __exception;
+    }
+
+    /// <summary>
+    /// Runs before <c>SynchronizableObjectLogicProcessor.Dispose()</c> clears <c>_activeSynchronizableObjects</c>
+    /// and <c>_staticSynchronizableObjects</c> (including when invoked by SPT's <c>FixAirdropCrashPatch</c>),
+    /// sanitizing static crates and planes that SPT's active-only loop misses.
+    /// </summary>
+    private static void SynchronizableObjectLogicProcessorDisposePrefix(SynchronizableObjectLogicProcessor __instance)
+    {
+        if (__instance == null
+            || RuntimeGate.InHideout
+            || !RuntimeGate.IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return;
+        }
+
+        try
+        {
+            SanitizeSynchronizableProcessor(__instance);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(SynchronizableObjectLogicProcessorDisposePrefix));
+        }
+    }
+
+    /// <summary>
+    /// Vanilla <c>GameWorld.Dispose()</c> never calls <c>SynchronizableObjectLogicProcessor.Dispose()</c>.
+    /// Disposing both processor references here (while keeping the processor object non-null so
+    /// <c>FikaClientGameWorld.Dispose()</c> sees an empty sequence instead of NRE) returns static/active sync
+    /// objects before <c>UnloadTemporaryPools</c> and prevents stale static <c>GameWorld</c> retainers from
+    /// rooting leftover raid synchronizable objects across <c>UnloadUnusedAssets</c>.
+    /// </summary>
+    private static void GameWorldDisposeSyncObjectsPrefix(GameWorld __instance)
+    {
+        if (__instance == null
+            || __instance is HideoutGameWorld
+            || __instance is NarrateGameWorld
+            || !RuntimeGate.IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return;
+        }
+
+        try
+        {
+            SynchronizableObjectLogicProcessor? primary = __instance.SynchronizableObjectLogicProcessor;
+            SynchronizableObjectLogicProcessor? client = (__instance as ClientGameWorld)?.ClientSynchronizableObjectLogicProcessor;
+
+            DisposeSynchronizableProcessor(primary);
+            if (client != null && !ReferenceEquals(client, primary))
+                DisposeSynchronizableProcessor(client);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(GameWorldDisposeSyncObjectsPrefix));
+        }
+    }
+
+    private static void DisposeSynchronizableProcessor(SynchronizableObjectLogicProcessor? processor)
+    {
+        if (processor == null)
+            return;
+
+        if (processor is ClientSynchronizableObjectLogicProcessor clientProc && clientProc.ServerAirdropManager != null)
+        {
+            try
+            {
+                clientProc.ServerAirdropManager.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _log?.LogWarning($"[RaidFixes] ServerAirdropManager.Dispose error during teardown: {ex.Message}");
+            }
+            clientProc.ServerAirdropManager = null;
+        }
+
+        // SynchronizableObjectLogicProcessorDisposePrefix runs SanitizeSynchronizableProcessor once
+        // right before Dispose() clears _activeSynchronizableObjects and _staticSynchronizableObjects.
+        try
+        {
+            processor.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[RaidFixes] SynchronizableObjectLogicProcessor.Dispose error during teardown: {ex.Message}");
+        }
+    }
+
+    private static void SanitizeSynchronizableProcessor(SynchronizableObjectLogicProcessor processor)
+    {
+        SanitizeSynchronizableList(processor, processor._activeSynchronizableObjects);
+        SanitizeSynchronizableList(processor, processor._staticSynchronizableObjects);
+    }
+
+    private static void SanitizeSynchronizableList(
+        SynchronizableObjectLogicProcessor processor,
+        List<SynchronizableObject>? list)
+    {
+        if (list == null || list.Count == 0)
+            return;
+
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            SynchronizableObject? syncObj = list[i];
+            if (ReferenceEquals(syncObj, null))
+                continue;
+
+            // Pure-managed cleanup runs even if the native Unity GameObject was already destroyed (fake-null),
+            // so managed wrappers rooted in third-party static caches cannot expose dirty union structs.
+            try
+            {
+                syncObj.OnUpdateRequired -= processor.UpdateRequiredHandler;
+            }
+            catch
+            {
+            }
+
+            ISynchronizableLogic? logic = syncObj.Logic;
+            if (logic is ClientAirDrop clientAirDrop && clientAirDrop.OfflineServerLogic != null)
+            {
+                clientAirDrop.OfflineServerLogic._offlineSyncPacket = default;
+            }
+            else if (logic is ClientAirPlane clientAirPlane && clientAirPlane.OfflineServerLogic != null)
+            {
+                clientAirPlane.OfflineServerLogic._offlineSyncPacket = default;
+            }
+
+            if (syncObj != null && logic != null && (syncObj.IsActive || syncObj.IsInited || syncObj.IsStatic))
+            {
+                try
+                {
+                    if (logic is ClientAirDrop inactiveFlareDrop
+                        && (inactiveFlareDrop._airdropFlare == null || !inactiveFlareDrop._airdropFlare.activeSelf))
+                    {
+                        // Vanilla ClientAirDrop.ReturnToPool() calls _airdropFlare.GetComponentInChildren<ParticleSystem>().Stop()
+                        // (includeInactive: false), which throws NRE if the crate was taken from pool before smoke activated.
+                        if (inactiveFlareDrop.offlineMode && inactiveFlareDrop.OfflineServerLogic != null)
+                        {
+                            inactiveFlareDrop.OfflineServerLogic.ReturnToPool();
+                            inactiveFlareDrop.OfflineServerLogic._offlineSyncPacket = default;
+                        }
+                        inactiveFlareDrop.ReleaseSoundSource();
+                        syncObj.IsActive = false;
+                        syncObj.IsInited = false;
+                        syncObj.IsStatic = false;
+                        syncObj.gameObject.SetActive(false);
+                    }
+                    else
+                    {
+                        syncObj.ReturnToPool();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log?.LogWarning($"[RaidFixes] SynchronizableObject.ReturnToPool error during teardown: {ex.Message}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Records every player entering true death (<c>Player.OnDead</c>, prior to <c>FastForwardCurrentOperations</c>
+    /// and <c>CreateCorpse</c>). FIKA Revive's <c>ToggleDowned(true)</c> sets <c>IsAlive = false</c> without calling
+    /// <c>OnDead</c>, so tracking true deaths prevents soft-locking downed/revived FIKA players' hands.
+    /// </summary>
+    private static void PlayerOnDeadPrefix(Player __instance)
+    {
+        if (__instance != null)
+            DeadPlayerIds.Add(__instance.GetInstanceID());
+    }
+
+    private static bool IsPlayerTrulyDead(Player? player)
+    {
+        if (player == null)
+            return false;
+
+        if (DeadPlayerIds.Contains(player.GetInstanceID()))
+            return true;
+
+        // Fallback for corpses already dead before a mid-raid toggle or reconnect.
+        // Under FIKA, require Corpse != null so Revive downed players (IsAlive == false, Corpse == null) are never blocked.
+        return player.HealthController != null
+            && !player.HealthController.IsAlive
+            && (!RuntimeGate.IsFikaInstalled || player.Corpse != null);
+    }
+
+    /// <summary>
+    /// Guards <c>Player.DropCurrentController</c> (and wraps its completion callback) against truly dead players so
+    /// delayed hands-swap completions (such as <c>MedsController.DropWithDelay</c>'s 600 ms timer) cannot destroy
+    /// a corpse's dropped item controller or spawn a floating unparented weapon after <c>Player.OnDead</c>.
+    /// Does not intercept <c>Player.OnDead</c>, <c>Player.ReleaseHand</c> (corpse looting), <c>Player.Dispose</c>,
+    /// or FIKA Revive downed transitions.
+    /// </summary>
+    private static bool PlayerDropCurrentControllerPrefix(Player __instance, ref Action? callback, bool __runOriginal)
+    {
+        if (!__runOriginal
+            || !RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (__instance == null)
+                return true;
+
+            if (IsPlayerTrulyDead(__instance))
+                return false;
+
+            if (callback != null)
+            {
+                Action original = callback;
+                Player player = __instance;
+                callback = () =>
+                {
+                    if (player == null || IsPlayerTrulyDead(player))
+                        return;
+
+                    original();
+                };
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(PlayerDropCurrentControllerPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Belt-and-suspenders guard on <c>MedsInHandsOperation.HideWeapon</c> if <c>DropWithDelay</c> was already
+    /// in flight before the feature toggled on or invoked directly without going through <c>DropCurrentController</c>.
+    /// </summary>
+    private static bool MedsInHandsOperationHideWeaponPrefix(
+        Player.MedsController.MedsInHandsOperation __instance,
+        bool __runOriginal)
+    {
+        if (!__runOriginal
+            || !RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return true;
+        }
+
+        try
+        {
+            Player.MedsController? controller = __instance?._controller;
+            Player? player = controller?._player;
+            if (player == null || IsPlayerTrulyDead(player))
+            {
+                if (player != null && player.HealthController != null)
+                    player.HealthController.EffectRemovedEvent -= __instance!.OnEffectRemoved;
+
+                if (__instance != null)
+                {
+                    __instance._onHiddenCallback = null;
+                    __instance._onUsedCallback = null;
+                }
+
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(MedsInHandsOperationHideWeaponPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Aborts post-death <c>Player.SetSlotItem</c> calls (e.g. <c>BotFirstAid</c> or healing mods invoking
+    /// <c>TakePrevWeapon</c> after the bot died), matching vanilla's silent no-op when a slot is empty.
+    /// </summary>
+    private static bool PlayerSetSlotItemPrefix(Player __instance, bool __runOriginal)
+    {
+        if (!__runOriginal
+            || !RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (IsPlayerTrulyDead(__instance))
+                return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(PlayerSetSlotItemPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Mirrors <c>BotWeaponManager.UpdateFirearmsController</c>'s <c>_disposed</c> guard in
+    /// <c>BotWeaponManager.UpdateHandsController</c>, preventing <c>NullReferenceException</c> on <c>Melee</c>
+    /// or <c>info</c> when an in-flight <c>FirearmController.SpawnOperation</c> finishes after <c>BotOwner.OnDied</c>.
+    /// </summary>
+    private static bool BotWeaponManagerUpdateHandsControllerPrefix(
+        BotWeaponManager __instance,
+        ref bool allFine,
+        bool __runOriginal)
+    {
+        if (!__runOriginal
+            || !RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (__instance == null
+                || __instance._disposed
+                || __instance._owner == null
+                || __instance._owner.WeaponManager == null
+                || __instance._owner.WeaponManager.Melee == null
+                || __instance.info == null)
+            {
+                allFine = false;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(BotWeaponManagerUpdateHandsControllerPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Guards <c>StaticDeferredDecalRenderer.RegisterDecal</c> / <c>UnregisterDecal</c> against decals with a
+    /// null <c>DecalMaterial</c> (matching <c>AddEarlyDecals</c>'s own check), preventing Hideout customization
+    /// prefabs with missing decal materials from throwing NRE in <c>ComputeHash</c> on <c>OnDisable</c>.
+    /// </summary>
+    private static bool StaticDeferredDecalNullGuardPrefix(StaticDeferredDecal? decal, bool __runOriginal)
+    {
+        if (!__runOriginal
+            || !RuntimeGate.IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return true;
+        }
+
+        try
+        {
+            return decal != null && decal.DecalMaterial != null;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(StaticDeferredDecalNullGuardPrefix));
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Guards <c>CameraManager.method_10()</c> when <c>OpticSight.OnEnable</c> fires on a standalone pooled scope
+    /// prefab without a <c>WeaponPrefab</c> or <c>ScopePrefabCache</c> parent (e.g. Hideout AssetPool warmup).
+    /// Mounted scopes always have both parents and a <c>LensRenderer</c> and take the untouched vanilla path.
+    /// </summary>
+    private static bool CameraManagerMethod10Prefix(CameraManager __instance, bool __runOriginal)
+    {
+        if (!__runOriginal
+            || !RuntimeGate.IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (__instance == null || __instance.OpticCameraManager == null)
+                return true;
+
+            OpticSight? sight = __instance.OpticCameraManager.CurrentOpticSight;
+            if (sight == null)
+                return true;
+
+            if (sight.LensRenderer != null
+                && sight.gameObject.GetComponentInParent<WeaponPrefab>() != null
+                && sight.gameObject.GetComponentInParent<ScopePrefabCache>() != null)
+            {
+                // Vanilla method_10() guards handsRenderers != null on its count pass (L753) but forgets
+                // the null check on its copy loop (L782), which NREs in Hideout (Weapon Rack / Preset) and
+                // FIKA Spectator/FreeCam after SetPlayer(null). Also guard sightRenderers if method_11()
+                // returns early with an empty LOD0.
+                __instance.handsRenderers ??= Array.Empty<Renderer>();
+                __instance.sightRenderers ??= Array.Empty<Renderer>();
+                return true;
+            }
+
+            __instance.ReflexController?.RefreshReflexCmdBuffers();
+            if (__instance.nonLensRenderer != null)
+                Array.Clear(__instance.nonLensRenderer, 0, __instance.nonLensRenderer.Length);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(CameraManagerMethod10Prefix));
+            return true;
         }
     }
 
@@ -1337,13 +1854,13 @@ internal static class RaidFixes
         return Camera.main;
     }
 
-    private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName)
+    private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName, int priority = Priority.Normal)
     {
         if (target == null)
             throw new MissingMethodException($"Target method missing for {prefixName}.");
         MethodInfo prefix = AccessTools.Method(typeof(RaidFixes), prefixName)
             ?? throw new MissingMethodException(typeof(RaidFixes).FullName, prefixName);
-        harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+        harmony.Patch(target, prefix: new HarmonyMethod(prefix) { priority = priority });
     }
 
     private static void PatchPostfix(Harmony harmony, MethodBase? target, string postfixName)
@@ -1355,12 +1872,12 @@ internal static class RaidFixes
         harmony.Patch(target, postfix: new HarmonyMethod(postfix));
     }
 
-    private static void PatchFinalizer(Harmony harmony, MethodBase? target, string finalizerName)
+    private static void PatchFinalizer(Harmony harmony, MethodBase? target, string finalizerName, int priority = Priority.Normal)
     {
         if (target == null)
             throw new MissingMethodException($"Target method missing for {finalizerName}.");
         MethodInfo finalizer = AccessTools.Method(typeof(RaidFixes), finalizerName)
             ?? throw new MissingMethodException(typeof(RaidFixes).FullName, finalizerName);
-        harmony.Patch(target, finalizer: new HarmonyMethod(finalizer));
+        harmony.Patch(target, finalizer: new HarmonyMethod(finalizer) { priority = priority });
     }
 }

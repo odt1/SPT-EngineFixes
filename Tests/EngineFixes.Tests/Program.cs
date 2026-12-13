@@ -182,6 +182,7 @@ internal static class Program
         Run("Loading lease release writes only when there is something to restore", LoadingTests.TestLeaseReleaseWritesOnlyWhenThereIsSomethingToRestore);
         Run("Parallel preset commitments cover children of committed presets only", LoadingTests.TestParallelCommitTrackerCoversChildrenOnly);
         Run("LoadingScope attempt lifecycle, scope cap & timeout clock", LoadingTests.TestLoadingScopeLifecycleAndTimeout);
+        Run("LoadingScope dynamic FIKA timeout & EnterLoot timeout refresh", LoadingTests.TestLoadingScopeDynamicTimeoutAndLootRefresh);
         Run("LoadingScope terminal events (failed root, supersede, stale completions, metrics, EndCurrent)", LoadingTests.TestLoadingScopeTerminalEvents);
         Run("LoadingScope drains worker-queued work before opening attempts and scopes", LoadingTests.TestLoadingScopeKeepsWorkerOrder);
 #if HAS_MONOMOD
@@ -215,6 +216,7 @@ internal static class Program
         Run("JitPrewarm MethodStoreFile atomic persistence & async saver", JitPrewarmTests.TestMethodStoreFileAndAsyncSaver);
         Run("JitPrewarm TimeSlice bounds & overflow protection", JitPrewarmTests.TestTimeSliceBounds);
         Run("BepInEx config section & key character validation", TestBepInExConfigKeys);
+        Run("Debug-pass source invariants (lazy GC wrap, Headless config parity, gshared safety)", TestDebugPassSourceInvariants);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
 
@@ -2325,6 +2327,7 @@ internal static class Program
         CheckM(asmCSharp, "EFT.GameWorld", "Awake", 0);
         CheckM(asmCSharp, "EFT.GameWorld", "OnGameStarted", 0);
         CheckM(asmCSharp, "EFT.GameWorld", "Dispose", 0);
+        CheckM(asmCSharp, "EFT.AbstractGame", "get_Status", 0);
         CheckM(asmCSharp, "EFT.TarkovApplication", "OnApplicationLoaded", 0);
         CheckM(asmCSharp, "EFT.AbstractApplication", "Awake", 0);
         CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeVSync", 1);
@@ -2389,6 +2392,47 @@ internal static class Program
         CheckM(asmCSharp, "EFT.SpawnDelaysService", "Dispose", 0);
         CheckM(asmCSharp, "EFT.Airdrop.ServerAirDrop", "ManualUpdate", 1);
         CheckM(asmCSharp, "EFT.Airdrop.ServerAirDrop", "ReturnToPool", 0);
+        CheckM(asmCSharp, "EFT.Airdrop.ServerAirDrop", "UpdateOfflineClientLogic", 1);
+        CheckF(asmCSharp, "EFT.Airdrop.ServerAirDrop", "_offlineSyncPacket");
+        CheckM(asmCSharp, "EFT.Airdrop.ServerPlane", "UpdateOfflineClientLogic", 1);
+        CheckF(asmCSharp, "EFT.Airdrop.ServerPlane", "_offlineSyncPacket");
+        CheckF(asmCSharp, "EFT.Airdrop.ClientAirDrop", "OfflineServerLogic");
+        CheckF(asmCSharp, "EFT.Airdrop.ClientAirDrop", "_airdropFlare");
+        CheckF(asmCSharp, "EFT.Airdrop.ClientAirPlane", "OfflineServerLogic");
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObjectLogicProcessor", "Dispose", 0);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObjectLogicProcessor", "UpdateRequiredHandler", 1);
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObjectLogicProcessor", "_activeSynchronizableObjects");
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObjectLogicProcessor", "_staticSynchronizableObjects");
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.ClientSynchronizableObjectLogicProcessor", "ServerAirdropManager");
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObject", "ReturnToPool", 0);
+        CheckM(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObject", "get_Logic", 0);
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObject", "IsActive");
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObject", "IsInited");
+        CheckF(asmCSharp, "EFT.SynchronizableObjects.SynchronizableObject", "IsStatic");
+        CheckM(asmCSharp, "EFT.Player", "OnDead", 1);
+        CheckF(asmCSharp, "EFT.Player", "Corpse");
+        CheckM(asmCSharp, "EFT.Player", "DropCurrentController", 3, new[] { "callback", "fastDrop", "nextControllerItem" });
+        CheckM(asmCSharp, "EFT.Player", "SetSlotItem", 2);
+        CheckM(asmCSharp, "EFT.Player+MedsController+MedsInHandsOperation", "HideWeapon", 1);
+        CheckM(asmCSharp, "EFT.Player+MedsController+MedsInHandsOperation", "OnEffectRemoved", 1);
+        CheckF(asmCSharp, "EFT.Player+MedsController+MedsInHandsOperation", "_controller");
+        CheckF(asmCSharp, "EFT.Player+MedsController+MedsInHandsOperation", "_onHiddenCallback");
+        CheckF(asmCSharp, "EFT.Player+MedsController+MedsInHandsOperation", "_onUsedCallback");
+        CheckM(asmCSharp, "BotWeaponManager", "UpdateHandsController", 2, new[] { "handsController", "allFine" });
+        CheckF(asmCSharp, "BotWeaponManager", "_disposed");
+        CheckF(asmCSharp, "BotData", "_owner");
+        CheckF(asmCSharp, "BotWeaponManager", "info");
+        CheckM(asmCSharp, "BotWeaponManager", "get_Melee", 0);
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "RegisterDecal", 2, new[] { "decal", "updateInstances" });
+        CheckM(asmCSharp, "StaticDeferredDecalRenderer", "UnregisterDecal", 2, new[] { "decal", "updateInstances" });
+        CheckM(asmCSharp, "StaticDeferredDecal", "get_DecalMaterial", 0);
+        CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "method_10", 0);
+        CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "get_OpticCameraManager", 0);
+        CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "ReflexController");
+        CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "nonLensRenderer");
+        CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "handsRenderers");
+        CheckF(asmCSharp, "EFT.CameraControl.CameraManager", "sightRenderers");
+        CheckM(asmCSharp, "ScopePrefabCache", "Awake", 0);
         CheckM(asmCSharp, "DistantShadow", "SetupComputeShadowMaskCommandBuffer");
         CheckM(asmCSharp, "BloodOnScreen", "Hit", 1);
         CheckM(asmCSharp, "BloodOnScreen", "HitBleeding", 2);
@@ -2541,6 +2585,8 @@ internal static class Program
         CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "get_ParentObject", 0);
         CheckM(asmCSharp, "EFT.AssetsManager.IAssetPool", "QuickDispose", 0);
         CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "ReturnToPool", 0);
+        CheckM(asmCSharp, "WeaponPrefab", "ReturnToPool", 0);
+        CheckM(asmCSharp, "EFT.Interactive.CommonTransportee", "get_ParentTransform", 0);
         CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "ClearChildren", 3);
         CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "DisposeContainerCollectionView", 0);
         CheckM(asmCSharp, "EFT.AssetsManager.AssetPoolObject", "get_IsStub", 0);
@@ -3507,6 +3553,80 @@ internal static class Program
             throw new NullReferenceException("missing PreviewPivot");
         SampleVanillaRestoreBudget();
         return (int)budget;
+    }
+
+    private static void TestDebugPassSourceInvariants()
+    {
+        string repoRoot = FindRepoRoot();
+        string clientDir = Path.Combine(repoRoot, "Client");
+        string systemsDir = Path.Combine(clientDir, "Systems");
+
+        // 1. Backlog L41: RaidGcController.Init must defer wrapping SPT.Custom.MemoryCollectionPatch
+        //    until PauseRaidGc + CoordinateInventoryGc are actually enabled.
+        string gcSrc = File.ReadAllText(Path.Combine(systemsDir, "RaidGcController.cs"));
+        Match gcInit = Regex.Match(gcSrc, @"public static void Init\([\s\S]*?\n    \}");
+        Assert(gcInit.Success, "Could not locate RaidGcController.Init");
+        string gcInitCode = Regex.Replace(gcInit.Value, @"//[^\r\n]*", string.Empty);
+        Assert(!gcInitCode.Contains("TryWrapInventoryGc("),
+            "RaidGcController.Init must not eagerly wrap SPT.Custom.MemoryCollectionPatch");
+        Assert(gcSrc.Contains("WantsInventoryGcWrap()"),
+            "RaidGcController must lazily wrap MemoryCollectionPatch via WantsInventoryGcWrap()");
+
+        // 2. Track 1 P2 #1-#3: Plugin.MarkHeadlessSkippedConfigs covers Headless-skipped AudioLoadingBatchSize,
+        //    KeepTransformSyncAfterDeath, and all 14 dependent tuning sliders.
+        string pluginSrc = File.ReadAllText(Path.Combine(clientDir, "Plugin.cs"));
+        Match headlessMark = Regex.Match(pluginSrc, @"private static void MarkHeadlessSkippedConfigs\(\)[\s\S]*?\n    \}");
+        Assert(headlessMark.Success, "Could not locate Plugin.MarkHeadlessSkippedConfigs");
+        string[] requiredHeadlessMarks =
+        {
+            "Settings.AudioLoadingBatchSize",
+            "Settings.KeepTransformSyncAfterDeath",
+            "Settings.AutoVaultScanHz",
+            "Settings.ShellPhysicsMaxDistance",
+            "Settings.JitPrewarmBudgetMs",
+            "Settings.ShadowProxyMinSize",
+            "Settings.DistantShadowMoveMeters",
+            "Settings.DistantShadowSunDeg",
+            "Settings.MipStreamingVramBudgetPercent",
+            "Settings.MipStreamingMemoryBudgetMb",
+            "Settings.MipStreamingRenderersPerFrame",
+            "Settings.MipStreamingUploadTimeSliceMs",
+            "Settings.MipStreamingUploadBufferMb",
+            "Settings.MipStreamingMaxIoRequests",
+            "Settings.MainCameraMipBiasOffset",
+            "Settings.OpticCameraMipBiasOffset",
+            "Settings.RaidGcHeadroomGb",
+            "Settings.InventoryGcMinGrowthMb",
+            "Settings.InventoryGcCooldownSec",
+        };
+        foreach (string key in requiredHeadlessMarks)
+        {
+            Assert(headlessMark.Value.Contains(key, StringComparison.Ordinal),
+                $"MarkHeadlessSkippedConfigs missing {key}");
+        }
+
+        // 3. Track 1 P1 #1 & #3: JitPrewarmOpt guards late OnApplicationLoaded and enlarges Headless shutdown drain budget.
+        string jitSrc = File.ReadAllText(Path.Combine(systemsDir, "JitPrewarmOpt.cs"));
+        Assert(jitSrc.Contains("HeadlessQuitFlushBudgetMs", StringComparison.Ordinal),
+            "JitPrewarmOpt must define HeadlessQuitFlushBudgetMs");
+        Assert(jitSrc.Contains("LoadingScope.IsLoading || RuntimeGate.InRaid", StringComparison.Ordinal),
+            "JitPrewarmOpt.OnApplicationLoadedPostfix must guard active load/raid phase");
+
+        // 4. Mono gshared safety & FIKA Revive downed safety: never Harmony-patch generic Player.Process<,>
+        //    and gate dead-player hands guards via IsPlayerTrulyDead (Player.OnDead / Corpse), not raw !IsAlive.
+        string raidSrc = File.ReadAllText(Path.Combine(systemsDir, "RaidFixes.cs"));
+        Assert(!raidSrc.Contains("typeof(Player.Process<", StringComparison.Ordinal),
+            "RaidFixes must never Harmony-patch generic Player.Process<,> (Mono gshared hazard)");
+        Assert(raidSrc.Contains("PlayerOnDeadPrefix", StringComparison.Ordinal)
+            && raidSrc.Contains("IsPlayerTrulyDead", StringComparison.Ordinal),
+            "RaidFixes must track true death via PlayerOnDeadPrefix / IsPlayerTrulyDead so FIKA Revive downed players are not soft-locked");
+
+        // 5. Same-frame WeaponPrefab LIFO pool safety: DestroyImmediate for Joint/Rigidbody prevents handing a dying
+        //    Rigidbody to LootItem.CreateLootWithRigidbody when discarding a corpse's weapon.
+        string poolSrc = File.ReadAllText(Path.Combine(systemsDir, "AssetPoolFixes.cs"));
+        Assert(poolSrc.Contains("DestroyImmediate(joint)", StringComparison.Ordinal)
+            && poolSrc.Contains("DestroyImmediate(rb)", StringComparison.Ordinal),
+            "AssetPoolFixes.WeaponPrefabReturnToPoolPrefix must DestroyImmediate(joint) and DestroyImmediate(rb)");
     }
 
     private static void TestMipStreamingIlManipulators()

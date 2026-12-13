@@ -36,6 +36,7 @@ internal static class LoadingFixes
     private static volatile bool _hooksLive;
     private static volatile bool _bootHooksLive;
     private static Type? _spawnLootStateMachine;
+    private static Type? _headlessLoadLootStateMachine;
 
     private static BootLoadingState _boot;
     private static IntLease _priority;
@@ -66,7 +67,7 @@ internal static class LoadingFixes
         }
 
         if (Settings.DetailedPatchLogging.Value)
-            log.LogInfo($"[LoadingFixes] Initialized (scope hooks live={_hooksLive}, boot hooks live={_bootHooksLive}, bootActive={_boot.AnyActive}, loot priority hook={_spawnLootStateMachine != null}).");
+            log.LogInfo($"[LoadingFixes] Initialized (scope hooks live={_hooksLive}, boot hooks live={_bootHooksLive}, bootActive={_boot.AnyActive}, loot priority hook={_spawnLootStateMachine != null || _headlessLoadLootStateMachine != null}, headlessLoot={_headlessLoadLootStateMachine != null}).");
     }
 
     /// <summary>Main thread. Re-evaluates both effects after a settings change or kill-switch flip.</summary>
@@ -108,6 +109,8 @@ internal static class LoadingFixes
 
         _hooksLive = false;
         _bootHooksLive = false;
+        _spawnLootStateMachine = null;
+        _headlessLoadLootStateMachine = null;
         _boot.End();
         LoadingScope.Changed = null;
         LoadingScope.Shutdown();
@@ -260,6 +263,9 @@ internal static class LoadingFixes
 
         MethodInfo? loot = FindLootBundles();
         Type? spawnLootStateMachine = loot != null ? ResolveSpawnLootStateMachine() : null;
+        Type? headlessLoadLootStateMachine = loot != null && RuntimeGate.IsHeadless
+            ? ResolveHeadlessLoadLootStateMachine()
+            : null;
 
         const int first = Priority.First;
         const int last = Priority.Last;
@@ -285,9 +291,10 @@ internal static class LoadingFixes
             harmony.Patch(networkCreate, postfix: Hook(nameof(NetworkCreatePostfix), last));
             harmony.Patch(comeback, prefix: Hook(nameof(ComebackPrefix), first));
 
-            if (loot != null && spawnLootStateMachine != null)
+            if (loot != null && (spawnLootStateMachine != null || headlessLoadLootStateMachine != null))
             {
                 _spawnLootStateMachine = spawnLootStateMachine;
+                _headlessLoadLootStateMachine = headlessLoadLootStateMachine;
                 harmony.Patch(
                     loot,
                     prefix: Hook(nameof(LootPrefix), first),
@@ -296,13 +303,14 @@ internal static class LoadingFixes
             }
             else
             {
-                _log?.LogWarning("[LoadingFixes] Loot bundle priority extension disabled: ObjectsFactory.LoadBundlesAndCreatePools or BaseLocalGame.SpawnLoot not found.");
+                _log?.LogWarning("[LoadingFixes] Loot bundle priority extension disabled: ObjectsFactory.LoadBundlesAndCreatePools or SpawnLoot/LoadLoot not found.");
             }
         }
         catch (Exception ex)
         {
             // Handlers stay inert until _hooksLive is set; any hook already installed is harmless.
             _spawnLootStateMachine = null;
+            _headlessLoadLootStateMachine = null;
             MarkScopeUnavailable($"scope hooks could not be installed ({ex.Message})");
             return;
         }
@@ -516,6 +524,32 @@ internal static class LoadingFixes
         MethodInfo? spawn = AccessTools.GetDeclaredMethods(typeof(BaseLocalGame<>))
             .SingleOrDefault(m => m.Name == "SpawnLoot" && m.GetParameters().Length == 1 && m.ReturnType == typeof(Task));
         return spawn?.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
+    }
+
+    /// <summary>
+    /// The async state machine type of FIKA Headless's <c>HeadlessGame.LoadLoot</c>, which inherits
+    /// <c>AbstractGame</c> directly instead of <c>BaseLocalGame&lt;T&gt;</c>. Only its identity is read.
+    /// </summary>
+    private static Type? ResolveHeadlessLoadLootStateMachine()
+    {
+        try
+        {
+            Type? headlessGame = AccessTools.TypeByName("Fika.Headless.Classes.GameMode.HeadlessGame");
+            if (headlessGame == null)
+                return null;
+
+            MethodInfo? loadLoot = AccessTools.GetDeclaredMethods(headlessGame)
+                .SingleOrDefault(m => m.Name == "LoadLoot" && m.GetParameters().Length == 1 && m.ReturnType == typeof(Task));
+            Type? stateMachine = loadLoot?.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
+            if (stateMachine == null)
+                _log?.LogWarning("[LoadingFixes] FIKA HeadlessGame found, but HeadlessGame.LoadLoot async state machine could not be resolved; Headless loot priority extension disabled.");
+            return stateMachine;
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[LoadingFixes] Could not resolve FIKA HeadlessGame.LoadLoot state machine: {ex.Message}");
+            return null;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -735,11 +769,11 @@ internal static class LoadingFixes
 
         try
         {
-            if (IsCalledFromSpawnLoot(out int frameIndex, out int frameCount))
+            if (IsCalledFromSpawnLoot(out int frameIndex, out int frameCount, out string source))
             {
                 __state = LoadingScope.EnterLoot();
                 if (__state != null)
-                    LogLootMatch(frameIndex, frameCount);
+                    LogLootMatch(frameIndex, frameCount, source);
             }
         }
         catch (Exception ex)
@@ -762,12 +796,14 @@ internal static class LoadingFixes
     /// Tells the local game's loot bundle request apart from the other raid-category bundle loads by looking for
     /// the <c>SpawnLoot</c> state machine on the stack. Runs only a few times per raid, while a loading attempt is open.
     /// </summary>
-    private static bool IsCalledFromSpawnLoot(out int frameIndex, out int frameCount)
+    private static bool IsCalledFromSpawnLoot(out int frameIndex, out int frameCount, out string source)
     {
         frameIndex = -1;
         frameCount = 0;
+        source = string.Empty;
         Type? stateMachine = _spawnLootStateMachine;
-        if (stateMachine == null)
+        Type? headlessStateMachine = _headlessLoadLootStateMachine;
+        if (stateMachine == null && headlessStateMachine == null)
             return false;
 
         var trace = new StackTrace(1, false);
@@ -775,10 +811,22 @@ internal static class LoadingFixes
         for (int i = 0; i < frames; i++)
         {
             Type? declaring = trace.GetFrame(i)?.GetMethod()?.DeclaringType;
-            if (declaring != null && declaring.IsGenericType && declaring.GetGenericTypeDefinition() == stateMachine)
+            if (declaring == null)
+                continue;
+
+            if (stateMachine != null && declaring.IsGenericType && declaring.GetGenericTypeDefinition() == stateMachine)
             {
                 frameIndex = i;
                 frameCount = frames;
+                source = "SpawnLoot";
+                return true;
+            }
+
+            if (headlessStateMachine != null && declaring == headlessStateMachine)
+            {
+                frameIndex = i;
+                frameCount = frames;
+                source = "HeadlessGame.LoadLoot";
                 return true;
             }
         }
@@ -787,7 +835,7 @@ internal static class LoadingFixes
     }
 
     /// <summary>One line per loading attempt, so loot detection can be confirmed in game.</summary>
-    private static void LogLootMatch(int frameIndex, int frameCount)
+    private static void LogLootMatch(int frameIndex, int frameCount, string source)
     {
         LoadingAttempt? attempt = LoadingScope.Current;
         if (attempt == null || ReferenceEquals(attempt, _lootLoggedAttempt))
@@ -795,6 +843,6 @@ internal static class LoadingFixes
 
         _lootLoggedAttempt = attempt;
         if (Settings.DetailedPatchLogging.Value)
-            _log?.LogInfo($"[LoadingFixes] Loot bundle load detected from SpawnLoot (stack frame {frameIndex} of {frameCount}); loot priority scope opened.");
+            _log?.LogInfo($"[LoadingFixes] Loot bundle load detected from {source} (stack frame {frameIndex} of {frameCount}); loot priority scope opened.");
     }
 }

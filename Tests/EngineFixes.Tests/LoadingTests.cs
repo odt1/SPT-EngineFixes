@@ -614,6 +614,53 @@ internal static class LoadingTests
         Check(scope.EnterMap() == null && scope.EnterLoot() != null, "the map scope cap does not limit loot scopes");
     }
 
+    internal static void TestLoadingScopeDynamicTimeoutAndLootRefresh()
+    {
+        long now = 0;
+        long activeTimeout = 600;
+        int mainThread = Environment.CurrentManagedThreadId;
+        var scope = new LoadingScopeCore(
+            () => Environment.CurrentManagedThreadId == mainThread,
+            () => Volatile.Read(ref now),
+            () => Volatile.Read(ref activeTimeout));
+        scope.Start();
+
+        // Simulate a long FIKA lobby wait after map load finishes: extended timeout keeps scope open.
+        LoadingAttempt attempt = scope.Begin()!;
+        LoadingLease map = scope.EnterMap()!;
+        now = 50;
+        scope.Leave(map);
+
+        now = 649;
+        scope.Tick();
+        Check(scope.IsLoading && !attempt.Closed, "extended timeout keeps attempt open during long lobby wait");
+
+        // Loot loading opens at t=649 and refreshes TimeoutFrom so loot + bot spawns get a fresh window.
+        LoadingLease? loot = scope.EnterLoot();
+        Check(loot != null && scope.LootLeaseCount == 1, "loot lease opens after long lobby wait");
+
+        now = 1248;
+        scope.Tick();
+        Check(scope.IsLoading && !loot!.Closed, "EnterLoot refreshed timeout window");
+
+        // A wedged loot task still times out cleanly once the refreshed window elapses.
+        now = 1249;
+        scope.Tick();
+        Check(!scope.IsLoading && attempt.Closed && loot!.Closed && scope.LootLeaseCount == 0,
+            "wedged loot lease still times out after refreshed window");
+
+        // Dynamic timeout provider reflects shorter non-FIKA window immediately.
+        activeTimeout = 100;
+        now = 2000;
+        LoadingAttempt shortAttempt = scope.Begin()!;
+        now = 2099;
+        scope.Tick();
+        Check(scope.IsLoading, "short timeout not yet elapsed");
+        now = 2100;
+        scope.Tick();
+        Check(!scope.IsLoading && shortAttempt.Closed, "dynamic shorter timeout fires on schedule");
+    }
+
     internal static void TestLoadingScopeTerminalEvents()
     {
         var f = new ScopeFixture();

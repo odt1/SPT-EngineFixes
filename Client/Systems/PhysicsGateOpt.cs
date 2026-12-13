@@ -68,6 +68,7 @@ internal static class PhysicsGateOpt
 
     private static readonly List<Wire> Wires = new(32);
     private static readonly List<Wire> Armed = new(32);
+    private static readonly List<VehicleSuspension> ActiveBtrSuspensions = new(4);
     private static Slot[] _slots = new Slot[InitialSlots];
     private static readonly Dictionary<int, Pose> Poses = new(InitialSlots);
     private static readonly List<int> PruneScratch = new(InitialSlots);
@@ -118,20 +119,23 @@ internal static class PhysicsGateOpt
             RuntimeGate.Fail(Settings.ReleaseIdleTripwires, ex, nameof(InstallTripwirePatches));
         }
 
-        try
+        if (!RuntimeGate.IsHeadless)
         {
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(typeof(Player), nameof(Player.ArmsLateUpdate), new[] { typeof(float) }),
-                nameof(ArmsLateUpdatePrefix));
-        }
-        catch (Exception ex)
-        {
-            RuntimeGate.Fail(Settings.KeepTransformSyncAfterDeath, ex, nameof(Player.ArmsLateUpdate));
+            try
+            {
+                PatchPrefix(
+                    harmony,
+                    AccessTools.Method(typeof(Player), nameof(Player.ArmsLateUpdate), new[] { typeof(float) }),
+                    nameof(ArmsLateUpdatePrefix));
+            }
+            catch (Exception ex)
+            {
+                RuntimeGate.Fail(Settings.KeepTransformSyncAfterDeath, ex, nameof(Player.ArmsLateUpdate));
+            }
         }
 
         if (Settings.DetailedPatchLogging.Value)
-            log.LogInfo("[PhysicsGateOpt] Installed BTR suspension, tripwire and post-death sync hooks.");
+            log.LogInfo($"[PhysicsGateOpt] Installed BTR suspension, tripwire{(RuntimeGate.IsHeadless ? string.Empty : ", and post-death sync")} hooks.");
     }
 
     /// <summary>
@@ -140,7 +144,22 @@ internal static class PhysicsGateOpt
     /// </summary>
     public static void Apply()
     {
-        if (!_initialized || _heldCount == 0 || RuntimeGate.GateReleaseIdleTripwires)
+        if (!_initialized)
+            return;
+
+        if (ActiveBtrSuspensions.Count > 0 && RuntimeGate.GateSkipBtrSuspension)
+        {
+            try
+            {
+                ReleaseActiveBtrSuspensions();
+            }
+            catch (Exception ex)
+            {
+                RuntimeGate.Fail(Settings.SkipBtrSuspension, ex, nameof(ReleaseActiveBtrSuspensions));
+            }
+        }
+
+        if (_heldCount == 0 || RuntimeGate.GateReleaseIdleTripwires)
             return;
 
         try
@@ -159,6 +178,18 @@ internal static class PhysicsGateOpt
         // be held, and dropping them would leave their bodies unregistered with no walk-in detection. OnRaidEnd owns it.
         _unsupportedColliderLogged = false;
         _postDeathLoggedPlayerId = 0;
+
+        if (ActiveBtrSuspensions.Count > 0 && RuntimeGate.GateSkipBtrSuspension)
+        {
+            try
+            {
+                ReleaseActiveBtrSuspensions();
+            }
+            catch (Exception ex)
+            {
+                RuntimeGate.Fail(Settings.SkipBtrSuspension, ex, nameof(ReleaseActiveBtrSuspensions));
+            }
+        }
     }
 
     public static void OnRaidEnd(bool preserveLiveWires = false)
@@ -183,6 +214,12 @@ internal static class PhysicsGateOpt
                 wire.Inside.Clear();
                 wire.TestedFrame = -1;
             }
+        }
+
+        for (int i = ActiveBtrSuspensions.Count - 1; i >= 0; i--)
+        {
+            if (ActiveBtrSuspensions[i] == null)
+                ActiveBtrSuspensions.RemoveAt(i);
         }
 
         Armed.Clear();
@@ -217,6 +254,7 @@ internal static class PhysicsGateOpt
     {
         Wires.Clear();
         Armed.Clear();
+        ActiveBtrSuspensions.Clear();
         Poses.Clear();
         Array.Clear(_slots, 0, _slots.Length);
         _prevSlotCount = 0;
@@ -276,6 +314,8 @@ internal static class PhysicsGateOpt
     /// </summary>
     private static void SuspensionOffPostfix(VehicleSuspension __instance)
     {
+        UntrackActiveBtrSuspension(__instance);
+
         if (!RuntimeGate.GateReleaseParkedBtrPhysics)
             return;
 
@@ -302,15 +342,25 @@ internal static class PhysicsGateOpt
 
     /// <summary>
     /// Runs once per BTR departure. False skips the original; the prefix itself clears stale spring forces when skipping
-    /// so BtrSoundController cannot spam suspension impact thuds after a live mid-raid toggle.
+    /// so BtrSoundController cannot spam suspension impact thuds after a live mid-raid toggle. When the gate is currently
+    /// off (e.g., FIKA Peer Client late-join before OnGameStarted or live toggle off), tracks the suspension so
+    /// OnRaidStart/Apply can release it once SkipBtrSuspension becomes active.
     /// </summary>
     private static bool SuspensionOnPrefix(VehicleSuspension __instance, bool __runOriginal)
     {
-        if (!__runOriginal || !RuntimeGate.GateSkipBtrSuspension)
+        if (!__runOriginal)
             return true;
+
+        if (!RuntimeGate.GateSkipBtrSuspension)
+        {
+            if (!RuntimeGate.IsFailed(Settings.SkipBtrSuspension))
+                TrackActiveBtrSuspension(__instance);
+            return true;
+        }
 
         try
         {
+            UntrackActiveBtrSuspension(__instance);
             ZeroSuspensionForces(__instance);
             return false;
         }
@@ -319,6 +369,78 @@ internal static class PhysicsGateOpt
             RuntimeGate.Fail(Settings.SkipBtrSuspension, ex, nameof(SuspensionOnPrefix));
             return true;
         }
+    }
+
+    private static void TrackActiveBtrSuspension(VehicleSuspension? suspension)
+    {
+        if (suspension == null)
+            return;
+
+        for (int i = ActiveBtrSuspensions.Count - 1; i >= 0; i--)
+        {
+            VehicleSuspension existing = ActiveBtrSuspensions[i];
+            if (existing == null)
+                ActiveBtrSuspensions.RemoveAt(i);
+            else if (ReferenceEquals(existing, suspension))
+                return;
+        }
+
+        ActiveBtrSuspensions.Add(suspension);
+    }
+
+    private static void UntrackActiveBtrSuspension(VehicleSuspension? suspension)
+    {
+        if (ActiveBtrSuspensions.Count == 0)
+            return;
+
+        for (int i = ActiveBtrSuspensions.Count - 1; i >= 0; i--)
+        {
+            VehicleSuspension existing = ActiveBtrSuspensions[i];
+            if (existing == null || ReferenceEquals(existing, suspension))
+                ActiveBtrSuspensions.RemoveAt(i);
+        }
+    }
+
+    /// <summary>
+    /// Releases BTR suspensions that entered SuspensionOn while GateSkipBtrSuspension was off (such as a FIKA Peer
+    /// Client late-join leg before OnGameStarted or a live toggle from OFF to ON). Leaves <c>suspensionEnabled</c>
+    /// intact (matching EFT's own Streets behavior) so BTRView.Update does not re-queue EnableSuspensionCoroutineStart
+    /// every frame while driving.
+    /// </summary>
+    private static void ReleaseActiveBtrSuspensions()
+    {
+        for (int i = ActiveBtrSuspensions.Count - 1; i >= 0; i--)
+        {
+            VehicleSuspension suspension = ActiveBtrSuspensions[i];
+            ActiveBtrSuspensions.RemoveAt(i);
+            if (suspension == null)
+                continue;
+
+            SetSpringActive(suspension.springFLeft, false);
+            SetSpringActive(suspension.springFRight, false);
+            SetSpringActive(suspension.springBLeft, false);
+            SetSpringActive(suspension.springBRight, false);
+            ZeroSuspensionForces(suspension);
+
+            Rigidbody rb = suspension.parentBody;
+            if (rb != null)
+            {
+                rb.isKinematic = true;
+                rb.useGravity = false;
+                int removed = RemoveAllRegistryEntries(rb);
+                if (removed > 0 && Settings.DetailedPatchLogging.Value)
+                {
+                    _log?.LogInfo(
+                        $"[PhysicsGateOpt] Released active BTR suspension (removed={removed}, registry={PhysicsExtensions.UpdateController._rigidbodies.Count}).");
+                }
+            }
+        }
+    }
+
+    private static void SetSpringActive(SuspensionSpring? holder, bool active)
+    {
+        if (holder != null && holder.spring != null)
+            holder.spring.gameObject.SetActive(active);
     }
 
     private static void ZeroSuspensionForces(VehicleSuspension? suspension)

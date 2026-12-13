@@ -11,8 +11,8 @@ internal sealed class LoadingAttempt
     internal readonly long StartTimestamp;
 
     /// <summary>
-    /// When the timeout clock started: the attempt start, restarted whenever the last map scope closes. An attempt
-    /// never times out while a map scope is open, however long the map takes to load.
+    /// When the timeout clock started: the attempt start, restarted whenever the last map scope closes or a
+    /// loot-bundle scope opens. An attempt never times out while a map scope is open, however long the map takes to load.
     /// </summary>
     internal long TimeoutFrom;
 
@@ -68,7 +68,7 @@ internal sealed class LoadingScopeCore
     private readonly List<LoadingLease> _openLeases = new();
     private readonly Func<bool> _isMainThread;
     private readonly Func<long> _clock;
-    private readonly long _timeoutTicks;
+    private readonly Func<long> _timeoutTicksProvider;
 
     private volatile bool _isLoading;
     private volatile bool _isMapLoading;
@@ -106,10 +106,18 @@ internal sealed class LoadingScopeCore
     /// <param name="clock">Monotonic timestamp in the same unit as <paramref name="timeoutTicks"/>.</param>
     /// <param name="timeoutTicks">An attempt that never reaches a terminal event is closed after this many clock ticks.</param>
     internal LoadingScopeCore(Func<bool> isMainThread, Func<long> clock, long timeoutTicks)
+        : this(isMainThread, clock, () => timeoutTicks)
+    {
+    }
+
+    /// <param name="isMainThread">True on the thread that owns the scope.</param>
+    /// <param name="clock">Monotonic timestamp in the same unit as <paramref name="timeoutTicksProvider"/>.</param>
+    /// <param name="timeoutTicksProvider">Returns the active safety-timeout window in clock ticks.</param>
+    internal LoadingScopeCore(Func<bool> isMainThread, Func<long> clock, Func<long> timeoutTicksProvider)
     {
         _isMainThread = isMainThread;
         _clock = clock;
-        _timeoutTicks = timeoutTicks;
+        _timeoutTicksProvider = timeoutTicksProvider;
     }
 
     /// <summary>An attempt is open. Safe from any thread.</summary>
@@ -211,7 +219,7 @@ internal sealed class LoadingScopeCore
         Drain();
 
         LoadingAttempt? current = _current;
-        if (current != null && MapLeaseCount == 0 && _clock() - current.TimeoutFrom >= _timeoutTicks)
+        if (current != null && MapLeaseCount == 0 && _clock() - current.TimeoutFrom >= _timeoutTicksProvider())
             End(current);
     }
 
@@ -231,9 +239,16 @@ internal sealed class LoadingScopeCore
         var lease = new LoadingLease(attempt, isMap);
         _openLeases.Add(lease);
         if (isMap)
+        {
             MapLeaseCount++;
+        }
         else
+        {
             LootLeaseCount++;
+            // Refresh the timeout window when loot loading starts (e.g. after a long FIKA lobby wait)
+            // while still allowing a wedged loot task to time out eventually.
+            attempt.TimeoutFrom = _clock();
+        }
         RefreshFlags();
         NotifyChanged();
         return lease;

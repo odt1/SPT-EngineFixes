@@ -48,6 +48,7 @@ internal static class JitPrewarmOpt
     private const double SaveIntervalSeconds = 30.0;
     private const double HeadlessBudgetMs = 150.0;
     private const double QuitFlushBudgetMs = 500.0;
+    private const double HeadlessQuitFlushBudgetMs = 3000.0;
     private const double DefaultBudgetMs = 4.0;
 
     private static readonly JitAsyncStoreSaver Saver = new();
@@ -343,9 +344,11 @@ internal static class JitPrewarmOpt
                 {
                     // Detach jit_done FIRST while keeping on_method_free attached so every pointer
                     // drained during FlushRecorderBounded remains actively scrubbed against UAF.
+                    // Headless auto-restarts after raid 1 by default and has no interactive window
+                    // waiting to close, so give it a larger drain budget to avoid truncating raid 1.
                     NativeBridge.JitStopRecordingForFlush();
                     _recordingOn = false;
-                    FlushRecorderBounded(QuitFlushBudgetMs);
+                    FlushRecorderBounded(RuntimeGate.IsHeadless ? HeadlessQuitFlushBudgetMs : QuitFlushBudgetMs);
                 }
                 finally
                 {
@@ -411,8 +414,19 @@ internal static class JitPrewarmOpt
         {
             bool first = !_armed;
             _armed = true;
-            _inRaidPhase = false;
-            NativeBridge.JitSetPhase(inRaid: false);
+            // FIKA Headless can begin loading a raid before a late fire-and-forget OnApplicationLoaded
+            // finishes; never clear raid phase while a load or raid is already active.
+            bool raidActiveOrLoading = LoadingScope.IsLoading || RuntimeGate.InRaid;
+            if (!raidActiveOrLoading)
+            {
+                _inRaidPhase = false;
+                NativeBridge.JitSetPhase(inRaid: false);
+            }
+            else if (!_inRaidPhase)
+            {
+                _inRaidPhase = true;
+                NativeBridge.JitSetPhase(inRaid: true);
+            }
             ReconcileRecording();
 
             if (Settings.DetailedPatchLogging.Value)
@@ -420,11 +434,11 @@ internal static class JitPrewarmOpt
                 if (first)
                 {
                     ulong dropped = NativeBridge.JitDroppedCount();
-                    _log?.LogInfo($"{LogTag} First main menu reached (Headless={RuntimeGate.IsHeadless}, Recording={_recordingOn}, Dropped={dropped}).");
+                    _log?.LogInfo($"{LogTag} First main menu reached (Headless={RuntimeGate.IsHeadless}, Recording={_recordingOn}, InRaidPhase={_inRaidPhase}, Dropped={dropped}).");
                 }
                 else
                 {
-                    _log?.LogInfo($"{LogTag} Returned to main menu (Stored={_store?.Count ?? 0}, Recorded={_recordedStored}).");
+                    _log?.LogInfo($"{LogTag} Returned to main menu (Stored={_store?.Count ?? 0}, Recorded={_recordedStored}, InRaidPhase={_inRaidPhase}).");
                 }
             }
         }

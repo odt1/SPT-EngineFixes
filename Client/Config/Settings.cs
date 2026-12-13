@@ -392,8 +392,8 @@ internal static class Settings
 
         FixAmbientAndSpawnLeaks = BindAdvanced(config, SectionRendering,
             "Skip off-screen ambient lighting and fix raid leaks", true,
-            "Fixes four vanilla bugs: skips ambient lighting work on cameras that are not actually drawing, prevents bot visual data from leaking memory, cleans up stale spawn delay timers, and stops landed airdrops from keeping active physics bodies forever.\n"
-            + "Impact: CPU + RAM (better long-raid stability and slightly faster frames).\n"
+            "Fixes vanilla raid and Hideout bugs: skips ambient lighting work on cameras that are not actually drawing, prevents bot visual data from leaking memory, cleans up stale spawn delay timers, stops landed airdrops from keeping active physics bodies forever, clears post-raid airdrop/plane sync state to prevent unload crashes, blocks delayed post-death weapon swaps that leave floating guns or bot errors, and guards Hideout decal/scope warmup null-reference bugs.\n"
+            + "Impact: CPU + RAM + stability (prevents post-raid crashes, floating dead-bot weapons, and log errors).\n"
             + "Safety: Lossless bug fixes. Default: ON. Recommended: Keep ON.",
             80);
 
@@ -773,8 +773,8 @@ internal static class Settings
 
         FixAssetPoolLeaks = BindAdvanced(config, SectionMemory,
             "Fix leaked asset bundles and incomplete object pools", true,
-            "Fixes four vanilla asset-pool memory leaks: releases duplicate bundle references overwritten when two background loads hit the same item at once, cleans up canceled or failed object pools that raid exit otherwise skips forever, disposes the zombie player pool alongside the normal player pool, and guards pool teardown against missing parent objects and double-dispose errors.\n"
-            + "Impact: RAM + VRAM (prevents asset bundles and textures from leaking permanently across long multi-raid sessions).\n"
+            "Fixes vanilla asset-pool leaks and pooling bugs: releases duplicate bundle references overwritten when two background loads hit the same item at once, cleans up canceled or failed object pools that raid exit otherwise skips forever, disposes the zombie player pool alongside the normal player pool, strips leftover corpse joints and rigidbodies before weapon/meds prefabs return to active pools, and guards pool teardown against missing parent objects and double-dispose errors.\n"
+            + "Impact: RAM + VRAM + physics stability (prevents bundle leaks across multi-raid sessions and prevents pooled spring-joint corpse glitches).\n"
             + "Safety: Lossless bug fixes (active on both client and FIKA Headless). Default: ON. Recommended: Keep ON.",
             45);
 

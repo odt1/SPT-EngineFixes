@@ -9,9 +9,11 @@ using Diz.Jobs;
 using Diz.Resources;
 using EFT;
 using EFT.AssetsManager;
+using EFT.Interactive;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
+using UnityEngine;
 
 namespace EngineFixes.Systems;
 
@@ -41,11 +43,14 @@ internal static class AssetPoolFixes
     private static readonly List<ActiveInitLoop> ActiveInitLoops = new(8);
     private static readonly List<(ResourceKey Key, UnloadLeftoverAction Action)> ScratchUnloadActions = new(64);
     private static readonly List<ResourceKey> ScratchRemoveKeys = new(256);
+    private static readonly List<Joint> ScratchWeaponJoints = new(4);
+    private static readonly List<CommonTransportee> ScratchWeaponTransportees = new(4);
 
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static int _releasedDuplicateTokens;
     private static int _destroyedOrphanedPoolObjects;
+    private static int _strippedPooledWeaponPhysics;
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -55,6 +60,7 @@ internal static class AssetPoolFixes
         _log = log;
         _releasedDuplicateTokens = 0;
         _destroyedOrphanedPoolObjects = 0;
+        _strippedPooledWeaponPhysics = 0;
 
         InstallPatches(harmony);
 
@@ -83,8 +89,11 @@ internal static class AssetPoolFixes
         }
         ScratchUnloadActions.Clear();
         ScratchRemoveKeys.Clear();
+        ScratchWeaponJoints.Clear();
+        ScratchWeaponTransportees.Clear();
         _releasedDuplicateTokens = 0;
         _destroyedOrphanedPoolObjects = 0;
+        _strippedPooledWeaponPhysics = 0;
         _log = null;
         _initialized = false;
     }
@@ -130,6 +139,15 @@ internal static class AssetPoolFixes
                     nameof(ObjectsFactory.Pools.Dispose),
                     new[] { typeof(Action<IAssetPool>) }),
                 nameof(PoolsDisposePrefix));
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(
+                    typeof(WeaponPrefab),
+                    nameof(WeaponPrefab.ReturnToPool),
+                    Type.EmptyTypes),
+                nameof(WeaponPrefabReturnToPoolPrefix),
+                Priority.First);
         }
         catch (Exception ex)
         {
@@ -509,6 +527,128 @@ internal static class AssetPoolFixes
             RuntimeGate.Fail(Settings.FixAssetPoolLeaks, ex, nameof(PoolsDisposePrefix));
             return true;
         }
+    }
+
+    /// <summary>
+    /// Defense-in-depth before <c>WeaponPrefab.ReturnToPool()</c> (covers <c>WeaponPrefab</c>,
+    /// <c>UsableHandsPrefab</c>, and <c>GrenadePrefab</c>) pushes an active-in-pool hands prefab to
+    /// <c>UNSEEN_PLACE = (0, -9999, 0)</c>. Strips any leftover <c>Joint</c> (<c>SpringJoint</c>/<c>FixedJoint</c>),
+    /// <c>Rigidbody</c>, or <c>CommonTransportee</c> dynamically added by <c>Player.DropItemDead</c> /
+    /// <c>CorpseRagdoll.AttachWeapon</c>, immediately detaching <c>connectedBody</c> and unregistering the rigidbody
+    /// from <c>PhysicsExtensions.UpdateController</c> so no 10 km spring tension can ever yank a corpse.
+    /// Zero-allocation on the normal path when no corpse physics components are present.
+    /// </summary>
+    private static void WeaponPrefabReturnToPoolPrefix(WeaponPrefab __instance, bool __runOriginal)
+    {
+        if (!__runOriginal
+            || __instance == null
+            || !RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FixAssetPoolLeaks))
+        {
+            return;
+        }
+
+        try
+        {
+            GameObject? go = __instance.gameObject;
+            if (go == null)
+                return;
+
+            bool hadJoint = false;
+            bool hadTransportee = false;
+            bool hadUnregisteredRb = false;
+
+            ScratchWeaponJoints.Clear();
+            try
+            {
+                go.GetComponents(ScratchWeaponJoints);
+                for (int i = 0; i < ScratchWeaponJoints.Count; i++)
+                {
+                    Joint? joint = ScratchWeaponJoints[i];
+                    if (joint == null)
+                        continue;
+
+                    // Detach and DestroyImmediate before Rigidbody destruction so PhysX permits immediate
+                    // Rigidbody removal and no 10 km spring force can fire before end-of-frame.
+                    joint.connectedBody = null;
+                    UnityEngine.Object.DestroyImmediate(joint);
+                    hadJoint = true;
+                }
+            }
+            finally
+            {
+                ScratchWeaponJoints.Clear();
+            }
+
+            Rigidbody? rb = go.GetComponent<Rigidbody>();
+            if (rb != null)
+            {
+                bool wasRegisteredLootRb = __instance.RegisteredComponentsToClean != null
+                    && __instance.RegisteredComponentsToClean.Remove(rb);
+                rb.isKinematic = true;
+                UnsupportAllRigidbodyEntries(rb);
+                // DestroyImmediate prevents same-frame LIFO pool reuse (e.g. discarding a corpse's in-hand
+                // weapon) from handing a deferred-Destroy Rigidbody to LootItem.CreateLootWithRigidbody.
+                UnityEngine.Object.DestroyImmediate(rb);
+                if (go.GetComponent<Rigidbody>() != null)
+                    UnityEngine.Object.Destroy(rb);
+                if (!wasRegisteredLootRb)
+                    hadUnregisteredRb = true;
+            }
+
+            ScratchWeaponTransportees.Clear();
+            try
+            {
+                Transform rootTransform = __instance.transform;
+                go.GetComponentsInChildren(includeInactive: true, ScratchWeaponTransportees);
+                for (int i = 0; i < ScratchWeaponTransportees.Count; i++)
+                {
+                    CommonTransportee? transportee = ScratchWeaponTransportees[i];
+                    if (transportee != null && ReferenceEquals(transportee.ParentTransform, rootTransform))
+                    {
+                        UnityEngine.Object.DestroyImmediate(transportee);
+                        hadTransportee = true;
+                    }
+                }
+            }
+            finally
+            {
+                ScratchWeaponTransportees.Clear();
+            }
+
+            if (hadJoint || hadTransportee || hadUnregisteredRb)
+            {
+                int count = Interlocked.Increment(ref _strippedPooledWeaponPhysics);
+                if (Settings.DetailedPatchLogging.Value && (count <= 5 || (count & 31) == 0))
+                {
+                    _log?.LogInfo(
+                        $"[AssetPoolFixes] WeaponPrefab.ReturnToPool: stripped leftover corpse physics from '{__instance.Name}' before pooling (total={count}).");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAssetPoolLeaks, ex, nameof(WeaponPrefabReturnToPoolPrefix));
+        }
+    }
+
+    private static void UnsupportAllRigidbodyEntries(Rigidbody rb)
+    {
+        if (!PhysicsExtensions.UpdateController._enabled)
+            return;
+
+        List<PhysicsExtensions.UpdateController.RigidbodyData>? list = PhysicsExtensions.UpdateController._rigidbodies;
+        if (list == null || list.Count == 0)
+            return;
+
+        int matches = 0;
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i].rigidbody == rb)
+                matches++;
+        }
+
+        for (int i = 0; i < matches; i++)
+            PhysicsExtensions.UpdateController.UnsupportRigidbody(rb);
     }
 
     private static bool AssetPoolObjectReturnToPoolPrefix(

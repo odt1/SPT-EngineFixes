@@ -202,10 +202,11 @@ public sealed class Plugin : BaseUnityPlugin
             SceneLoadOpt.Init(_harmony, Logger);
             BotSpawnOpt.Init(_harmony, Logger);
             if (!isHeadless)
+            {
                 JobBudgetOpt.Init(_harmony, Logger);
-            AudioLoadingOpt.Init(_harmony, Logger);
-            if (!isHeadless)
+                AudioLoadingOpt.Init(_harmony, Logger);
                 StreamableBundles.Init(_harmony, Logger);
+            }
 
             Config.SettingChanged += OnConfigSettingChanged;
 
@@ -240,9 +241,11 @@ public sealed class Plugin : BaseUnityPlugin
         Config.SettingChanged -= OnConfigSettingChanged;
 
         if (!RuntimeGate.IsHeadless)
+        {
             SafeCleanup(StreamableBundles.Shutdown);
-        SafeCleanup(JobBudgetOpt.Shutdown);
-        SafeCleanup(AudioLoadingOpt.Shutdown);
+            SafeCleanup(AudioLoadingOpt.Shutdown);
+            SafeCleanup(JobBudgetOpt.Shutdown);
+        }
         SafeCleanup(BotSpawnOpt.Shutdown);
         SafeCleanup(SceneLoadOpt.Shutdown);
         SafeCleanup(BundleLoadOpt.Shutdown);
@@ -377,21 +380,39 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
         RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);
+        RuntimeGate.MarkUnavailable(Settings.ShadowProxyMinSize, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseIdleDistantShadows, reason);
+        RuntimeGate.MarkUnavailable(Settings.DistantShadowMoveMeters, reason);
+        RuntimeGate.MarkUnavailable(Settings.DistantShadowSunDeg, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseHiddenMenuVideos, reason);
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
         RuntimeGate.MarkUnavailable(Settings.FixMipStreaming, reason);
         RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingVramBudgetPercent, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingMemoryBudgetMb, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingRenderersPerFrame, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingUploadTimeSliceMs, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingUploadBufferMb, reason);
+        RuntimeGate.MarkUnavailable(Settings.MipStreamingMaxIoRequests, reason);
         RuntimeGate.MarkUnavailable(Settings.MipStreamingRetainUnusedMips, reason);
         RuntimeGate.MarkUnavailable(Settings.ProtectFirstPersonWeaponMips, reason);
         RuntimeGate.MarkUnavailable(Settings.FixGpuDrivenMipStreaming, reason);
+        RuntimeGate.MarkUnavailable(Settings.MainCameraMipBiasOffset, reason);
+        RuntimeGate.MarkUnavailable(Settings.OpticCameraMipBiasOffset, reason);
         RuntimeGate.MarkUnavailable(Settings.SortOpaqueByMaterial, reason);
         RuntimeGate.MarkUnavailable(Settings.DisableOtherMuzzleShadows, reason);
         RuntimeGate.MarkUnavailable(Settings.CacheCloudCommandBuffers, reason);
+        RuntimeGate.MarkUnavailable(Settings.AutoVaultScanHz, reason);
+        RuntimeGate.MarkUnavailable(Settings.ShellPhysicsMaxDistance, reason);
+        RuntimeGate.MarkUnavailable(Settings.KeepTransformSyncAfterDeath, reason);
         RuntimeGate.MarkUnavailable(Settings.SmoothViewmodelSway, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseRaidGc, reason);
+        RuntimeGate.MarkUnavailable(Settings.JitPrewarmBudgetMs, reason);
+        RuntimeGate.MarkUnavailable(Settings.RaidGcHeadroomGb, reason);
         RuntimeGate.MarkUnavailable(Settings.CoordinateInventoryGc, reason);
+        RuntimeGate.MarkUnavailable(Settings.InventoryGcMinGrowthMb, reason);
+        RuntimeGate.MarkUnavailable(Settings.InventoryGcCooldownSec, reason);
         RuntimeGate.MarkUnavailable(Settings.ReuseEmptyGuiLayout, reason);
         RuntimeGate.MarkUnavailable(Settings.FastWishlistEvents, reason);
         RuntimeGate.MarkUnavailable(Settings.FastHandbookLookup, reason);
@@ -404,6 +425,8 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.MarkItemTexturesStreamable, reason);
         // Vanilla's loop budget on a 1 FPS idle headless is huge; a per-frame cap there would throttle bot spawning.
         RuntimeGate.MarkUnavailable(Settings.RaidJobSchedulerBudgetMs, reason);
+        // FIKA Headless stubs SpatialAudioSystem.Initialize and has no audio listener.
+        RuntimeGate.MarkUnavailable(Settings.AudioLoadingBatchSize, reason);
         RuntimeGate.MarkUnavailable(Settings.SoundClipLoading, reason);
     }
 
@@ -635,8 +658,11 @@ public sealed class Plugin : BaseUnityPlugin
         LoadingFixes.Apply();
         BundleLoadOpt.Apply();
         BotSpawnOpt.Apply();
-        AudioLoadingOpt.Apply();
-        JobBudgetOpt.Apply();
+        if (!RuntimeGate.IsHeadless)
+        {
+            AudioLoadingOpt.Apply();
+            JobBudgetOpt.Apply();
+        }
     }
 
     private void Update()
@@ -664,11 +690,20 @@ public sealed class Plugin : BaseUnityPlugin
         {
             // When OnGameStarted could not be hooked, wait until MainPlayer exists (post-map-load)
             // rather than firing NotifyRaidStart prematurely during initial scene loading.
-            if (!_gameStartedHooked && !RuntimeGate.InRaid && world.MainPlayer != null)
+            // On FIKA Headless there is no MainPlayer, so fall back to AbstractGame.Status == GameStatus.Started.
+            if (!_gameStartedHooked && !RuntimeGate.InRaid)
             {
-                RuntimeGate.SetSceneState(inRaid: true, inHideout: false);
-                NotifyRaidStart();
-                RuntimeGate.RequestApplyFixes();
+                bool raidStarted = world.MainPlayer != null
+                    || (RuntimeGate.IsHeadless
+                        && Singleton<AbstractGame>.Instantiated
+                        && Singleton<AbstractGame>.Instance != null
+                        && Singleton<AbstractGame>.Instance.Status == GameStatus.Started);
+                if (raidStarted)
+                {
+                    RuntimeGate.SetSceneState(inRaid: true, inHideout: false);
+                    NotifyRaidStart();
+                    RuntimeGate.RequestApplyFixes();
+                }
             }
         }
         else if (RuntimeGate.InRaid || RuntimeGate.InHideout)
@@ -680,10 +715,14 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 NotifyRaidEnd();
             }
-            else if (wasInHideout && !RuntimeGate.IsHeadless)
+            else if (wasInHideout)
             {
-                MipStreamingFix.OnWorldDispose();
-                ViewmodelInterpolation.OnRaidEnd();
+                PhysicsGateOpt.OnRaidEnd();
+                if (!RuntimeGate.IsHeadless)
+                {
+                    MipStreamingFix.OnWorldDispose();
+                    ViewmodelInterpolation.OnRaidEnd();
+                }
             }
             RuntimeGate.RequestApplyFixes();
         }
@@ -751,9 +790,11 @@ public sealed class Plugin : BaseUnityPlugin
 
             // New systems first, each isolated so one failing teardown cannot skip Harmony and native restore below.
             if (!RuntimeGate.IsHeadless)
+            {
                 SafeCleanup(StreamableBundles.Shutdown);
-            SafeCleanup(JobBudgetOpt.Shutdown);
-            SafeCleanup(AudioLoadingOpt.Shutdown);
+                SafeCleanup(AudioLoadingOpt.Shutdown);
+                SafeCleanup(JobBudgetOpt.Shutdown);
+            }
             SafeCleanup(BotSpawnOpt.Shutdown);
             SafeCleanup(SceneLoadOpt.Shutdown);
             SafeCleanup(BundleLoadOpt.Shutdown);
