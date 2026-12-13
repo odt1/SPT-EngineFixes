@@ -440,7 +440,7 @@ public static class NativePatchEngine
         public byte[] Patched { get; }
         public bool Applied => _applied;
 
-        public BytePatch(string name, IntPtr address, byte[] original, byte[] patched)
+        public BytePatch(string name, IntPtr address, byte[] original, byte[] patched, bool initiallyApplied = false)
         {
             if (original.Length != patched.Length)
                 throw new ArgumentException($"Length mismatch for patch '{name}': orig={original.Length}, patched={patched.Length}");
@@ -448,6 +448,7 @@ public static class NativePatchEngine
             Address = address;
             Original = original;
             Patched = patched;
+            _applied = initiallyApplied;
         }
 
         public bool SetEnabled(bool enable, ManualLogSource? log = null)

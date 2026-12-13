@@ -118,6 +118,82 @@ internal static class BotAudioIlPatcher
         return 1;
     }
 
+    /// <summary>
+    /// Replaces ONLY the single <c>Diz.Jobs.JobScheduler.Yield(EJobPriority, JobYield)</c> call that occurs after
+    /// <c>UnityEngine.AssetBundleRequest.get_allAssets()</c> inside <c>EasyBundle.LoadingCoroutine</c>'s state machine.
+    /// Fails closed (modifies nothing and returns 0) unless the method contains:
+    ///   - exactly 1 call to <paramref name="anchorDeclaringType"/>.<paramref name="anchorMethodName"/> (0 params),
+    ///   - exactly <paramref name="expectedYieldsBefore"/> calls to <paramref name="yieldDeclaringType"/>.<paramref name="yieldMethodName"/>
+    ///     before that anchor, and
+    ///   - exactly 1 such yield call after that anchor.
+    /// </summary>
+    /// <returns>1 when the post-anchor yield call was replaced; 0 otherwise.</returns>
+    public static int ReplaceSingleCallAfterAnchor(
+        ILContext il,
+        string anchorDeclaringType,
+        string anchorMethodName,
+        string targetDeclaringType,
+        string targetMethodName,
+        int targetParamCount,
+        int expectedTargetsBeforeAnchor,
+        MethodInfo replacement)
+    {
+        int anchorIndex = -1;
+        int anchorCount = 0;
+        var targetsBefore = new List<Instruction>();
+        var targetsAfter = new List<Instruction>();
+
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            Instruction ins = il.Instrs[i];
+            if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
+                continue;
+
+            if (MatchesAnyInstanceOrStatic(mr, anchorDeclaringType, anchorMethodName, parameterCount: 0))
+            {
+                anchorIndex = i;
+                anchorCount++;
+            }
+        }
+
+        if (anchorCount != 1 || anchorIndex < 0)
+            return 0;
+
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            Instruction ins = il.Instrs[i];
+            if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
+                continue;
+
+            if (Matches(mr, targetDeclaringType, targetMethodName, targetParamCount, genericArguments: null))
+            {
+                if (i < anchorIndex)
+                    targetsBefore.Add(ins);
+                else if (i > anchorIndex)
+                    targetsAfter.Add(ins);
+            }
+        }
+
+        if (targetsBefore.Count != expectedTargetsBeforeAnchor || targetsAfter.Count != 1)
+            return 0;
+
+        Instruction target = targetsAfter[0];
+        target.OpCode = OpCodes.Call;
+        target.Operand = il.Import(replacement);
+        return 1;
+    }
+
+    private static bool MatchesAnyInstanceOrStatic(MethodReference mr, string declaringType, string name, int parameterCount)
+    {
+        if (mr.Name != name || mr.DeclaringType == null)
+            return false;
+        if (!string.Equals(mr.DeclaringType.FullName.Replace('/', '+'), declaringType, StringComparison.Ordinal))
+            return false;
+
+        MethodReference definition = mr is GenericInstanceMethod generic ? generic.ElementMethod : mr;
+        return definition.Parameters.Count == parameterCount && mr is not GenericInstanceMethod;
+    }
+
     private static bool IsTaskDelayInt(MethodReference mr)
         => mr.Name == "Delay"
             && !mr.HasThis

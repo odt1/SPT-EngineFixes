@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using BepInEx.Logging;
 using EngineFixes.Config;
 using EngineFixes.Core;
@@ -205,6 +206,21 @@ internal static class MonoRuntimePatches
             SlowSlots = slowSlots ?? Array.Empty<(int, long)>();
         }
 
+        public bool TryAdoptPreapplied(IntPtr moduleBase, ManualLogSource log)
+        {
+            if (Patch != null || SlowCave != null || moduleBase == IntPtr.Zero)
+                return false;
+
+            IntPtr target = new IntPtr(moduleBase.ToInt64() + Rva);
+            if (!NativePatchEngine.VerifyBytes(target, Replacement))
+                return false;
+
+            Patch = new NativePatchEngine.BytePatch(Name, target, Original, Replacement, initiallyApplied: true);
+            if (Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value)
+                log.LogInfo($"[MonoRuntimePatches] {Name}: adopted early patch from preloader (RVA 0x{Rva:X})");
+            return true;
+        }
+
         public void Sync(IntPtr moduleBase, bool enable, ManualLogSource log)
         {
             if (!enable)
@@ -306,18 +322,28 @@ internal static class MonoRuntimePatches
             CoopGcExitUnbalSlowCave, CoopGcExitUnbalSlowPtrSlot, CoopGcExitUnbalSlowSlots),
     };
 
+    private const string PreloaderAssemblyName = "ODT-EngineFixes.Preloader";
+    private const string PreloaderTypeName = "EngineFixes.Preloader.EarlyMonoPreloader";
+
     private static bool _ready;
+    private static bool _typeHashReady;
+    private static int _typeHashLoggedState = -1;
     private static int _writeBarriersLoggedCount = -1;
     private static int _coopGcLoggedCount = -1;
+
+    internal static bool IsTypeHashReady => _typeHashReady;
 
     internal static void Init(ManualLogSource log)
     {
         _ready = BuildVerifier.MonoBdwgcMatched && BuildVerifier.MonoBdwgcBase != IntPtr.Zero && NativeBridge.Available;
+        _typeHashReady = false;
+        _typeHashLoggedState = -1;
         _writeBarriersLoggedCount = -1;
         _coopGcLoggedCount = -1;
 
         if (!_ready)
         {
+            RevertEarlyPreloaderPatchesIfLoaded(log);
             string reason = !NativeBridge.Available
                 ? "EngineFixesNative.dll unavailable"
                 : "mono-2.0-bdwgc.dll build mismatch";
@@ -325,6 +351,58 @@ internal static class MonoRuntimePatches
                 RuntimeGate.MarkUnavailable(Settings.FastMonoWriteBarriers, reason);
             if (Settings.SkipMonoCoopGcStubs != null)
                 RuntimeGate.MarkUnavailable(Settings.SkipMonoCoopGcStubs, reason);
+            return;
+        }
+
+        // Adopt early GC_dirty_inner fast-path ONLY when ODT-EngineFixes.Preloader.dll actually applied it,
+        // so live DisableAllFixes, toggling OFF, and Shutdown restore GcDirtyOriginal cleanly without adopting
+        // bytes written by any other mod.
+        if (IsPreloaderGcDirtyApplied())
+            WriteBarrierSlots[0].TryAdoptPreapplied(BuildVerifier.MonoBdwgcBase, log);
+
+        if (NativeBridge.TryMonoTypeHashInit(BuildVerifier.MonoBdwgcBase, out string typeHashErr))
+        {
+            _typeHashReady = true;
+        }
+        else
+        {
+            log.LogWarning($"[MonoRuntimePatches] Native type_hash unavailable (managed TypeByName cache remains active): {typeHashErr}");
+        }
+    }
+
+    internal static void RevertEarlyPreloaderPatchesIfLoaded(ManualLogSource log)
+    {
+        IntPtr monoBase = BuildVerifier.MonoBdwgcBase;
+        if (monoBase == IntPtr.Zero)
+        {
+            IntPtr hMono = NativeBridge.GetModuleHandle("mono-2.0-bdwgc.dll");
+            if (hMono != IntPtr.Zero
+                && BuildVerifier.TryReadInMemoryRsds(hMono, out string? pdbId, out uint imgSize, out uint stamp)
+                && string.Equals(pdbId, BuildVerifier.ExpectedMonoBdwgcPdbId, StringComparison.OrdinalIgnoreCase)
+                && imgSize == BuildVerifier.ExpectedMonoBdwgcImageSize
+                && stamp == BuildVerifier.ExpectedMonoBdwgcTimeDateStamp)
+            {
+                monoBase = hMono;
+            }
+        }
+        else if (!BuildVerifier.MonoBdwgcMatched)
+        {
+            monoBase = IntPtr.Zero;
+        }
+
+        bool preloaderAppliedGcDirty = IsPreloaderGcDirtyApplied();
+        if (NativeBridge.TryRevertEarlyPreloaderPatches(
+            monoBase,
+            preloaderAppliedGcDirty,
+            GcDirtyRva,
+            GcDirtyOriginal,
+            GcDirtyPatched,
+            out bool revertedTypeHash,
+            out bool revertedGcDirty))
+        {
+            if (revertedGcDirty)
+                MarkPreloaderGcDirtyReverted();
+            log.LogInfo($"[MonoRuntimePatches] Reverted early preloader patches (type_hash={revertedTypeHash}, gc_dirty={revertedGcDirty}).");
         }
     }
 
@@ -334,6 +412,50 @@ internal static class MonoRuntimePatches
             return;
 
         IntPtr monoBase = BuildVerifier.MonoBdwgcBase;
+
+        if (_typeHashReady)
+        {
+            bool wantTypeHash = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastMonoTypeHash);
+            bool currentTypeHash = NativeBridge.MonoTypeHashIsEnabled();
+            if (wantTypeHash != currentTypeHash)
+            {
+                if (NativeBridge.TryMonoTypeHashSetEnabled(
+                    wantTypeHash,
+                    out uint inUse,
+                    out uint tableSize,
+                    out uint maxBefore,
+                    out uint maxAfter,
+                    out string err))
+                {
+                    _typeHashLoggedState = wantTypeHash ? 1 : 0;
+                    log.LogInfo($"[MonoRuntimePatches] Type hash table: {(wantTypeHash ? "ON" : "OFF")} (inUse={inUse}, buckets={tableSize}, maxChain {maxBefore}->{maxAfter})");
+                }
+                else
+                {
+                    log.LogWarning($"[MonoRuntimePatches] Failed to toggle native type_hash ({wantTypeHash}): {err}");
+                    _typeHashReady = false;
+                }
+            }
+            else if (_typeHashLoggedState < 0 && wantTypeHash)
+            {
+                // Already enabled before Chainloader by ODT-EngineFixes.Preloader.dll; read current table metrics once.
+                _typeHashLoggedState = 1;
+                if (NativeBridge.TryMonoTypeHashSetEnabled(
+                    true,
+                    out uint inUse,
+                    out uint tableSize,
+                    out uint maxChain,
+                    out _,
+                    out _))
+                {
+                    log.LogInfo($"[MonoRuntimePatches] Type hash table: ON (adopted from preloader; inUse={inUse}, buckets={tableSize}, maxChain={maxChain})");
+                }
+                else
+                {
+                    log.LogInfo("[MonoRuntimePatches] Type hash table: ON (adopted from preloader)");
+                }
+            }
+        }
 
         bool wantWb = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastMonoWriteBarriers);
         for (int i = 0; i < WriteBarrierSlots.Length; i++)
@@ -358,15 +480,86 @@ internal static class MonoRuntimePatches
         }
     }
 
-    internal static void Shutdown(ManualLogSource log)
+    internal static void Shutdown(ManualLogSource log, bool skipTypeHashRehash = false)
     {
+        if (!_ready)
+        {
+            // Cover CleanupPartialInit exceptions thrown before MonoRuntimePatches.Init().
+            if (!skipTypeHashRehash)
+                RevertEarlyPreloaderPatchesIfLoaded(log);
+            return;
+        }
+
+        if (!skipTypeHashRehash && _typeHashReady && NativeBridge.MonoTypeHashIsEnabled())
+        {
+            NativeBridge.TryMonoTypeHashSetEnabled(false, out _, out _, out _, out _, out _);
+        }
         for (int i = 0; i < CoopGcSlots.Length; i++)
             CoopGcSlots[i].Shutdown(log);
         for (int i = 0; i < WriteBarrierSlots.Length; i++)
             WriteBarrierSlots[i].Shutdown(log);
+        MarkPreloaderGcDirtyReverted();
         _ready = false;
+        _typeHashReady = false;
+        _typeHashLoggedState = -1;
         _writeBarriersLoggedCount = -1;
         _coopGcLoggedCount = -1;
+    }
+
+    private static bool IsPreloaderGcDirtyApplied()
+    {
+        try
+        {
+            Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            for (int i = 0; i < assemblies.Length; i++)
+            {
+                Assembly a = assemblies[i];
+                if (a == null || a.IsDynamic)
+                    continue;
+                string? name;
+                try { name = a.GetName().Name; }
+                catch { continue; }
+                if (!string.Equals(name, PreloaderAssemblyName, StringComparison.Ordinal))
+                    continue;
+
+                Type? t = a.GetType(PreloaderTypeName, throwOnError: false);
+                PropertyInfo? prop = t?.GetProperty("AppliedGcDirty", BindingFlags.Public | BindingFlags.Static);
+                if (prop != null && prop.GetValue(null) is bool applied && applied)
+                    return true;
+            }
+        }
+        catch
+        {
+            // Fail closed: do not adopt/revert GC_dirty_inner unless Preloader confirmed ownership.
+        }
+        return false;
+    }
+
+    private static void MarkPreloaderGcDirtyReverted()
+    {
+        try
+        {
+            Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            for (int i = 0; i < assemblies.Length; i++)
+            {
+                Assembly a = assemblies[i];
+                if (a == null || a.IsDynamic)
+                    continue;
+                string? name;
+                try { name = a.GetName().Name; }
+                catch { continue; }
+                if (!string.Equals(name, PreloaderAssemblyName, StringComparison.Ordinal))
+                    continue;
+
+                Type? t = a.GetType(PreloaderTypeName, throwOnError: false);
+                MethodInfo? method = t?.GetMethod("MarkGcDirtyReverted", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
+                method?.Invoke(null, null);
+            }
+        }
+        catch
+        {
+            // Best-effort bookkeeping clear.
+        }
     }
 
     private static int CountApplied(MonoPatchSlot[] slots)

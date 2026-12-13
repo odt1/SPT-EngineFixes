@@ -5,6 +5,7 @@
 
 .DESCRIPTION
     Produces a self-contained release archive containing:
+      - BepInEx/patchers/ODT-EngineFixes.Preloader.dll
       - BepInEx/plugins/ODT-EngineFixes/ODT-EngineFixes.dll
       - BepInEx/plugins/ODT-EngineFixes/EngineFixesNative.dll
       - BepInEx/plugins/ODT-EngineFixes/README.md
@@ -23,6 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Project = Join-Path $RepoRoot 'Client\EngineFixes.Client.csproj'
+$PreloaderProject = Join-Path $RepoRoot 'Preloader\EngineFixes.Preloader.csproj'
 $NativeDll = Join-Path $RepoRoot 'Native\EngineFixesNative.dll'
 
 # 1. Build EngineFixesNative.dll via MSYS2 UCRT64 (only if requested or missing)
@@ -55,6 +57,9 @@ if ($SptPath) { $extra += "-p:SptPath=$SptPath" }
 & dotnet build $Project -c Release --no-incremental -nologo -v minimal @extra
 if ($LASTEXITCODE -ne 0) { throw "Client Release build failed" }
 
+& dotnet build $PreloaderProject -c Release --no-incremental -nologo -v minimal @extra
+if ($LASTEXITCODE -ne 0) { throw "Preloader Release build failed" }
+
 # 3. Run automated offline test suite
 if (-not $SkipTests) {
     $prevSptPath = $env:SPT_PATH
@@ -76,6 +81,17 @@ $pluginStage = Join-Path $stageDir $props.Properties.SptPackageSubDir
 foreach ($doc in @('README.md', 'LICENSE')) {
     $src = Join-Path $RepoRoot $doc
     if (Test-Path $src) { Copy-Item $src -Destination $pluginStage -Force }
+}
+
+$requiredFiles = @(
+    (Join-Path $stageDir 'BepInEx\patchers\ODT-EngineFixes.Preloader.dll'),
+    (Join-Path $pluginStage 'ODT-EngineFixes.dll'),
+    (Join-Path $pluginStage 'EngineFixesNative.dll')
+)
+foreach ($req in $requiredFiles) {
+    if (-not (Test-Path $req)) {
+        throw "Required release artifact missing from staging directory: $req"
+    }
 }
 
 $distDir = Join-Path $RepoRoot 'dist'

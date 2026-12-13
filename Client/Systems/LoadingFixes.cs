@@ -9,6 +9,8 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
+using EFT.Settings.Graphics;
+using EFT.UI;
 using EFT.Utilities;
 using EngineFixes.Config;
 using EngineFixes.Core;
@@ -32,11 +34,15 @@ internal static class LoadingFixes
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static volatile bool _hooksLive;
+    private static volatile bool _bootHooksLive;
     private static Type? _spawnLootStateMachine;
 
+    private static BootLoadingState _boot;
     private static IntLease _priority;
     private static IntLease _vSync;
     private static IntLease _frameRate;
+
+    private static readonly long BootTimeoutTicks = Stopwatch.Frequency * 180L;
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -44,13 +50,23 @@ internal static class LoadingFixes
             return;
         _initialized = true;
         _log = log;
+        _boot = default;
+        _bootHooksLive = false;
 
         LoadingScope.Start();
         LoadingScope.Changed = Reconcile;
         InstallScopeHooks(harmony);
+        InstallBootHooks(harmony);
+
+        // Open the bounded cold-boot window only during an actual initial startup (never on hot-reload
+        // when AbstractApplication is already initialized) and only when OnApplicationLoaded is hooked.
+        if (_bootHooksLive && !AbstractApplication.Initialized)
+        {
+            _boot.Start(Stopwatch.GetTimestamp(), BootTimeoutTicks);
+        }
 
         if (Settings.DetailedPatchLogging.Value)
-            log.LogInfo($"[LoadingFixes] Initialized (scope hooks live={_hooksLive}, loot priority hook={_spawnLootStateMachine != null}).");
+            log.LogInfo($"[LoadingFixes] Initialized (scope hooks live={_hooksLive}, boot hooks live={_bootHooksLive}, bootActive={_boot.AnyActive}, loot priority hook={_spawnLootStateMachine != null}).");
     }
 
     /// <summary>Main thread. Re-evaluates both effects after a settings change or kill-switch flip.</summary>
@@ -60,27 +76,39 @@ internal static class LoadingFixes
             Reconcile();
     }
 
-    /// <summary>Main thread, every frame. Drains scope events queued by worker threads and enforces the load timeout.</summary>
+    /// <summary>Main thread, every frame. Drains scope events queued by worker threads and enforces load/boot timeouts.</summary>
     public static void Tick()
     {
-        if (_initialized)
-            LoadingScope.Tick();
+        if (!_initialized)
+            return;
+
+        if (_boot.Tick(Stopwatch.GetTimestamp()))
+        {
+            _log?.LogWarning("[LoadingFixes] Cold-boot loading window timed out after 180 s; restoring vanilla loading priority and frame cap.");
+            Reconcile();
+        }
+        LoadingScope.Tick();
     }
 
-    /// <summary>Main thread. The game world started: the loading attempt is over.</summary>
+    /// <summary>Main thread. The game world started: any boot or raid loading attempt is over.</summary>
     public static void OnRaidStart()
     {
-        if (_initialized)
-            LoadingScope.EndCurrent();
+        if (!_initialized)
+            return;
+
+        EndBootScope("OnRaidStart");
+        LoadingScope.EndCurrent();
     }
 
-    /// <summary>Main thread. Ends any attempt and restores priority, VSync and frame limit unconditionally.</summary>
+    /// <summary>Main thread. Ends any boot or raid attempt and restores priority, VSync and frame limit unconditionally.</summary>
     public static void Shutdown()
     {
         if (!_initialized)
             return;
 
         _hooksLive = false;
+        _bootHooksLive = false;
+        _boot.End();
         LoadingScope.Changed = null;
         LoadingScope.Shutdown();
         Reconcile(forceOff: true);
@@ -125,7 +153,7 @@ internal static class LoadingFixes
             ? Settings.LoadingPriority.Value
             : LoadingPriorityMode.Vanilla;
         bool wanted = mode != LoadingPriorityMode.Vanilla
-            && FrameCapPolicy.WantsPriority(LoadingScope.MapLeaseCount, LoadingScope.LootLeaseCount, IncludesLoot(mode));
+            && FrameCapPolicy.WantsPriority(LoadingScope.MapLeaseCount, LoadingScope.LootLeaseCount, IncludesLoot(mode), _boot.PriorityActive);
         if (!wanted && !_priority.Active)
             return;
 
@@ -153,7 +181,7 @@ internal static class LoadingFixes
         int limit = !forceOff && IsFeatureLive(Settings.LoadingFrameLimit)
             ? FrameCapPolicy.ResolveLimit(Settings.LoadingFrameLimit.Value)
             : 0;
-        bool wanted = FrameCapPolicy.WantsFrameCap(LoadingScope.MapLeaseCount, limit);
+        bool wanted = FrameCapPolicy.WantsFrameCap(LoadingScope.MapLeaseCount, _boot.FrameCapActive, limit);
         if (!wanted && !_vSync.Active && !_frameRate.Active)
             return;
 
@@ -282,6 +310,161 @@ internal static class LoadingFixes
         _hooksLive = true;
     }
 
+    private static void InstallBootHooks(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo? onAppLoaded = AccessTools.DeclaredMethod(typeof(TarkovApplication), "OnApplicationLoaded", Type.EmptyTypes);
+            MethodInfo? appAwake = AccessTools.DeclaredMethod(typeof(AbstractApplication), "Awake", Type.EmptyTypes);
+            MethodInfo? changeVSync = AccessTools.DeclaredMethod(typeof(GraphicsSettingsController), "ChangeVSync", new[] { typeof(bool) });
+            MethodInfo? changeFramerate = AccessTools.DeclaredMethod(typeof(GraphicsSettingsController), "ChangeFramerate", new[] { typeof(bool) });
+            MethodInfo? showError = AccessTools.DeclaredMethod(typeof(PreloaderUI), "ShowErrorScreen", new[] { typeof(string), typeof(string), typeof(Action) });
+            MethodInfo? showCriticalError = AccessTools.DeclaredMethod(typeof(PreloaderUI), "ShowCriticalErrorScreen", new[] { typeof(string), typeof(string), typeof(ErrorScreen.EButtonType), typeof(float) });
+
+            if (onAppLoaded == null)
+            {
+                _log?.LogWarning("[LoadingFixes] Cold-boot pacing disabled: TarkovApplication.OnApplicationLoaded not found.");
+                return;
+            }
+
+            harmony.Patch(onAppLoaded, postfix: Hook(nameof(OnApplicationLoadedPostfix), Priority.Last));
+            if (appAwake != null)
+                harmony.Patch(appAwake, postfix: Hook(nameof(AbstractAppAwakePostfix), Priority.Last));
+            if (changeVSync != null)
+                harmony.Patch(changeVSync, postfix: Hook(nameof(ChangeVSyncPostfix), Priority.Last));
+            if (changeFramerate != null)
+                harmony.Patch(changeFramerate, postfix: Hook(nameof(ChangeFrameratePostfix), Priority.Last));
+            if (showError != null)
+                harmony.Patch(showError, prefix: Hook(nameof(ShowErrorScreenPrefix), Priority.Last));
+            if (showCriticalError != null)
+                harmony.Patch(showCriticalError, prefix: Hook(nameof(ShowErrorScreenPrefix), Priority.Last));
+
+            _bootHooksLive = true;
+        }
+        catch (Exception ex)
+        {
+            _bootHooksLive = false;
+            _log?.LogWarning($"[LoadingFixes] Cold-boot pacing hooks skipped: {ex.Message}");
+        }
+    }
+
+    private static void EndBootScope(string reason)
+    {
+        if (!_boot.End())
+            return;
+
+        if (Settings.DetailedPatchLogging.Value)
+            _log?.LogInfo($"[LoadingFixes] Cold-boot loading window ended ({reason}).");
+        Reconcile();
+    }
+
+    private static void AbstractAppAwakePostfix(bool __runOriginal, AbstractApplication __instance)
+    {
+        if (!__runOriginal || !_bootHooksLive || !RuntimeGate.IsMainThread || __instance is not TarkovApplication)
+            return;
+
+        try
+        {
+            // CommonClientApplication<IEftSession>.Awake() just set Application.targetFrameRate = 60
+            // before calling base.Awake(). Open the boot frame-cap lease now (never on FIKA Headless).
+            if (_boot.OnApplicationAwake(RuntimeGate.IsHeadless))
+            {
+                Reconcile();
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo($"[LoadingFixes] Cold-boot frame cap armed after TarkovApplication.Awake (fps={Application.targetFrameRate}, vsync={QualitySettings.vSyncCount}, bgPriority={Application.backgroundLoadingPriority}).");
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.LoadingFrameLimit, ex, nameof(AbstractAppAwakePostfix));
+        }
+    }
+
+    private static void ChangeVSyncPostfix(bool __runOriginal)
+    {
+        if (!__runOriginal || !_bootHooksLive || !RuntimeGate.IsMainThread)
+            return;
+        if (!_boot.FrameCapActive || LoadingScope.IsMapLoading || !_vSync.Active)
+            return;
+
+        try
+        {
+            int limit = IsFeatureLive(Settings.LoadingFrameLimit)
+                ? FrameCapPolicy.ResolveLimit(Settings.LoadingFrameLimit.Value)
+                : 0;
+            if (limit <= 0)
+                return;
+
+            // SettingsManager.LoadUserSettings() just applied the player's real VSync preference during cold boot.
+            // Always record it as Prior (even when it already equals _vSync.Applied == 0) so teardown restores
+            // the player's exact preference rather than Unity's pre-settings boot value, and keep VSync off until menu.
+            int currentVSync = QualitySettings.vSyncCount;
+            _vSync.Prior = currentVSync;
+            if (currentVSync != _vSync.Applied)
+            {
+                QualitySettings.vSyncCount = _vSync.Applied;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.LoadingFrameLimit, ex, nameof(ChangeVSyncPostfix));
+        }
+    }
+
+    private static void ChangeFrameratePostfix(bool __runOriginal)
+    {
+        if (!__runOriginal || !_bootHooksLive || !RuntimeGate.IsMainThread)
+            return;
+
+        try
+        {
+            // EftScreenManager just applied the player's real saved LobbyFramerate and VSync via
+            // GraphicsSettingsController.ChangeFramerate(). Disarm the boot frame-cap lease without
+            // restoring the stale pre-settings default (60) so user settings always win cleanly.
+            if (!LoadingScope.IsMapLoading && _boot.OnGameAppliedFramerate())
+            {
+                _vSync = default;
+                _frameRate = default;
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo($"[LoadingFixes] Cold-boot frame cap handed off to GraphicsSettingsController (fps={Application.targetFrameRate}, vsync={QualitySettings.vSyncCount}).");
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.LoadingFrameLimit, ex, nameof(ChangeFrameratePostfix));
+        }
+    }
+
+    private static void OnApplicationLoadedPostfix(bool __runOriginal)
+    {
+        if (!__runOriginal || !_bootHooksLive || !RuntimeGate.IsMainThread)
+            return;
+
+        try
+        {
+            EndBootScope("OnApplicationLoaded");
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(OnApplicationLoadedPostfix));
+        }
+    }
+
+    private static void ShowErrorScreenPrefix(bool __runOriginal)
+    {
+        if (!__runOriginal || !_bootHooksLive || !RuntimeGate.IsMainThread || !_boot.AnyActive)
+            return;
+
+        try
+        {
+            EndBootScope("ShowErrorScreen");
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.EnableLoadingAndSpawnOpt, ex, nameof(ShowErrorScreenPrefix));
+        }
+    }
+
     /// <summary>
     /// The loading scope hooks are unusable: every setting that only acts inside a loading scope is unavailable.
     /// <see cref="Settings.RemoveBotSpawnWaits"/> stays available because its DebugBotData.txt cache does not need the scope.
@@ -347,6 +530,7 @@ internal static class LoadingFixes
 
         try
         {
+            EndBootScope("RaidMatchingStart");
             __state = LoadingScope.Begin();
             if (__state != null)
                 JitPrewarmOpt.OnRaidLoadingStarted();
@@ -530,6 +714,7 @@ internal static class LoadingFixes
 
         try
         {
+            EndBootScope("ComebackToMainMenu");
             LoadingScope.EndCurrent();
         }
         catch (Exception ex)

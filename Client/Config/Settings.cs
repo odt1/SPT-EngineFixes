@@ -59,6 +59,7 @@ internal static class Settings
     // Section 1: Engine Core Optimizations
     public static ConfigEntry<bool> EnableNativePatches = null!;
     public static ConfigEntry<int> JobWorkerThreads = null!;
+    public static ConfigEntry<bool> FastMonoTypeHash = null!;
     public static ConfigEntry<bool> FastMonoWriteBarriers = null!;
     public static ConfigEntry<bool> SkipMonoCoopGcStubs = null!;
     public static ConfigEntry<bool> FastUnityCoreLoops = null!;
@@ -197,6 +198,14 @@ internal static class Settings
             + "What to know: Too few threads starves background work; too many can cause contention on dual-CCD X3D CPUs, Intel hybrid P+E CPUs, or when running bots locally. Good starting points if tuning: 6-7 on 8C/16T, 6-8 on 16C dual-CCD X3D (keeps workers on CCD0), or P-cores minus 1-2 (e.g. 6-7) on Intel hybrid CPUs; 0 is already close to optimal on most PCs.\n"
             + "Safety: High (live-switchable). Default: 0 (auto). Recommended: Leave at 0 unless benchmarking your CPU.",
             90, new AcceptableValueRange<int>(0, maxWorkers));
+
+        FastMonoTypeHash = BindAdvanced(config, SectionNative,
+            "Speed up script reflection type lookup", true,
+            "When the game or mods inspect script types during startup and gameplay, the scripting runtime stores every loaded type in a single lookup table whose hash function groups hundreds of unrelated generic types into the same bucket, and Harmony's AccessTools.TypeByName re-scans every loaded assembly from scratch on repeated calls or misses.\n"
+            + "What it changes: Replaces the runtime table's hash function with a balanced spread in place and caches AccessTools.TypeByName lookups per assembly-load generation. The companion preloader applies both before other mods start.\n"
+            + "Impact: Startup + CPU (cuts tens of seconds from cold boot and eliminates repeated mod reflection stalls).\n"
+            + "Safety: Lossless (identical type identity and dynamic-assembly visibility, live-switchable). Default: ON. Recommended: Keep ON.",
+            85);
 
         FastMonoWriteBarriers = BindAdvanced(config, SectionNative,
             "Speed up script memory tracking", true,
@@ -799,10 +808,10 @@ internal static class Settings
 
         FastItemDeserializer = BindAdvanced(config, SectionMenuUi,
             "Speed up loading item data from server", true,
-            "When loading your stash, traders, or flea market results from the SPT server, vanilla creates fresh data-reading objects and re-inspects item layouts from scratch for every single item.\n"
-            + "What it changes: Caches item property maps and reuses data readers safely per thread.\n"
-            + "Impact: Menu/UI CPU (faster stash load, flea searches, and trader refreshes, with much less memory churn).\n"
-            + "Safety: Lossless (produces identical item objects). Default: ON. Recommended: Keep ON.",
+            "When loading item databases, quests, traders, stash, or flea market results from the SPT server, vanilla parses every response twice through a giant temporary JSON tree, re-scans 54 data converters for every field, and re-inspects item layouts from scratch.\n"
+            + "What it changes: Reads backend response envelopes in a single pass, caches JSON converter lookups per converter list, caches item property maps, and reuses data readers per thread.\n"
+            + "Impact: Startup + Menu/UI CPU (shorter cold boot, faster stash load, flea searches, and trader refreshes, with much less memory churn).\n"
+            + "Safety: Lossless (produces identical objects and tracks converter list changes automatically). Default: ON. Recommended: Keep ON.",
             85);
 
         FastWishlistEvents = BindAdvanced(config, SectionMenuUi,
@@ -894,16 +903,16 @@ internal static class Settings
 
         LoadingPriority = BindAdvanced(config, SectionLoading,
             "Background loading priority during raid load", LoadingPriorityMode.HighMapAndLoot,
-            "Temporarily raises Unity's background loading priority while the map loads (and optionally while loot files load), then restores the previous priority.\n"
+            "Temporarily raises Unity's background loading priority during initial game startup and while the map loads (and optionally while loot files load), then restores the previous priority.\n"
             + "Impact: Loading time (more of each loading frame goes to integrating loaded assets).\n"
             + "Safety: High (the previous priority is restored when loading ends, fails, or is cancelled). Default: High (map and loot). Recommended: High (map and loot).",
             90);
 
         LoadingFrameLimit = BindAdvanced(config, SectionLoading,
             "Raid loading frame limit (FPS, 0 for vanilla)", 240,
-            "Turns VSync off and sets this frame limit while the map loads, then restores your own frame limit and VSync. Values between 1 and 59 use 60.\n"
+            "Turns VSync off and sets this frame limit during initial game startup and while the map loads, then restores your own frame limit and VSync. Values between 1 and 59 use 60.\n"
             + "Impact: Loading time (the game's loading work runs once per frame, so a low frame cap slows loading).\n"
-            + "Safety: High (your settings are restored when loading ends; settings you change during loading are kept). Default: 240. Recommended: 240 (0 restores vanilla).",
+            + "Safety: High (your settings are restored when loading ends; settings you change during loading are kept; startup frame cap is skipped on Fika Headless). Default: 240. Recommended: 240 (0 restores vanilla).",
             85, new AcceptableValueRange<int>(0, 360));
 
         ExtraSceneLoadsInFlight = BindAdvanced(config, SectionLoading,
@@ -923,9 +932,9 @@ internal static class Settings
 
         SkipRedundantLoadingWork = BindAdvanced(config, SectionLoading,
             "Skip redundant raid loading work", true,
-            "Removes three kinds of wasted work during raid loading: requests for scene files that are built into the game and do not exist as separate files, repeated whole-map searches for bot zones while spawn points are created, and a forced memory cleanup inside the game's loading memory diagnostics.\n"
-            + "Impact: Loading time + CPU.\n"
-            + "Safety: Lossless (identical scenes, spawn points, and loading cleanups; the diagnostic reports memory without forcing a cleanup). Default: ON. Recommended: Keep ON.",
+            "Removes wasted work during startup, bundle loading, and raid loading: requests for built-in scene files that do not exist on disk, repeated whole-map bot zone searches while spawn points are created, per-asset frame yields while scanning loaded bundle names, 105 forced frame yields during startup shader registration, and logging-only full memory cleanups inside memory diagnostics.\n"
+            + "Impact: Startup + loading time + CPU.\n"
+            + "Safety: Lossless (identical scenes, bundles, shaders, spawn points, and real memory cleanups). Default: ON. Recommended: Keep ON.",
             70);
 
         RemoveBotSpawnWaits = BindAdvanced(config, SectionLoading,

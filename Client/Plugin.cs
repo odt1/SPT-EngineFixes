@@ -44,6 +44,7 @@ public sealed class Plugin : BaseUnityPlugin
     private bool _abortedForConflict;
     private bool _initialized;
     private bool _gameStartedHooked;
+    private bool _applicationQuitting;
 
     private void Awake()
     {
@@ -52,6 +53,8 @@ public sealed class Plugin : BaseUnityPlugin
         if (Chainloader.PluginInfos.ContainsKey(SmoothieGuid))
         {
             _abortedForConflict = true;
+            MonoRuntimePatches.RevertEarlyPreloaderPatchesIfLoaded(Logger);
+            TypeByNameCacheOpt.RevertPreloaderCacheIfLoaded(Logger);
             const string conflictMsg =
                 "EngineFixes supersedes Smoothie and cannot run alongside it. " +
                 "Remove BepInEx/plugins/Smoothie (or move it to plugins.disabled) and restart. " +
@@ -69,7 +72,11 @@ public sealed class Plugin : BaseUnityPlugin
                 "sections 3 and 8",
                 "BepInEx/plugins/FuckThisLoadingScreen",
                 ejectedWarnings))
+        {
+            MonoRuntimePatches.RevertEarlyPreloaderPatchesIfLoaded(Logger);
+            TypeByNameCacheOpt.RevertPreloaderCacheIfLoaded(Logger);
             return;
+        }
 
         if (!TryHandleSupersededPlugin(
                 FuckThesePhysicsGuid,
@@ -77,7 +84,11 @@ public sealed class Plugin : BaseUnityPlugin
                 "section 4",
                 "BepInEx/plugins/FuckThesePhysics",
                 ejectedWarnings))
+        {
+            MonoRuntimePatches.RevertEarlyPreloaderPatchesIfLoaded(Logger);
+            TypeByNameCacheOpt.RevertPreloaderCacheIfLoaded(Logger);
             return;
+        }
 
         if (!TryHandleSupersededPlugin(
                 FuckThisJitGuid,
@@ -87,19 +98,33 @@ public sealed class Plugin : BaseUnityPlugin
                 ejectedWarnings,
                 afterEject: () => NativeBridge.TrySilenceLegacyFtjNative(),
                 extraLogDetail: " (this also removes its idle native Mono profiler DLL from startup)"))
-            return;
-
-        Settings.Init(Config);
-
-        // Always reset A/B kill switch to false on startup so a previous benchmark never leaves fixes silently off.
-        if (Settings.DisableAllFixes.Value)
         {
-            Settings.DisableAllFixes.Value = false;
+            MonoRuntimePatches.RevertEarlyPreloaderPatchesIfLoaded(Logger);
+            TypeByNameCacheOpt.RevertPreloaderCacheIfLoaded(Logger);
+            return;
         }
 
-        RuntimeGate.Init(Logger);
-        for (int i = 0; i < ejectedWarnings.Count; i++)
-            RuntimeGate.QueueWarning(ejectedWarnings[i]);
+        try
+        {
+            Settings.Init(Config);
+
+            // Always reset A/B kill switch to false on startup so a previous benchmark never leaves fixes silently off.
+            if (Settings.DisableAllFixes.Value)
+            {
+                Settings.DisableAllFixes.Value = false;
+            }
+
+            RuntimeGate.Init(Logger);
+            for (int i = 0; i < ejectedWarnings.Count; i++)
+                RuntimeGate.QueueWarning(ejectedWarnings[i]);
+        }
+        catch
+        {
+            MonoRuntimePatches.RevertEarlyPreloaderPatchesIfLoaded(Logger);
+            TypeByNameCacheOpt.RevertPreloaderCacheIfLoaded(Logger);
+            throw;
+        }
+
         try
         {
             bool fikaInstalled = Chainloader.PluginInfos.ContainsKey(FikaCoreGuid)
@@ -127,6 +152,9 @@ public sealed class Plugin : BaseUnityPlugin
             // Pure-GPU native patches (LOD loop, shaders, lights, mip streaming) stay dormant on Headless;
             // Mono, core non-GPU loops (Nav/SMB/NotifyInvisible), UI RectTransform, and JobWait remain active.
             MonoRuntimePatches.Init(Logger);
+            TypeByNameCacheOpt.Init(_harmony, Logger);
+            if (!MonoRuntimePatches.IsTypeHashReady && !TypeByNameCacheOpt.IsAvailable)
+                RuntimeGate.MarkUnavailable(Settings.FastMonoTypeHash, "disabled: native type_hash and TypeByName cache unavailable");
             UnityLoopPatches.Init(Logger);
             if (!isHeadless)
             {
@@ -167,8 +195,10 @@ public sealed class Plugin : BaseUnityPlugin
             AssetPoolFixes.Init(_harmony, Logger);
             FrameAllocOpt.Init(_harmony, Logger);
             JitPrewarmOpt.Init(_harmony, Logger);
+            JsonPerfOpt.Init(_harmony, Logger);
             MenuUiOpt.Init(_harmony, Logger);
             LoadingFixes.Init(_harmony, Logger);
+            BundleLoadOpt.Init(_harmony, Logger);
             SceneLoadOpt.Init(_harmony, Logger);
             BotSpawnOpt.Init(_harmony, Logger);
             if (!isHeadless)
@@ -215,8 +245,10 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(AudioLoadingOpt.Shutdown);
         SafeCleanup(BotSpawnOpt.Shutdown);
         SafeCleanup(SceneLoadOpt.Shutdown);
+        SafeCleanup(BundleLoadOpt.Shutdown);
         SafeCleanup(LoadingFixes.Shutdown);
         SafeCleanup(MenuUiOpt.Shutdown);
+        SafeCleanup(JsonPerfOpt.Shutdown);
         SafeCleanup(JitPrewarmOpt.Shutdown);
         SafeCleanup(FrameAllocOpt.Shutdown);
         SafeCleanup(AssetPoolFixes.Shutdown);
@@ -247,6 +279,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(CameraCullTracker.ResetGlobalSuspend);
         }
 
+        SafeCleanup(() => TypeByNameCacheOpt.Shutdown(Logger));
         SafeCleanup(() => _harmony?.UnpatchSelf());
         _harmony = null;
 
@@ -292,6 +325,7 @@ public sealed class Plugin : BaseUnityPlugin
         {
             const string reason = "disabled: EngineFixesNative.dll missing";
             RuntimeGate.MarkUnavailable(Settings.EnableNativePatches, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastMonoTypeHash, reason);
             RuntimeGate.MarkUnavailable(Settings.FastMonoWriteBarriers, reason);
             RuntimeGate.MarkUnavailable(Settings.SkipMonoCoopGcStubs, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityCoreLoops, reason);
@@ -561,6 +595,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.SyncVolatileGates();
 
         MonoRuntimePatches.Apply(Logger);
+        TypeByNameCacheOpt.Apply(Logger);
         UnityLoopPatches.Apply(Logger);
         if (!RuntimeGate.IsHeadless)
         {
@@ -596,7 +631,9 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
             RaidGcController.Apply();
         JitPrewarmOpt.Apply();
+        JsonPerfOpt.Apply();
         LoadingFixes.Apply();
+        BundleLoadOpt.Apply();
         BotSpawnOpt.Apply();
         AudioLoadingOpt.Apply();
         JobBudgetOpt.Apply();
@@ -682,6 +719,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void OnApplicationQuit()
     {
+        _applicationQuitting = true;
         if (!_initialized || _abortedForConflict)
             return;
         SafeCleanup(JitPrewarmOpt.OnApplicationQuit);
@@ -718,11 +756,13 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(AudioLoadingOpt.Shutdown);
             SafeCleanup(BotSpawnOpt.Shutdown);
             SafeCleanup(SceneLoadOpt.Shutdown);
+            SafeCleanup(BundleLoadOpt.Shutdown);
             SafeCleanup(LoadingFixes.Shutdown);
 
             // 1. Shut down all managed systems symmetrically (each isolated so one failing teardown
             //    never skips Harmony.UnpatchSelf or native patch restoration below).
             SafeCleanup(MenuUiOpt.Shutdown);
+            SafeCleanup(JsonPerfOpt.Shutdown);
             SafeCleanup(JitPrewarmOpt.Shutdown);
             SafeCleanup(FrameAllocOpt.Shutdown);
             SafeCleanup(AssetPoolFixes.Shutdown);
@@ -753,6 +793,8 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(CameraCullTracker.ResetGlobalSuspend);
             }
 
+            SafeCleanup(() => TypeByNameCacheOpt.Shutdown(Logger));
+
             // 2. Unpatch all Harmony hooks owned by EngineFixes
             try
             {
@@ -767,25 +809,25 @@ public sealed class Plugin : BaseUnityPlugin
             // 3. Restore every native patch stop-the-world; keep cave pages mapped until OS exit
             //    so active worker threads returning from callees never UAF on VirtualFree.
             if (!RuntimeGate.IsHeadless)
-                UnityMipStreamingPatch.Shutdown(Logger);
-            UnityJobWaitPatch.Shutdown(Logger);
-            UnityUiPatches.Shutdown(Logger);
+                SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+            SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
+            SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
             if (!RuntimeGate.IsHeadless)
             {
-                UnityLightPatches.Shutdown(Logger);
-                UnityShaderPatches.Shutdown(Logger);
-                UnityLodLoopV2Patch.Shutdown(Logger);
+                SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
+                SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
+                SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
             }
-            UnityLoopPatches.Shutdown(Logger);
-            MonoRuntimePatches.Shutdown(Logger);
+            SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
+            SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger, _applicationQuitting));
 
-            NativePatchEngine.ClearCaveRegistry();
-            LodGroupNative.Reset();
+            SafeCleanup(NativePatchEngine.ClearCaveRegistry);
+            SafeCleanup(LodGroupNative.Reset);
             _initialized = false;
             _gameStartedHooked = false;
         }
 
-        RuntimeGate.ResetAll();
+        SafeCleanup(RuntimeGate.ResetAll);
     }
 
     private bool TryHandleSupersededPlugin(

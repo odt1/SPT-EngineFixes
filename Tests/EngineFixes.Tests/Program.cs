@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using EngineFixes.Preloader;
 using EngineFixes.Systems;
 #if HAS_MONOMOD
 using Cecil = Mono.Cecil;
@@ -74,6 +75,9 @@ internal static class Program
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe void EngineFixesCombineMipBatchesSse2(void* resultsPtr, ulong batchCount, ulong texCount);
 
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesMonoTypeHashSelfTest();
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
 
@@ -135,6 +139,13 @@ internal static class Program
         Run("Native PatchBytesSafe concurrent patchers + thread churn", TestNativePatchBytesSafeConcurrentAndChurn);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
         Run("Native CombineMipBatches AVX2 & SSE2 exact IEEE-754 parity", TestNativeMipCombineParity);
+        Run("Native MonoTypeHash soundness, collision stress & live mono-2.0-bdwgc.dll prologues", TestNativeMonoTypeHashAndPrologues);
+        Run("PreloaderConfig INI parser, BOM/comments & Settings.cs key parity", TestPreloaderConfigParser);
+        Run("TypeByNameCacheCore resolution order, lazy static index & single-log miss cache", TypeByNameCacheTests.TestResolutionSemanticsAndCache);
+        Run("TypeByNameCacheCore dynamic assembly visibility & concurrent stress", TypeByNameCacheTests.TestDynamicAssemblyVisibilityAndConcurrency);
+        Run("JsonEnvelopeScanner valid EFT JsonResponse envelopes & all JSON value shapes", JsonEnvelopeTests.TestValidEnvelopesAndAllDataShapes);
+        Run("JsonEnvelopeScanner fail-closed rejection on errors, bad escapes, overflow & nesting", JsonEnvelopeTests.TestFailClosedEdgeCases);
+        Run("JsonEnvelopeScanner parity against live /client/items JSON payload", JsonEnvelopeTests.TestRealItemsPayloadParityIfPresent);
         Run("JobBudgetMath spin ticks, sentinel, floor & ceiling clamp", JobBudgetTests.TestSpinTicksForBudget);
         Run("JobBudgetMath spin decision never extends EFT's loop and only applies when active", JobBudgetTests.TestSpinDecision);
 #if HAS_MONOMOD
@@ -159,6 +170,7 @@ internal static class Program
         Run("MipFixes FillIconWithNewSpriteAsync sprite factory anchor matches live game IL", MipFixesTests.TestFillFactoryAnchorMatchesLiveGameIl);
 #endif
         Run("Loading frame limit sentinels (0 vanilla, 1-59 -> 60, clamp 360) & priority/frame-cap wants", LoadingTests.TestFrameLimitSentinels);
+        Run("Loading cold-boot state machine (client, FIKA Headless, ChangeFramerate handoff, timeout)", LoadingTests.TestBootLoadingStateAndColdBootPolicy);
         Run("Loading lease restores only an unchanged applied value (external change wins)", LoadingTests.TestLeaseRestoresOnlyUnchangedValue);
         Run("Loading lease is level-triggered (live retarget, live off/on, foreign write)", LoadingTests.TestLeaseIsLevelTriggered);
         Run("SceneSchedulePolicy mode precedence (bounded beats parallel) & window clamp", LoadingTests.TestSceneModeResolution);
@@ -176,6 +188,7 @@ internal static class Program
         Run("SceneProbeIlPatcher single call site rewrite preserves async catch-leave", LoadingTests.TestSceneProbeIlRewrite);
         Run("SceneProbeIlPatcher rejects incompatible replacement signatures before touching IL", LoadingTests.TestSceneProbeIlRejectsIncompatibleReplacements);
         Run("SceneProbeIlPatcher rewrite matches the live scene coroutine IL", LoadingTests.TestSceneProbeIlLiveGame);
+        Run("EasyBundle post-allAssets yield & CollectAsync memory IL rewrites match live game IL", LoadingTests.TestBundleYieldAndCollectAsyncIlLiveGame);
 #endif
         Run("StreamableBundles LZ4 block decoder known vectors", StreamableBundleTests.TestLz4DecoderKnownVectors);
         Run("StreamableBundles LZ4 block decoder rejects malformed blocks", StreamableBundleTests.TestLz4DecoderRejectsMalformedBlocks);
@@ -2090,6 +2103,85 @@ internal static class Program
         Console.WriteLine($"       Verified UnityPlayer.dll (ts=0x{expUnityStamp:X8}, size=0x{expUnitySize:X}) and mono-2.0-bdwgc.dll (ts=0x{expMonoStamp:X8}, size=0x{expMonoSize:X})");
     }
 
+    private static void TestNativeMonoTypeHashAndPrologues()
+    {
+        Assert(EngineFixesMonoTypeHashSelfTest() == 1, "EngineFixesMonoTypeHashSelfTest returned failure");
+
+        string sptPath = ResolveSptPath();
+        string monoPath = Path.Combine(sptPath, "MonoBleedingEdge", "EmbedRuntime", "mono-2.0-bdwgc.dll");
+        if (!File.Exists(monoPath))
+        {
+            Console.WriteLine("       [SKIP] Live mono-2.0-bdwgc.dll prologue check (file not found under " + sptPath + ")");
+            return;
+        }
+
+        using FileStream fs = File.OpenRead(monoPath);
+        using PEReader pe = new(fs);
+
+        void VerifyRvaBytes(string label, int rva, byte[] expected)
+        {
+            PEMemoryBlock block = pe.GetSectionData(rva);
+            Assert(block.Length >= expected.Length, $"{label} RVA 0x{rva:X} out of section bounds");
+            byte[] actual = block.GetReader(0, expected.Length).ReadBytes(expected.Length);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                Assert(actual[i] == expected[i],
+                    $"{label} RVA 0x{rva:X} byte[{i}] mismatch: actual=0x{actual[i]:X2}, expected=0x{expected[i]:X2}");
+            }
+        }
+
+        VerifyRvaBytes("mono_get_root_domain", 0x0A71B0, new byte[] { 0x48, 0x8B, 0x05, 0x69, 0x9E, 0x6A, 0x00, 0xC3 });
+        VerifyRvaBytes("mono_domain_lock", 0x0A9F20, new byte[] { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x28, 0x00 });
+        VerifyRvaBytes("mono_domain_unlock", 0x0AA020, new byte[] { 0x83, 0x79, 0x28, 0x00, 0x74, 0x07 });
+        VerifyRvaBytes("mono_loader_lock", 0x153C10, new byte[] { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x3D });
+        VerifyRvaBytes("mono_loader_unlock", 0x153D70, new byte[] { 0x48, 0x83, 0xEC, 0x28, 0x83, 0x3D });
+        VerifyRvaBytes("mono_metadata_type_hash", 0x191450, new byte[] { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41, 0x08 });
+        VerifyRvaBytes("mono_metadata_type_equal", 0x192230, new byte[] { 0x45, 0x33, 0xC0, 0xE9, 0x28, 0xFD, 0xFF, 0xFF });
+        VerifyRvaBytes("rehash", 0x1B8C70, new byte[] { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10 });
+        Console.WriteLine("       Verified EngineFixesMonoTypeHashSelfTest + all 8 mono-2.0-bdwgc.dll RVA prologues");
+    }
+
+    private static void TestPreloaderConfigParser()
+    {
+        // Defaults on missing/empty config
+        EarlyPatchConfig def = PreloaderConfig.Parse(null);
+        Assert(def.EnableNativePatches && def.FastMonoTypeHash && def.FastMonoWriteBarriers && def.AnyEnabled,
+            "missing config defaults all early patches ON");
+
+        // UTF-8 BOM, comments, section isolation, case-insensitive bools
+        string sample = "\uFEFF# Header comment\r\n"
+            + "[7. Troubleshooting and Benchmarks]\r\n"
+            + "Enable core engine speedups = false\r\n"
+            + "Disable all fixes (A/B test) = true\r\n"
+            + "\r\n"
+            + "[1. Engine Core Optimizations]\r\n"
+            + "; comment line\r\n"
+            + "Enable core engine speedups = TRUE\r\n"
+            + "Speed up script reflection type lookup = False\r\n"
+            + "Speed up script memory tracking = true\r\n";
+        EarlyPatchConfig p1 = PreloaderConfig.Parse(sample);
+        Assert(p1.EnableNativePatches && !p1.FastMonoTypeHash && p1.FastMonoWriteBarriers,
+            "section isolation and individual toggles must match");
+        Assert(!p1.WantMonoTypeHash && p1.WantGcDirtyFastPath && p1.AnyEnabled,
+            "Want* helpers must reflect individual toggles");
+
+        // Master OFF suppresses both early patches
+        string masterOff = "[1. Engine Core Optimizations]\n"
+            + "Enable core engine speedups = false\n"
+            + "Speed up script reflection type lookup = true\n"
+            + "Speed up script memory tracking = true\n";
+        EarlyPatchConfig p2 = PreloaderConfig.Parse(masterOff);
+        Assert(!p2.EnableNativePatches && !p2.WantMonoTypeHash && !p2.WantGcDirtyFastPath && !p2.AnyEnabled,
+            "EnableNativePatches = false must suppress all early patches");
+
+        // Exact constant parity against Client/Config/Settings.cs
+        string settingsSrc = File.ReadAllText(Path.Combine(FindRepoRoot(), "Client", "Config", "Settings.cs"));
+        Assert(settingsSrc.Contains($"\"{PreloaderConfig.SectionNative}\""), "SectionNative constant must match Settings.cs");
+        Assert(settingsSrc.Contains($"\"{PreloaderConfig.KeyEnableNativePatches}\""), "KeyEnableNativePatches must match Settings.cs");
+        Assert(settingsSrc.Contains($"\"{PreloaderConfig.KeyFastMonoTypeHash}\""), "KeyFastMonoTypeHash must match Settings.cs");
+        Assert(settingsSrc.Contains($"\"{PreloaderConfig.KeyFastMonoWriteBarriers}\""), "KeyFastMonoWriteBarriers must match Settings.cs");
+    }
+
     private sealed class PeMetaIndex : IDisposable
     {
         private readonly FileStream _fs;
@@ -2233,6 +2325,11 @@ internal static class Program
         CheckM(asmCSharp, "EFT.GameWorld", "Awake", 0);
         CheckM(asmCSharp, "EFT.GameWorld", "OnGameStarted", 0);
         CheckM(asmCSharp, "EFT.GameWorld", "Dispose", 0);
+        CheckM(asmCSharp, "EFT.TarkovApplication", "OnApplicationLoaded", 0);
+        CheckM(asmCSharp, "EFT.AbstractApplication", "Awake", 0);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeVSync", 1);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeFramerate", 1);
+        CheckM(asmCSharp, "EFT.UI.PreloaderUI", "ShowErrorScreen", 3);
         CheckF(unityCore, "UnityEngine.Object", "m_CachedPtr");
         CheckF(unityCore, "UnityEngine.Rendering.CommandBuffer", "m_Ptr");
 
@@ -2513,8 +2610,14 @@ internal static class Program
         CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize", "TotalBytes");
         CheckF(sysDll, "Mono.Net.Security.BufferOffsetSize", "Complete");
         CheckF(mscorlibDll, "System.MulticastDelegate", "delegates");
+        CheckF(mscorlibDll, "System.Collections.ObjectModel.Collection`1", "items");
+        CheckF(mscorlibDll, "System.Collections.Generic.List`1", "_version");
         CheckF(newtonsoftDll, "Newtonsoft.Json.JsonSerializer", "_referenceResolver");
         CheckF(newtonsoftDll, "Newtonsoft.Json.JsonSerializer", "_converters");
+        CheckM(newtonsoftDll, "Newtonsoft.Json.JsonSerializer", "GetMatchingConverter", 2);
+        CheckM(newtonsoftDll, "Newtonsoft.Json.JsonConvert", "DeserializeObject", 3);
+        CheckM(newtonsoftDll, "Newtonsoft.Json.JsonConvert", "SerializeObject", 2);
+        CheckM(newtonsoftDll, "Newtonsoft.Json.JsonConvert", "SerializeObjectInternal", 3);
         CheckM(unityImgui, "UnityEngine.GUILayoutUtility", "Begin", 1);
         CheckF(unityImgui, "UnityEngine.GUILayoutGroup", "entries");
         CheckF(unityImgui, "UnityEngine.GUILayoutGroup", "isVertical");
@@ -2593,13 +2696,27 @@ internal static class Program
         CheckF(asmCSharp, "EFT.Impostors.ImpostorsRenderer", "_impostorsArray");
         CheckF(asmCSharp, "EFT.Impostors.ImpostorsDrawInstance", "_materialLoader");
 
-        // BotSpawnOpt, AudioLoadingOpt, JobBudgetOpt
+        // BotSpawnOpt, BundleLoadOpt, AudioLoadingOpt, JobBudgetOpt
         CheckM(asmCSharp, "EFT.Game.Spawning.SpawnPointsCollection", "CreateFromScene", 2);
         CheckM(asmCSharp, "EFT.Game.Spawning.SpawnPointsCollection", "FixSpawns", 4, new[] { "logger", "markers", "zones", "parameters" });
         CheckM(asmCSharp, "EFT.Game.Spawning.SpawnPointMarker", "Create", 2);
         CheckM(asmCSharp, "FindObjectsProxy", "FindUnityObjectsOfType", 0);
         CheckM(asmCSharp, "InGameMemoryManagement", "Collect", 5);
+        CheckM(asmCSharp, "InGameMemoryManagement", "CollectAsync", 0);
         CheckM(asmCSharp, "InGameMemoryManagement", "GetTotalAllocatedMemoryGB", 0);
+        CheckM(asmCSharp, "Diz.Resources.EasyBundle", "LoadingCoroutine", 0);
+        CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "Yield", 2);
+        CheckM(asmCSharp, "ShadersFinder", "InitShadersDictionary", 0);
+        CheckF(asmCSharp, "ShadersFinder", "SHADERS");
+        CheckF(asmCSharp, "ShadersFinder", "_isInited");
+        CheckM(asmCSharp, "HTTPTransportManager", "ParseResponseToText", 2);
+        CheckM(asmCSharp, "EFT.UnparsedDataConverter", "WriteJson", 3);
+        CheckF(asmCSharp, "EFT.EftJsonConverters", "Converters");
+        CheckF(asmCSharp, "JsonResponse", "err");
+        CheckF(asmCSharp, "JsonResponse", "errmsg");
+        CheckF(asmCSharp, "JsonResponse", "data");
+        CheckF(asmCSharp, "JsonResponse", "crc");
+        CheckF(asmCSharp, "UnparsedData", "JToken");
         CheckM(asmCSharp, "BotProfileClient", "LoadBots", 1);
         CheckM(asmCSharp, "DebugBotData", "Load", 0);
         CheckM(asmCSharp, "Audio.SpatialSystem.AudioBakeDataReader", "get_HasReachedMaxIterationsPerFrame", 0);
@@ -2623,6 +2740,12 @@ internal static class Program
         CheckM(asmCSharp, "EFT.TarkovApplication", "GamePrepare", 1, new[] { "isRaid" });
         CheckM(asmCSharp, "EFT.TarkovApplication", "NetworkGameCreateJob", 4);
         CheckM(asmCSharp, "EFT.TarkovApplication", "ComebackToMainMenu", 0);
+        CheckM(asmCSharp, "EFT.TarkovApplication", "OnApplicationLoaded", 0);
+        CheckM(asmCSharp, "EFT.AbstractApplication", "Awake", 0);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeVSync", 1);
+        CheckM(asmCSharp, "EFT.Settings.Graphics.GraphicsSettingsController", "ChangeFramerate", 1);
+        CheckM(asmCSharp, "EFT.UI.PreloaderUI", "ShowErrorScreen", 3);
+        CheckM(asmCSharp, "EFT.UI.PreloaderUI", "ShowCriticalErrorScreen", 4);
         CheckM(asmCSharp, "EFT.Utilities.ClientMetricsEvents", "SetGameStarted", 0);
         CheckM(asmCSharp, "EFT.ObjectsFactory", "LoadBundlesAndCreatePools", 6, new[] { "pools" });
         CheckM(asmCSharp, "EFT.BaseLocalGame`1", "SpawnLoot", 1);

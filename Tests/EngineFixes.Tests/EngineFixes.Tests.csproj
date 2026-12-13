@@ -29,6 +29,8 @@
     <Compile Include="..\..\Client\Systems\FrameCapPolicy.cs" Link="Shared\FrameCapPolicy.cs" />
     <Compile Include="..\..\Client\Systems\SceneSchedulePolicy.cs" Link="Shared\SceneSchedulePolicy.cs" />
     <Compile Include="..\..\Client\Core\LoadingScopeCore.cs" Link="Shared\LoadingScopeCore.cs" />
+    <Compile Include="..\..\Client\Core\TypeByNameCacheCore.cs" Link="Shared\TypeByNameCacheCore.cs" />
+    <Compile Include="..\..\Client\Core\JsonEnvelopeScanner.cs" Link="Shared\JsonEnvelopeScanner.cs" />
     <Compile Include="..\..\Client\Systems\UnityBundleReader.cs" Link="Shared\UnityBundleReader.cs" />
     <Compile Include="..\..\Client\Systems\FlagPatchStream.cs" Link="Shared\FlagPatchStream.cs" />
     <Compile Include="..\..\Client\Systems\StreamableBundleIndex.cs" Link="Shared\StreamableBundleIndex.cs" />
@@ -40,6 +42,7 @@
     <Compile Include="..\..\Client\Core\JitPrewarm\JitReflectionKeys.cs" Link="Shared\JitReflectionKeys.cs" />
     <Compile Include="..\..\Client\Core\JitPrewarm\JitMethodStore.cs" Link="Shared\JitMethodStore.cs" />
     <Compile Include="..\..\Client\Core\JitPrewarm\JitMethodStoreFile.cs" Link="Shared\JitMethodStoreFile.cs" />
+    <Compile Include="..\..\Preloader\PreloaderConfig.cs" Link="Shared\PreloaderConfig.cs" />
   </ItemGroup>
 
   <PropertyGroup Condition="Exists('$(SptRoot)BepInEx\core\Mono.Cecil.dll') and Exists('$(SptRoot)BepInEx\core\MonoMod.Utils.dll')">

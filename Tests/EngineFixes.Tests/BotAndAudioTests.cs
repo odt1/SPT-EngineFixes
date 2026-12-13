@@ -304,6 +304,30 @@ internal static class BotAndAudioTests
         Check(Apply(collect, il => BotAudioIlPatcher.ReplaceCalls(il, memory.FullName, "GetTotalAllocatedMemoryGB", 0, null, floatHook, 2)) == 2,
             "InGameMemoryManagement.Collect must contain exactly two GetTotalAllocatedMemoryGB calls");
 
+        MethodDefinition collectAsync = One(
+            One(memory.NestedTypes.Where(t => t.Name == "CG_CollectAsync"), "CollectAsync state machine")
+                .Methods.Where(m => m.Name == "MoveNext"),
+            "CollectAsync MoveNext");
+        Check(Apply(collectAsync, il => BotAudioIlPatcher.ReplaceCalls(il, memory.FullName, "GetTotalAllocatedMemoryGB", 0, null, floatHook, 2)) == 2,
+            "InGameMemoryManagement.CollectAsync MoveNext must contain exactly two GetTotalAllocatedMemoryGB calls");
+
+        TypeDefinition easyBundle = Type("EasyBundle");
+        MethodDefinition loadingCoroutine = One(
+            One(easyBundle.NestedTypes.Where(t => t.Name == "CG_LoadingCoroutine"), "EasyBundle.LoadingCoroutine state machine")
+                .Methods.Where(m => m.Name == "MoveNext"),
+            "EasyBundle.LoadingCoroutine MoveNext");
+        MethodInfo yieldHook = typeof(BotAndAudioTests).GetMethod(nameof(SampleHookYield), BindingFlags.Static | BindingFlags.NonPublic)!;
+        Check(Apply(loadingCoroutine, il => BotAudioIlPatcher.ReplaceSingleCallAfterAnchor(
+                il,
+                "UnityEngine.AssetBundleRequest",
+                "get_allAssets",
+                "Diz.Jobs.JobScheduler",
+                "Yield",
+                2,
+                2,
+                yieldHook)) == 1,
+            "EasyBundle.LoadingCoroutine MoveNext must contain exactly 2 Yield(2) calls before and 1 after get_allAssets");
+
         MethodDefinition reader = One(Type("AudioBakeDataReader").Methods.Where(m => m.Name == "get_HasReachedMaxIterationsPerFrame"), "getter");
         Check(Apply(reader, il => BotAudioIlPatcher.ReplaceConstantFeedingRem(il, 300, divisor)) == 1,
             "AudioBakeDataReader.HasReachedMaxIterationsPerFrame must contain exactly one modulo-300 divisor");
@@ -317,5 +341,7 @@ internal static class BotAndAudioTests
     }
 
     private static float SampleHookFloat() => 0f;
+
+    private static object? SampleHookYield(int priority, object yield) => null;
 #endif
 }

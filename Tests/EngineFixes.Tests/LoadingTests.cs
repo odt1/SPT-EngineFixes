@@ -53,6 +53,49 @@ internal static class LoadingTests
         Check(FrameCapPolicy.WantsPriority(1, 0, false), "a map scope always holds priority");
         Check(!FrameCapPolicy.WantsPriority(0, 1, false), "a loot scope alone does not hold priority in map-only modes");
         Check(FrameCapPolicy.WantsPriority(0, 1, true), "a loot scope keeps priority after the map scope closed in map-and-loot modes");
+
+        Check(FrameCapPolicy.WantsFrameCap(0, bootFrameCapActive: true, 240), "cold boot frame cap wants frame cap when limit > 0");
+        Check(!FrameCapPolicy.WantsFrameCap(0, bootFrameCapActive: true, 0), "cold boot frame cap respects 0 vanilla sentinel");
+        Check(FrameCapPolicy.WantsPriority(0, 0, includeLoot: false, bootPriorityActive: true), "cold boot priority holds priority even without map/loot scopes");
+    }
+
+    internal static void TestBootLoadingStateAndColdBootPolicy()
+    {
+        // Normal client cold boot: priority on immediately -> frame cap on at TarkovApplication.Awake ->
+        // frame cap disarms cleanly when GraphicsSettingsController.ChangeFramerate runs -> priority ends at OnApplicationLoaded.
+        var state = new BootLoadingState();
+        Check(!state.AnyActive && !state.Ended, "default state is inactive");
+
+        state.Start(nowTicks: 1000, timeoutTicks: 500);
+        Check(state.PriorityActive && !state.FrameCapActive && !state.Ended && state.AnyActive, "Start enables priority only before TarkovApplication.Awake");
+
+        Check(state.OnApplicationAwake(isHeadless: false), "client TarkovApplication.Awake arms boot frame cap");
+        Check(state.PriorityActive && state.FrameCapActive, "both priority and frame cap active during cold boot");
+        Check(!state.OnApplicationAwake(isHeadless: false), "duplicate Awake is a no-op");
+
+        Check(state.OnGameAppliedFramerate(), "GraphicsSettingsController.ChangeFramerate disarms boot frame cap");
+        Check(state.PriorityActive && !state.FrameCapActive && !state.Ended, "priority stays active until OnApplicationLoaded");
+        Check(!state.OnGameAppliedFramerate(), "second ChangeFramerate is a no-op");
+
+        Check(state.End(), "OnApplicationLoaded ends cold-boot window");
+        Check(!state.AnyActive && state.Ended, "ended boot state clears both flags");
+        Check(!state.End(), "second End is a no-op");
+        Check(!state.OnApplicationAwake(isHeadless: false), "Awake after End does not re-arm");
+
+        // FIKA Headless: priority activates, frame cap NEVER activates.
+        var headless = new BootLoadingState();
+        headless.Start(nowTicks: 2000, timeoutTicks: 500);
+        Check(!headless.OnApplicationAwake(isHeadless: true), "headless never arms boot frame cap");
+        Check(headless.PriorityActive && !headless.FrameCapActive, "headless keeps priority active and frame cap off");
+        Check(headless.End() && !headless.AnyActive && headless.Ended, "headless ends cleanly at OnApplicationLoaded");
+
+        // Safety timeout ends both priority and frame cap deterministically.
+        var timedOut = new BootLoadingState();
+        timedOut.Start(nowTicks: 10_000, timeoutTicks: 1_000);
+        timedOut.OnApplicationAwake(isHeadless: false);
+        Check(!timedOut.Tick(10_999), "not timed out before deadline");
+        Check(timedOut.Tick(11_000), "times out at deadline");
+        Check(!timedOut.AnyActive && timedOut.Ended, "timeout clears priority and frame cap");
     }
 
     internal static void TestLeaseRestoresOnlyUnchangedValue()
@@ -870,6 +913,140 @@ internal static class LoadingTests
         for (int i = 0; i < shapeAfter.Length; i++)
             Check(shapeAfter[i].SequenceEqual(shapeBefore[i], ReferenceEqualityComparer.Instance), "live handler " + i + " boundaries and catch exit unchanged");
         Console.WriteLine("       Verified scene probe rewrite against live Assembly-CSharp.dll");
+    }
+
+    private sealed class FakeBundleYieldHost
+    {
+        public static void AnchorAllAssets() { }
+        public static int YieldStub(int a, object? b) => a;
+        public static int YieldReplacement(int a, object? b) => a + 1;
+
+        public static int ValidShape()
+        {
+            int x = YieldStub(1, null);
+            x += YieldStub(2, null);
+            AnchorAllAssets();
+            x += YieldStub(3, null);
+            return x;
+        }
+
+        public static int ForeignTwoPostAnchor()
+        {
+            int x = YieldStub(1, null);
+            x += YieldStub(2, null);
+            AnchorAllAssets();
+            x += YieldStub(3, null);
+            x += YieldStub(4, null);
+            return x;
+        }
+
+        public static int ForeignOnePreAnchor()
+        {
+            int x = YieldStub(1, null);
+            AnchorAllAssets();
+            x += YieldStub(2, null);
+            return x;
+        }
+    }
+
+    private static float MeasureMemoryStub() => 0f;
+
+    internal static void TestBundleYieldAndCollectAsyncIlLiveGame()
+    {
+        // 1. Synthetic valid + foreign shape fail-closed tests.
+        string selfDll = typeof(LoadingTests).Assembly.Location;
+        MethodInfo replacement = typeof(FakeBundleYieldHost).GetMethod(nameof(FakeBundleYieldHost.YieldReplacement))!;
+        string hostName = typeof(FakeBundleYieldHost).FullName!;
+
+        using (Cecil.AssemblyDefinition selfAsm = Cecil.AssemblyDefinition.ReadAssembly(selfDll))
+        {
+            Cecil.TypeDefinition owner = selfAsm.MainModule.GetType(typeof(LoadingTests).FullName);
+            Cecil.TypeDefinition host = owner.NestedTypes.Single(t => t.Name == nameof(FakeBundleYieldHost));
+
+            int RunReplace(string methodName)
+            {
+                Cecil.MethodDefinition m = host.Methods.Single(x => x.Name == methodName);
+                int count = 0;
+                using var ctx = new ILContext(m);
+                ctx.Invoke(il => count = BotAudioIlPatcher.ReplaceSingleCallAfterAnchor(
+                    il, hostName, nameof(FakeBundleYieldHost.AnchorAllAssets),
+                    hostName, nameof(FakeBundleYieldHost.YieldStub), 2, 2, replacement));
+                return count;
+            }
+
+            Check(RunReplace(nameof(FakeBundleYieldHost.ValidShape)) == 1, "valid 2-before / 1-after shape replaces exactly 1 call");
+            Cecil.MethodDefinition validM = host.Methods.Single(x => x.Name == nameof(FakeBundleYieldHost.ValidShape));
+            int remainingStub = validM.Body.Instructions.Count(i => i.Operand is Cecil.MethodReference mr && mr.Name == nameof(FakeBundleYieldHost.YieldStub));
+            int replacedCalls = validM.Body.Instructions.Count(i => i.Operand is Cecil.MethodReference mr && mr.Name == nameof(FakeBundleYieldHost.YieldReplacement));
+            Check(remainingStub == 2 && replacedCalls == 1, "only the post-anchor yield is replaced; the two pre-anchor yields stay untouched");
+
+            Check(RunReplace(nameof(FakeBundleYieldHost.ForeignTwoPostAnchor)) == 0, "two post-anchor yields fail closed");
+            Check(RunReplace(nameof(FakeBundleYieldHost.ForeignOnePreAnchor)) == 0, "wrong pre-anchor yield count fails closed");
+        }
+
+        // 2. Live Assembly-CSharp.dll verification for EasyBundle.LoadingCoroutine & InGameMemoryManagement.CollectAsync.
+        string? managed = LiveManagedAssembly();
+        if (managed == null)
+        {
+            Console.WriteLine("       [SKIP] Live Assembly-CSharp.dll EasyBundle/CollectAsync IL verification (SPT Managed dir not found)");
+            return;
+        }
+
+        using Cecil.AssemblyDefinition game = Cecil.AssemblyDefinition.ReadAssembly(managed);
+
+        // EasyBundle.LoadingCoroutine MoveNext
+        Cecil.TypeDefinition easyBundle = game.MainModule.GetType("Diz.Resources.EasyBundle");
+        Cecil.MethodDefinition loadingCoro = easyBundle.Methods.Single(m => m.Name == "LoadingCoroutine" && m.Parameters.Count == 0);
+        Cecil.CustomAttribute bundleSmAttr = loadingCoro.CustomAttributes.Single(a => a.AttributeType.Name == nameof(AsyncStateMachineAttribute));
+        Cecil.TypeDefinition bundleMachine = ((Cecil.TypeReference)bundleSmAttr.ConstructorArguments[0].Value).Resolve();
+        Cecil.MethodDefinition bundleMoveNext = bundleMachine.Methods.Single(m => m.Name == "MoveNext");
+        object?[][] bundleHandlersBefore = HandlerShape(bundleMoveNext);
+        int bundleInsBefore = bundleMoveNext.Body.Instructions.Count;
+
+        int bundleReplaced = 0;
+        using (var ctx = new ILContext(bundleMoveNext))
+        {
+            ctx.Invoke(il => bundleReplaced = BotAudioIlPatcher.ReplaceSingleCallAfterAnchor(
+                il,
+                anchorDeclaringType: "UnityEngine.AssetBundleRequest",
+                anchorMethodName: "get_allAssets",
+                targetDeclaringType: "Diz.Jobs.JobScheduler",
+                targetMethodName: "Yield",
+                targetParamCount: 2,
+                expectedTargetsBeforeAnchor: 2,
+                replacement: replacement));
+        }
+
+        Check(bundleReplaced == 1, "live EasyBundle.LoadingCoroutine has exact 2-before / 1-after get_allAssets JobScheduler.Yield shape");
+        Check(bundleMoveNext.Body.Instructions.Count == bundleInsBefore, "1-for-1 call operand replacement changes zero instruction counts");
+        object?[][] bundleHandlersAfter = HandlerShape(bundleMoveNext);
+        Check(bundleHandlersAfter.Length == bundleHandlersBefore.Length, "EasyBundle exception handler count preserved");
+        for (int i = 0; i < bundleHandlersAfter.Length; i++)
+            Check(bundleHandlersAfter[i].SequenceEqual(bundleHandlersBefore[i], ReferenceEqualityComparer.Instance), "EasyBundle handler " + i + " preserved");
+
+        // InGameMemoryManagement.CollectAsync MoveNext
+        Cecil.TypeDefinition memType = game.MainModule.GetType("InGameMemoryManagement");
+        Cecil.MethodDefinition collectAsync = memType.Methods.Single(m => m.Name == "CollectAsync" && m.Parameters.Count == 0);
+        Cecil.CustomAttribute memSmAttr = collectAsync.CustomAttributes.Single(a => a.AttributeType.Name == nameof(AsyncStateMachineAttribute));
+        Cecil.TypeDefinition memMachine = ((Cecil.TypeReference)memSmAttr.ConstructorArguments[0].Value).Resolve();
+        Cecil.MethodDefinition memMoveNext = memMachine.Methods.Single(m => m.Name == "MoveNext");
+        object?[][] memHandlersBefore = HandlerShape(memMoveNext);
+        MethodInfo memReplacement = typeof(LoadingTests).GetMethod(nameof(MeasureMemoryStub), BindingFlags.Static | BindingFlags.NonPublic)!;
+
+        int memReplaced = 0;
+        using (var ctx = new ILContext(memMoveNext))
+        {
+            ctx.Invoke(il => memReplaced = BotAudioIlPatcher.ReplaceCalls(
+                il, "InGameMemoryManagement", "GetTotalAllocatedMemoryGB", 0, null, memReplacement, expected: 2));
+        }
+
+        Check(memReplaced == 2, "live InGameMemoryManagement.CollectAsync has exactly 2 GetTotalAllocatedMemoryGB calls");
+        object?[][] memHandlersAfter = HandlerShape(memMoveNext);
+        Check(memHandlersAfter.Length == memHandlersBefore.Length, "CollectAsync exception handler count preserved");
+        for (int i = 0; i < memHandlersAfter.Length; i++)
+            Check(memHandlersAfter[i].SequenceEqual(memHandlersBefore[i], ReferenceEqualityComparer.Instance), "CollectAsync handler " + i + " preserved");
+
+        Console.WriteLine("       Verified EasyBundle.LoadingCoroutine & InGameMemoryManagement.CollectAsync IL rewrites against live Assembly-CSharp.dll");
     }
 #endif
 }

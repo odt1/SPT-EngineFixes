@@ -110,6 +110,23 @@ internal static class NativeBridge
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern ulong EngineFixesJitDroppedCount();
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesMonoTypeHashInit(IntPtr monoBase);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesMonoTypeHashIsEnabled();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EngineFixesMonoTypeHashSetEnabled(
+        int enabled,
+        out uint outInUse,
+        out uint outTableSize,
+        out uint outMaxChainBefore,
+        out uint outMaxChainAfter);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr EngineFixesMonoTypeHashLastError();
+
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void FtjSetIntDelegate(int value);
 
@@ -180,6 +197,11 @@ internal static class NativeBridge
             CpuFeatures = 0;
             log.LogError($"[NativeBridge] Failed to initialize {DllName}: {ex.Message}");
         }
+    }
+
+    public static IntPtr GetModuleHandle(string moduleName)
+    {
+        return string.IsNullOrEmpty(moduleName) ? IntPtr.Zero : GetModuleHandleW(moduleName);
     }
 
     /// <summary>
@@ -539,6 +561,181 @@ internal static class NativeBridge
         catch
         {
             return 0UL;
+        }
+    }
+
+    public static bool TryMonoTypeHashInit(IntPtr monoBase, out string error)
+    {
+        error = string.Empty;
+        if (!Available || monoBase == IntPtr.Zero)
+        {
+            error = !Available ? $"{DllName} is not loaded." : "mono-2.0-bdwgc.dll base is zero.";
+            return false;
+        }
+
+        try
+        {
+            if (EngineFixesMonoTypeHashInit(monoBase) != 0)
+                return true;
+
+            IntPtr msgPtr = EngineFixesMonoTypeHashLastError();
+            error = msgPtr != IntPtr.Zero
+                ? (Marshal.PtrToStringUTF8(msgPtr) ?? "EngineFixesMonoTypeHashInit failed.")
+                : "EngineFixesMonoTypeHashInit failed.";
+            return false;
+        }
+        catch (EntryPointNotFoundException ex)
+        {
+            error = $"MonoTypeHash export missing in {DllName}: {ex.Message}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+    }
+
+    public static bool MonoTypeHashIsEnabled()
+    {
+        if (!Available)
+            return false;
+        try
+        {
+            return EngineFixesMonoTypeHashIsEnabled() != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryMonoTypeHashSetEnabled(
+        bool enabled,
+        out uint inUse,
+        out uint tableSize,
+        out uint maxChainBefore,
+        out uint maxChainAfter,
+        out string error)
+    {
+        inUse = 0u;
+        tableSize = 0u;
+        maxChainBefore = 0u;
+        maxChainAfter = 0u;
+        error = string.Empty;
+
+        if (!Available)
+        {
+            error = $"{DllName} is not loaded.";
+            return false;
+        }
+        if (!RuntimeGate.IsMainThread)
+        {
+            error = "EngineFixesMonoTypeHashSetEnabled must be called on the main thread.";
+            return false;
+        }
+
+        try
+        {
+            if (EngineFixesMonoTypeHashSetEnabled(
+                enabled ? 1 : 0,
+                out inUse,
+                out tableSize,
+                out maxChainBefore,
+                out maxChainAfter) != 0)
+            {
+                return true;
+            }
+
+            IntPtr msgPtr = EngineFixesMonoTypeHashLastError();
+            error = msgPtr != IntPtr.Zero
+                ? (Marshal.PtrToStringUTF8(msgPtr) ?? "EngineFixesMonoTypeHashSetEnabled failed.")
+                : "EngineFixesMonoTypeHashSetEnabled failed.";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Best-effort cleanup of any early Mono patches applied by ODT-EngineFixes.Preloader.dll
+    /// when Plugin.Awake() aborts early (e.g. Smoothie conflict) before NativeBridge.Init().
+    /// </summary>
+    public static unsafe bool TryRevertEarlyPreloaderPatches(
+        IntPtr monoBase,
+        bool revertGcDirty,
+        long gcDirtyRva,
+        byte[] gcDirtyOriginal,
+        byte[] gcDirtyPatched,
+        out bool revertedTypeHash,
+        out bool revertedGcDirty)
+    {
+        revertedTypeHash = false;
+        revertedGcDirty = false;
+
+        try
+        {
+            IntPtr nativeMod = GetModuleHandleW(DllName);
+            if (nativeMod == IntPtr.Zero)
+                return false;
+
+            try
+            {
+                if (EngineFixesMonoTypeHashIsEnabled() != 0)
+                {
+                    if (EngineFixesMonoTypeHashSetEnabled(0, out _, out _, out _, out _) != 0)
+                        revertedTypeHash = true;
+                }
+            }
+            catch
+            {
+                // Ignore if export missing or not initialized.
+            }
+
+            if (revertGcDirty && monoBase != IntPtr.Zero)
+            {
+                IntPtr target = new IntPtr(monoBase.ToInt64() + gcDirtyRva);
+                if (NativePatchEngine.VerifyBytes(target, gcDirtyPatched))
+                {
+                    MonoGcToggleDelegate? gcDisable = null;
+                    MonoGcToggleDelegate? gcEnable = null;
+                    IntPtr pDisable = GetProcAddress(monoBase, "mono_unity_gc_disable");
+                    IntPtr pEnable = GetProcAddress(monoBase, "mono_unity_gc_enable");
+                    if (pDisable != IntPtr.Zero && pEnable != IntPtr.Zero)
+                    {
+                        gcDisable = Marshal.GetDelegateForFunctionPointer<MonoGcToggleDelegate>(pDisable);
+                        gcEnable = Marshal.GetDelegateForFunctionPointer<MonoGcToggleDelegate>(pEnable);
+                    }
+
+                    bool paused = false;
+                    if (gcDisable != null && gcEnable != null)
+                    {
+                        gcDisable();
+                        paused = true;
+                    }
+                    try
+                    {
+                        fixed (byte* pOrig = gcDirtyOriginal)
+                        {
+                            revertedGcDirty = EngineFixesPatchBytesSafe(target.ToPointer(), pOrig, (UIntPtr)gcDirtyOriginal.Length) != 0;
+                        }
+                    }
+                    finally
+                    {
+                        if (paused)
+                            gcEnable!();
+                    }
+                }
+            }
+
+            return revertedTypeHash || revertedGcDirty;
+        }
+        catch
+        {
+            return false;
         }
     }
 

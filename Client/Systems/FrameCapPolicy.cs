@@ -100,10 +100,89 @@ internal static class FrameCapPolicy
     /// <summary>The frame limit override holds only while a map load scope is open and a limit is configured.</summary>
     public static bool WantsFrameCap(int mapLeases, int resolvedLimit) => mapLeases > 0 && resolvedLimit > 0;
 
+    /// <summary>The frame limit override holds while a map load scope or cold-boot frame-cap window is open and a limit is configured.</summary>
+    public static bool WantsFrameCap(int mapLeases, bool bootFrameCapActive, int resolvedLimit)
+        => (mapLeases > 0 || bootFrameCapActive) && resolvedLimit > 0;
+
     /// <summary>
     /// The priority override holds while a map scope is open, and through a loot-bundle scope only when the
     /// selected mode includes loot.
     /// </summary>
     public static bool WantsPriority(int mapLeases, int lootLeases, bool includeLoot)
         => mapLeases > 0 || (includeLoot && lootLeases > 0);
+
+    /// <summary>
+    /// The priority override holds during cold boot, while a map scope is open, and through a loot-bundle scope
+    /// when the selected mode includes loot.
+    /// </summary>
+    public static bool WantsPriority(int mapLeases, int lootLeases, bool includeLoot, bool bootPriorityActive)
+        => bootPriorityActive || mapLeases > 0 || (includeLoot && lootLeases > 0);
+}
+
+/// <summary>
+/// Pure state machine tracking the bounded cold-boot loading window from plugin startup until
+/// <c>TarkovApplication.OnApplicationLoaded()</c> (or error screen / raid start / timeout / shutdown).
+/// On FIKA Headless, <see cref="FrameCapActive"/> never activates so headless frame limiters stay untouched.
+/// </summary>
+internal struct BootLoadingState
+{
+    private long _startedAtTicks;
+    private long _timeoutTicks;
+
+    public bool PriorityActive { get; private set; }
+    public bool FrameCapActive { get; private set; }
+    public bool Ended { get; private set; }
+
+    public bool AnyActive => PriorityActive || FrameCapActive;
+
+    public void Start(long nowTicks, long timeoutTicks)
+    {
+        _startedAtTicks = nowTicks;
+        _timeoutTicks = timeoutTicks > 0 ? timeoutTicks : 1L;
+        PriorityActive = true;
+        FrameCapActive = false;
+        Ended = false;
+    }
+
+    public bool OnApplicationAwake(bool isHeadless)
+    {
+        if (Ended || !PriorityActive || isHeadless || FrameCapActive)
+            return false;
+
+        FrameCapActive = true;
+        return true;
+    }
+
+    /// <summary>
+    /// EFT's <c>GraphicsSettingsController.ChangeFramerate</c> just applied the player's real saved
+    /// lobby framerate and VSync settings; stop the boot frame cap without restoring pre-settings defaults.
+    /// </summary>
+    public bool OnGameAppliedFramerate()
+    {
+        if (!FrameCapActive)
+            return false;
+
+        FrameCapActive = false;
+        return true;
+    }
+
+    public bool Tick(long nowTicks)
+    {
+        if (Ended || !AnyActive)
+            return false;
+
+        if (nowTicks - _startedAtTicks >= _timeoutTicks)
+            return End();
+
+        return false;
+    }
+
+    public bool End()
+    {
+        bool wasActive = AnyActive;
+        PriorityActive = false;
+        FrameCapActive = false;
+        Ended = true;
+        return wasActive;
+    }
 }

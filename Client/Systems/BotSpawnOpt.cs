@@ -25,8 +25,9 @@ namespace EngineFixes.Systems;
 /// that <c>CreateFromScene</c> just discovered, as long as every zone in it is still live. Yields (installs nothing of this
 /// part) when The Bot Loading Freeze Fix, which replaces the same call, is loaded.</description></item>
 /// <item><description><b>Non-collecting diagnostic memory measurement</b> (<see cref="Settings.SkipRedundantLoadingWork"/>): the
-/// two <c>GetTotalAllocatedMemoryGB</c> calls in <c>InGameMemoryManagement.Collect(5)</c> (which force a full collection to
-/// read the heap size) become <c>GC.GetTotalMemory(false)</c> while a raid loads. EFT's units (MiB) are kept.</description></item>
+/// two <c>GetTotalAllocatedMemoryGB</c> calls in <c>InGameMemoryManagement.Collect(5)</c> and
+/// <c>InGameMemoryManagement.CollectAsync()</c> (which force a full stop-the-world collection solely to log before/after
+/// heap size) become <c>GC.GetTotalMemory(false)</c> across cold boot, raid loads, and menu cleanups. EFT's units (MiB) are kept.</description></item>
 /// <item><description><b>Bot profile preload delay</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): the single
 /// <c>Task.Delay(500)</c> in <c>BotProfileClient.LoadBots</c> becomes 1 ms while a raid loads.</description></item>
 /// <item><description><b>Missing <c>DebugBotData.txt</c> cache</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): a skipping
@@ -87,6 +88,7 @@ internal static class BotSpawnOpt
     // Whether each IL manipulator found its exact expected call site (they run inside harmony.Patch).
     private static volatile bool _markerMatched;
     private static bool _memoryMatched;
+    private static bool _memoryAsyncMatched;
     private static bool _delayMatched;
 
     private static ManualLogSource? _log;
@@ -95,6 +97,7 @@ internal static class BotSpawnOpt
     // Which parts installed (their targets matched the verified signatures).
     private static bool _zonesPatched;
     private static bool _memoryPatched;
+    private static bool _memoryAsyncPatched;
     private static bool _delayPatched;
     private static bool _debugCachePatched;
 
@@ -116,9 +119,14 @@ internal static class BotSpawnOpt
             return;
         _initialized = true;
         _log = log;
+        _markerMatched = false;
+        _memoryMatched = false;
+        _memoryAsyncMatched = false;
+        _delayMatched = false;
 
         _zonesPatched = !YieldsSpawnZones() && TryInstall(nameof(InstallSpawnZones), InstallSpawnZones, harmony) && _markerMatched;
         _memoryPatched = TryInstall(nameof(InstallMemoryMeasurement), InstallMemoryMeasurement, harmony) && _memoryMatched;
+        _memoryAsyncPatched = TryInstall(nameof(InstallAsyncMemoryMeasurement), InstallAsyncMemoryMeasurement, harmony) && _memoryAsyncMatched;
         _delayPatched = TryInstall(nameof(InstallProfileDelay), InstallProfileDelay, harmony) && _delayMatched;
         _debugCachePatched = TryInstall(nameof(InstallDebugDataCache), InstallDebugDataCache, harmony);
 
@@ -130,7 +138,7 @@ internal static class BotSpawnOpt
 
         if (Settings.DetailedPatchLogging.Value)
         {
-            log.LogInfo($"[BotSpawnOpt] Installed spawn zones={_zonesPatched}, memory measurement={_memoryPatched}, "
+            log.LogInfo($"[BotSpawnOpt] Installed spawn zones={_zonesPatched}, memory measurement={_memoryPatched} (async={_memoryAsyncPatched}), "
                 + $"profile delay={_delayPatched}, debug data cache={_debugCachePatched}.");
         }
     }
@@ -141,7 +149,7 @@ internal static class BotSpawnOpt
         bool removeWaits = FeatureOn(Settings.RemoveBotSpawnWaits);
 
         _zonesOn = _zonesPatched && skipRedundant;
-        _memoryOn = _memoryPatched && skipRedundant;
+        _memoryOn = (_memoryPatched || _memoryAsyncPatched) && skipRedundant;
         _delayOn = _delayPatched && removeWaits;
         _debugCacheOn = _debugCachePatched && removeWaits;
 
@@ -159,6 +167,10 @@ internal static class BotSpawnOpt
         _debugFile = DebugBotDataFile.Unknown;
         _window = null;
         _scope = null;
+        _markerMatched = false;
+        _memoryMatched = false;
+        _memoryAsyncMatched = false;
+        _delayMatched = false;
         _initialized = false;
     }
 
@@ -264,6 +276,26 @@ internal static class BotSpawnOpt
             ?? throw new MissingMethodException("InGameMemoryManagement.Collect(int, GCCollectionMode, bool, bool, bool)");
 
         ManipulatorInstaller.Patch(harmony, collect, typeof(BotSpawnOpt), nameof(CollectManipulator), () => _memoryMatched);
+    }
+
+    private static void InstallAsyncMemoryMeasurement(Harmony harmony)
+    {
+        MethodInfo collectAsync = AccessTools.Method(
+                typeof(InGameMemoryManagement),
+                nameof(InGameMemoryManagement.CollectAsync),
+                Type.EmptyTypes)
+            ?? throw new MissingMethodException("InGameMemoryManagement.CollectAsync()");
+        if (collectAsync.ReturnType != typeof(Task))
+            throw new MissingMethodException("Task InGameMemoryManagement.CollectAsync()");
+
+        Type stateMachine = collectAsync.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType
+            ?? throw new MissingMethodException("InGameMemoryManagement.CollectAsync state machine");
+        MethodInfo moveNext = AccessTools.DeclaredMethod(stateMachine, "MoveNext")
+            ?? throw new MissingMethodException(stateMachine.FullName, "MoveNext");
+        if (moveNext.IsStatic || moveNext.ReturnType != typeof(void) || moveNext.GetParameters().Length != 0)
+            throw new MissingMethodException("InGameMemoryManagement.CollectAsync MoveNext shape changed");
+
+        ManipulatorInstaller.Patch(harmony, moveNext, typeof(BotSpawnOpt), nameof(CollectAsyncManipulator), () => _memoryAsyncMatched);
     }
 
     private static void InstallProfileDelay(Harmony harmony)
@@ -416,12 +448,13 @@ internal static class BotSpawnOpt
     // Memory measurement
     // -------------------------------------------------------------------------
 
-    private static bool MemoryActive() => _memoryOn && LoadingScope.IsLoading;
+    private static bool MemoryActive() => _memoryOn;
 
     /// <summary>
-    /// Replacement for <c>InGameMemoryManagement.GetTotalAllocatedMemoryGB</c> inside <c>Collect</c>. EFT's helper forces a full
-    /// collection to read the heap; while a raid loads this reads the heap without collecting. EFT's unit (MiB, despite the
-    /// helper's name) is kept.
+    /// Replacement for <c>InGameMemoryManagement.GetTotalAllocatedMemoryGB</c> inside <c>Collect</c> and
+    /// <c>CollectAsync</c>. EFT's helper passes <c>forceFullCollection: true</c> solely to log before/after
+    /// heap size, causing 2 redundant stop-the-world Boehm collections on cold boot (<c>PrepareData</c>),
+    /// raid loads, and post-raid menu returns. EFT's unit (MiB, despite the helper's name) is kept.
     /// </summary>
     private static float MeasureMemory()
     {
@@ -437,6 +470,15 @@ internal static class BotSpawnOpt
             il, typeof(InGameMemoryManagement).FullName!, nameof(InGameMemoryManagement.GetTotalAllocatedMemoryGB), 0, null, replacement, expected: 2) == 2;
         if (!_memoryMatched)
             _log?.LogWarning("[BotSpawnOpt] Non-collecting memory measurement unavailable: expected two GetTotalAllocatedMemoryGB calls.");
+    }
+
+    private static void CollectAsyncManipulator(ILContext il)
+    {
+        MethodInfo replacement = AccessTools.Method(typeof(BotSpawnOpt), nameof(MeasureMemory));
+        _memoryAsyncMatched = BotAudioIlPatcher.ReplaceCalls(
+            il, typeof(InGameMemoryManagement).FullName!, nameof(InGameMemoryManagement.GetTotalAllocatedMemoryGB), 0, null, replacement, expected: 2) == 2;
+        if (!_memoryAsyncMatched)
+            _log?.LogWarning("[BotSpawnOpt] Non-collecting async memory measurement unavailable: expected two GetTotalAllocatedMemoryGB calls.");
     }
 
     // -------------------------------------------------------------------------
