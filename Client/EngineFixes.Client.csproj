@@ -18,5 +18,6 @@
 
   <ItemGroup>
     <None Include="..\Native\EngineFixesNative.dll" CopyToOutputDirectory="PreserveNewest" Link="EngineFixesNative.dll" Condition="Exists('..\Native\EngineFixesNative.dll')" />
+    <EmbeddedResource Include="Resources\distantshadows" LogicalName="EngineFixes.Resources.distantshadows" />
   </ItemGroup>
 </Project>

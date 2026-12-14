@@ -36,11 +36,19 @@ public sealed class Plugin : BaseUnityPlugin
     private const string FuckThisLoadingScreenGuid = "com.rootdarkarchon.fuckthisloadingscreen";
     private const string FuckThesePhysicsGuid = "com.rootdarkarchon.fuckthesephysics";
     private const string FuckThisJitGuid = "com.rootdarkarchon.fuckthisjit";
+    private const string FuckTheseFxGuid = "com.rootdarkarchon.fuckthesefx";
+    private static readonly System.Version MinCompatibleFtfxVersion = new(2, 0, 0);
     private const string FikaCoreGuid = "com.fika.core";
     private const string FikaHeadlessGuid = "com.fika.headless";
     private const string SptCustomGuid = "com.SPT.custom";
 
     internal static ManualLogSource LogSource { get; private set; } = null!;
+
+    /// <summary>
+    /// Reflection contract read by FuckTheseFX 2.0.0+ to detect that EngineFixes is active and owns the
+    /// folded vanilla FX optimizations (Glass Culling, Neutral Effects, Prism Exposure, Bloom Scale, Distant Shadows).
+    /// </summary>
+    public static bool OwnsFtfxVanillaOptimizations { get; private set; }
 
     private Harmony? _harmony;
     private bool _abortedForConflict;
@@ -184,11 +192,14 @@ public sealed class Plugin : BaseUnityPlugin
                 LightSystemsOpt.Init(_harmony, Logger);
                 AreaLightBatchOpt.Init(_harmony, Logger);
                 ShadowCasterCuller.Init(_harmony, Logger);
+                StreetsGlassCullingOpt.Init(_harmony, Logger);
+                DistantShadowQualityOpt.Init(_harmony, Logger);
             }
             RaidFixes.Init(_harmony, Logger);
             if (!isHeadless)
             {
                 RenderPassOpt.Init(_harmony, Logger);
+                PostFxScaleOpt.Init(_harmony, Logger);
                 OpticFixes.Init(_harmony, Logger);
                 VolumetricLightOpt.Init(_harmony, Logger);
                 MipStreamingFix.Init(_harmony, Logger);
@@ -224,6 +235,7 @@ public sealed class Plugin : BaseUnityPlugin
             Config.SettingChanged += OnConfigSettingChanged;
 
             _initialized = true;
+            OwnsFtfxVanillaOptimizations = !isHeadless;
             ApplyFixes();
 
             IReadOnlyList<(string Name, ulong Start, ulong End)> caves = NativePatchEngine.GetActiveCaves();
@@ -285,11 +297,14 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(MipStreamingFix.Shutdown);
             SafeCleanup(VolumetricLightOpt.Shutdown);
             SafeCleanup(OpticFixes.Shutdown);
+            SafeCleanup(PostFxScaleOpt.Shutdown);
             SafeCleanup(RenderPassOpt.Shutdown);
         }
         SafeCleanup(RaidFixes.Shutdown);
         if (!RuntimeGate.IsHeadless)
         {
+            SafeCleanup(DistantShadowQualityOpt.Shutdown);
+            SafeCleanup(StreetsGlassCullingOpt.Shutdown);
             SafeCleanup(ShadowCasterCuller.Shutdown);
             SafeCleanup(AreaLightBatchOpt.Shutdown);
             SafeCleanup(LightSystemsOpt.Shutdown);
@@ -325,6 +340,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         SafeCleanup(NativePatchEngine.ClearCaveRegistry);
         SafeCleanup(LodGroupNative.Reset);
+        OwnsFtfxVanillaOptimizations = false;
         _initialized = false;
         _gameStartedHooked = false;
         SafeCleanup(RuntimeGate.ResetAll);
@@ -424,11 +440,20 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
         RuntimeGate.MarkUnavailable(Settings.CullShadowProxies, reason);
         RuntimeGate.MarkUnavailable(Settings.ShadowProxyMinSize, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixStreetsGlassCulling, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseIdleDistantShadows, reason);
         RuntimeGate.MarkUnavailable(Settings.DistantShadowMoveMeters, reason);
         RuntimeGate.MarkUnavailable(Settings.DistantShadowSunDeg, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixDistantShadowResolution, reason);
+        RuntimeGate.MarkUnavailable(Settings.DistantShadowResolution, reason);
+        RuntimeGate.MarkUnavailable(Settings.AdjustDistantShadowFilterSamples, reason);
+        RuntimeGate.MarkUnavailable(Settings.DistantShadowQuarterSamples, reason);
+        RuntimeGate.MarkUnavailable(Settings.DistantShadowHalfSamples, reason);
+        RuntimeGate.MarkUnavailable(Settings.DistantShadowFullSamples, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseHiddenMenuVideos, reason);
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
+        RuntimeGate.MarkUnavailable(Settings.PrismExposureResolutionPercent, reason);
+        RuntimeGate.MarkUnavailable(Settings.UltimateBloomInputScalePercent, reason);
         RuntimeGate.MarkUnavailable(Settings.FixOpticScopeRendering, reason);
         RuntimeGate.MarkUnavailable(Settings.FastOpticDepthPrepass, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
@@ -591,6 +616,8 @@ public sealed class Plugin : BaseUnityPlugin
                 if (!RuntimeGate.IsHeadless)
                 {
                     AreaLightBatchOpt.OnRaidEnd();
+                    StreetsGlassCullingOpt.OnRaidEnd();
+                    DistantShadowQualityOpt.OnRaidEnd();
                     RenderPassOpt.OnRaidEnd();
                     ViewmodelInterpolation.OnRaidEnd();
                     OpticFixes.OnRaidEnd();
@@ -647,6 +674,8 @@ public sealed class Plugin : BaseUnityPlugin
             LightSystemsOpt.OnRaidEnd();
             AreaLightBatchOpt.OnRaidEnd();
             ShadowCasterCuller.OnRaidEnd();
+            StreetsGlassCullingOpt.OnRaidEnd();
+            DistantShadowQualityOpt.OnRaidEnd();
             CullerBuildCache.Clear();
         }
         RaidFixes.OnRaidEnd();
@@ -712,6 +741,8 @@ public sealed class Plugin : BaseUnityPlugin
             LightSystemsOpt.Apply();
             AreaLightBatchOpt.Apply();
             ShadowCasterCuller.Apply();
+            StreetsGlassCullingOpt.Apply();
+            DistantShadowQualityOpt.Apply();
         }
         RaidFixes.Apply();
         if (!RuntimeGate.IsHeadless)
@@ -805,6 +836,8 @@ public sealed class Plugin : BaseUnityPlugin
                 {
                     MipStreamingFix.OnWorldDispose();
                     AreaLightBatchOpt.OnRaidEnd();
+                    StreetsGlassCullingOpt.OnRaidEnd();
+                    DistantShadowQualityOpt.OnRaidEnd();
                     RenderPassOpt.OnRaidEnd();
                     ViewmodelInterpolation.OnRaidEnd();
                     OpticFixes.OnRaidEnd();
@@ -824,6 +857,8 @@ public sealed class Plugin : BaseUnityPlugin
             StaticLodCuller.Tick();
             LightSystemsOpt.Tick();
             ShadowCasterCuller.Tick();
+            StreetsGlassCullingOpt.Tick();
+            DistantShadowQualityOpt.Tick();
         }
         RaidFixes.Tick();
         JitPrewarmOpt.Tick();
@@ -832,6 +867,44 @@ public sealed class Plugin : BaseUnityPlugin
             MipStreamingFix.Tick();
             RaidGcController.Tick();
             StreamableBundles.Tick();
+        }
+    }
+
+    private void Start()
+    {
+        if (_abortedForConflict || !_initialized)
+            return;
+
+        CheckFuckTheseFxCompatibility();
+    }
+
+    private void CheckFuckTheseFxCompatibility()
+    {
+        if (!Chainloader.PluginInfos.TryGetValue(FuckTheseFxGuid, out PluginInfo? ftfxInfo))
+            return;
+
+        if (RuntimeGate.IsHeadless)
+        {
+            Logger.LogWarning(
+                "Detected client-only FuckTheseFX installed on a FIKA Headless host. " +
+                "EngineFixes' GPU rendering optimizations stay dormant on Headless; remove FuckTheseFX from the Headless plugins folder.");
+            return;
+        }
+
+        System.Version? ftfxVer = ftfxInfo.Metadata?.Version;
+        if (ftfxVer == null || ftfxVer < MinCompatibleFtfxVersion)
+        {
+            string verText = ftfxVer?.ToString() ?? "unknown";
+            Logger.LogWarning(
+                $"Detected FuckTheseFX {verText}. EngineFixes now includes its vanilla rendering optimizations " +
+                "(Streets glass culling, neutral screen-effect skips, Prism exposure resolution, Ultimate Bloom scale, and distant shadow resolution/sampling). " +
+                $"Please upgrade FuckTheseFX to {MinCompatibleFtfxVersion}+ (which auto-yields those fixes to EngineFixes). " +
+                "No mods or settings were disabled.");
+            RuntimeGate.QueueWarning($"FuckTheseFX {verText} overlaps with EngineFixes - please upgrade FuckTheseFX to {MinCompatibleFtfxVersion}+.");
+        }
+        else if (Settings.DetailedPatchLogging.Value)
+        {
+            Logger.LogInfo($"[Plugin] Detected compatible FuckTheseFX {ftfxVer}; FTFX auto-yields folded vanilla optimizations to EngineFixes.");
         }
     }
 
@@ -912,11 +985,14 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(MipStreamingFix.Shutdown);
                 SafeCleanup(VolumetricLightOpt.Shutdown);
                 SafeCleanup(OpticFixes.Shutdown);
+                SafeCleanup(PostFxScaleOpt.Shutdown);
                 SafeCleanup(RenderPassOpt.Shutdown);
             }
             SafeCleanup(RaidFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)
             {
+                SafeCleanup(DistantShadowQualityOpt.Shutdown);
+                SafeCleanup(StreetsGlassCullingOpt.Shutdown);
                 SafeCleanup(ShadowCasterCuller.Shutdown);
                 SafeCleanup(AreaLightBatchOpt.Shutdown);
                 SafeCleanup(LightSystemsOpt.Shutdown);
@@ -963,6 +1039,7 @@ public sealed class Plugin : BaseUnityPlugin
 
             SafeCleanup(NativePatchEngine.ClearCaveRegistry);
             SafeCleanup(LodGroupNative.Reset);
+            OwnsFtfxVanillaOptimizations = false;
             _initialized = false;
             _gameStartedHooked = false;
         }

@@ -13,12 +13,18 @@ internal static class ManipulatorInstaller
     /// closed leaves no patch behind. A manipulator runs inside <c>harmony.Patch</c>, which is why the result is read after it.
     /// </summary>
     /// <returns>True when the manipulator matched and stays installed.</returns>
-    public static bool Patch(Harmony harmony, MethodBase target, Type owner, string manipulatorName, Func<bool> matched)
+    public static bool Patch(
+        Harmony harmony,
+        MethodBase target,
+        Type owner,
+        string manipulatorName,
+        Func<bool> matched,
+        int priority = Priority.Normal)
     {
         MethodInfo manipulator = AccessTools.DeclaredMethod(owner, manipulatorName)
             ?? throw new MissingMethodException(owner.FullName, manipulatorName);
 
-        harmony.Patch(target, ilmanipulator: new HarmonyMethod(manipulator) { priority = Priority.Normal });
+        harmony.Patch(target, ilmanipulator: new HarmonyMethod(manipulator) { priority = priority });
         if (matched())
             return true;
 

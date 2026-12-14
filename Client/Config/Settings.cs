@@ -45,6 +45,13 @@ public enum SoundClipLoadingMode
     BackgroundAndWeaponPreload = 2,
 }
 
+public enum DistantShadowMaskResolution
+{
+    Quarter = 0,
+    Half = 1,
+    Full = 2,
+}
+
 internal static class Settings
 {
     public const string SectionNative = "1. Engine Core Optimizations";
@@ -82,15 +89,24 @@ internal static class Settings
     public static ConfigEntry<bool> OptimizeLightSystems = null!;
     public static ConfigEntry<bool> CullShadowProxies = null!;
     public static ConfigEntry<float> ShadowProxyMinSize = null!;
+    public static ConfigEntry<bool> FixStreetsGlassCulling = null!;
     public static ConfigEntry<bool> PauseIdleDistantShadows = null!;
     public static ConfigEntry<float> DistantShadowMoveMeters = null!;
     public static ConfigEntry<float> DistantShadowSunDeg = null!;
+    public static ConfigEntry<bool> FixDistantShadowResolution = null!;
+    public static ConfigEntry<DistantShadowMaskResolution> DistantShadowResolution = null!;
+    public static ConfigEntry<bool> AdjustDistantShadowFilterSamples = null!;
+    public static ConfigEntry<int> DistantShadowQuarterSamples = null!;
+    public static ConfigEntry<int> DistantShadowHalfSamples = null!;
+    public static ConfigEntry<int> DistantShadowFullSamples = null!;
 
     // Section 3: Graphics, Textures, and Raid Fixes
     public static ConfigEntry<bool> EnableRenderingAndRaidFixes = null!;
     public static ConfigEntry<bool> PauseHiddenMenuVideos = null!;
     public static ConfigEntry<bool> FixAmbientAndSpawnLeaks = null!;
     public static ConfigEntry<bool> TrimIdleGpuPasses = null!;
+    public static ConfigEntry<int> PrismExposureResolutionPercent = null!;
+    public static ConfigEntry<int> UltimateBloomInputScalePercent = null!;
     public static ConfigEntry<bool> FixOpticScopeRendering = null!;
     public static ConfigEntry<bool> FastOpticDepthPrepass = null!;
     public static ConfigEntry<bool> OptimizeVolumetricLights = null!;
@@ -391,6 +407,14 @@ internal static class Settings
             + "Safety: High (tiny visual trade-off on small clutter shadows). Default: 0.5 m. Recommended: 0.5 m (or 0 for purists).",
             55, new AcceptableValueRange<float>(0f, 1.5f));
 
+        FixStreetsGlassCulling = BindAdvanced(config, SectionCulling,
+            "Fix omitted Streets glass culling", true,
+            "Only active on Streets. Makes omitted building and vehicle glass follow native visibility culling of enclosing frames and building sections instead of drawing thousands of occluded window panes every frame.\n"
+            + "What to know: Inactive on all other maps, preserves broken windows and FogSix glass, and automatically yields when WindowsManager or FuckThisCulling Hi-Z culling is active.\n"
+            + "Impact: CPU + GPU (cuts hundreds of wasted glass draw calls on Streets).\n"
+            + "Safety: High (live-switchable; restores normal glass rendering when OFF). Default: ON. Recommended: Keep ON.",
+            52);
+
         PauseIdleDistantShadows = BindAdvanced(config, SectionCulling,
             "Pause distant terrain shadow redraws when still", true,
             "For very far buildings and hills beyond normal shadow range, the game continuously re-renders ~68,000 objects onto a huge 4K distant shadow texture in a loop even when you are standing still and the sun has barely moved.\n"
@@ -413,6 +437,46 @@ internal static class Settings
             + "Impact: CPU + GPU (higher = fewer rebuilds; lower = smoother long-range shadow movement at sunrise/sunset).\n"
             + "Safety: High. Default: 2.0 deg. Recommended: Leave at 2.0 deg.",
             40, new AcceptableValueRange<float>(0.1f, 5.0f));
+
+        FixDistantShadowResolution = BindAdvanced(config, SectionCulling,
+            "Improve distant shadow mask resolution and filtering", true,
+            "Fixes blurry, shimmering vanilla quarter-resolution distant shadows by raising mask resolution (default Half) while pairing it with a stratified shadow filter to keep GPU cost low.\n"
+            + "What to know: Off restores the game's original distant shadow resolution and native 25-tap filter live.\n"
+            + "Impact: Visual clarity + balanced GPU cost (small impact at default Half / 12 samples).\n"
+            + "Safety: High (live-switchable; Direct3D 11). Default: ON. Recommended: Keep ON.",
+            38);
+
+        DistantShadowResolution = BindAdvanced(config, SectionCulling,
+            "Distant shadow mask resolution", DistantShadowMaskResolution.Half,
+            "Screen-space mask resolution used when Improve distant shadow mask resolution and filtering is ON. Higher resolutions sharpen distant shadow edges; lower resolutions look softer and cost less GPU time.\n"
+            + "Impact: GPU vs distant shadow sharpness.\n"
+            + "Safety: High (live-switchable). Default: Half.",
+            37);
+
+        AdjustDistantShadowFilterSamples = BindAdvanced(config, SectionCulling,
+            "Adjust distant shadow filter samples", true,
+            "Uses the per-resolution stratified PCF sample counts below instead of vanilla's fixed 25-tap grid whenever Improve distant shadow mask resolution and filtering is ON. Off restores native 25-tap filtering.\n"
+            + "Impact: GPU (offsets the extra pixels of Half/Full distant shadow masks).\n"
+            + "Safety: High (live-switchable; 25 samples always runs exact native draw). Default: ON.",
+            36);
+
+        DistantShadowQuarterSamples = BindAdvanced(config, SectionCulling,
+            "Distant shadow quarter-res filter samples", 25,
+            "Stratified filter samples per shadow map at Quarter resolution (25 uses exact native filtering).\n"
+            + "Impact: GPU vs shadow edge smoothness. Default: 25.",
+            35, new AcceptableValueRange<int>(1, 25));
+
+        DistantShadowHalfSamples = BindAdvanced(config, SectionCulling,
+            "Distant shadow half-res filter samples", 12,
+            "Stratified filter samples per shadow map at Half resolution (25 uses exact native filtering).\n"
+            + "Impact: GPU vs shadow edge smoothness. Default: 12.",
+            34, new AcceptableValueRange<int>(1, 25));
+
+        DistantShadowFullSamples = BindAdvanced(config, SectionCulling,
+            "Distant shadow full-res filter samples", 8,
+            "Stratified filter samples per shadow map at Full resolution (25 uses exact native filtering).\n"
+            + "Impact: GPU vs shadow edge smoothness. Default: 8.",
+            33, new AcceptableValueRange<int>(1, 25));
 
         // =====================================================================
         // Section 3: Graphics, Textures, and Raid Fixes
@@ -443,11 +507,29 @@ internal static class Settings
 
         TrimIdleGpuPasses = BindAdvanced(config, SectionRendering,
             "Skip inactive screen effects and finished shadow blends", true,
-            "Full-screen post-processing effects (bleeding overlay, death fade, grayscale, heat distortion, dry rain overlays, and idle post-process blits) still run full-screen GPU copies and command buffers every frame even when their intensity is zero. Completed distant shadow transitions also kept sampling two shadow maps forever.\n"
-            + "What it changes: Skips inactive fullscreen passes and zero-particle distortion/empty command buffers while idle, lazily allocates Prism effects buffers only when needed, caches static decal command buffers with frustum culling, and switches distant shadows to a single lookup once a transition finishes.\n"
+            "Full-screen post-processing effects (bleeding overlay, death fade, grayscale, infection overlay, heat distortion, zero-aperture depth of field, dry rain overlays, and idle post-process blits) still run full-screen GPU copies and command buffers every frame even when their intensity is zero. Completed distant shadow transitions also kept sampling two shadow maps forever.\n"
+            + "What it changes: Skips inactive fullscreen passes inside the active upscaler chain (retaining native CoC alpha for zero-aperture depth of field), detaches zero-particle distortion and empty command buffers while idle, lazily allocates Prism effects buffers only when needed, caches static decal command buffers with frustum culling, and switches distant shadows to a single lookup once a transition finishes.\n"
             + "Impact: CPU + GPU + VRAM (free frame-time and VRAM reduction with zero visual difference).\n"
             + "Safety: Lossless (effects turn on immediately the instant you bleed, rain starts, overheat, etc.). Default: ON. Recommended: Keep ON.",
             70);
+
+        PrismExposureResolutionPercent = BindAdvanced(config, SectionRendering,
+            "Prism auto exposure resolution (percent)", 66,
+            "Side length of Prism's square auto-exposure sampling grid as a percentage of the game's original half-width grid (at 4K: 100 = 1920x1920, 66 = 1267x1267, 50 = 960x960).\n"
+            + "What to know: Scene sharpness and tone-mapping resolution are completely unchanged; 100 retains exact native behavior.\n"
+            + "Impact: GPU (reduces auto-exposure downsample pixel work by ~56% at 66%).\n"
+            + "Safety: High (live-switchable). Default: 66. Recommended: Keep at 66.",
+            69, new AcceptableValueRange<int>(1, 100));
+        HideRangePercent(PrismExposureResolutionPercent);
+
+        UltimateBloomInputScalePercent = BindAdvanced(config, SectionRendering,
+            "Ultimate Bloom input scale (percent)", 50,
+            "Working input resolution for Ultimate Bloom as an integer percentage while keeping the final combined scene at full native resolution.\n"
+            + "What to know: Lower values soften glow and flares slightly while cutting bloom GPU work by ~75% at 50%; 100 retains the exact original bloom input without a reduced copy.\n"
+            + "Impact: GPU (noticeable post-processing savings at 1440p/4K).\n"
+            + "Safety: High (live-switchable). Default: 50. Recommended: Keep at 50 (or 100 for exact vanilla bloom).",
+            68, new AcceptableValueRange<int>(25, 100));
+        HideRangePercent(UltimateBloomInputScalePercent);
 
         FixOpticScopeRendering = BindAdvanced(config, SectionRendering,
             "Disable hidden backup scope camera and fix black lens bug", true,
@@ -1223,5 +1305,19 @@ internal static class Settings
                 description,
                 acceptableValues,
                 new ConfigurationManagerAttributes { Order = order, IsAdvanced = true }));
+    }
+
+    private static void HideRangePercent(ConfigEntryBase entry)
+    {
+        if (entry.Description?.Tags == null)
+            return;
+        foreach (object tag in entry.Description.Tags)
+        {
+            if (tag is ConfigurationManagerAttributes attrs)
+            {
+                attrs.ShowRangeAsPercent = false;
+                break;
+            }
+        }
     }
 }

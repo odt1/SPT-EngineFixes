@@ -1583,9 +1583,10 @@ internal static class RaidFixes
         return ds._currentBlendTime >= duration;
     }
 
-    private static void DistantShadowSetupComputeMaskPrefix(DistantShadow __instance, CommandBuffer cmdBuf)
+    private static void DistantShadowSetupComputeMaskPrefix(DistantShadow __instance, bool __runOriginal, CommandBuffer cmdBuf)
     {
-        if (!RuntimeGate.InRaid
+        if (!__runOriginal
+            || !RuntimeGate.InRaid
             || !RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.TrimIdleGpuPasses))
         {
             return;

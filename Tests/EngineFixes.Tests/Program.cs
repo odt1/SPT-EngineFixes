@@ -226,6 +226,7 @@ internal static class Program
         Run("Debug-pass source invariants (lazy GC wrap, Headless config parity, gshared safety)", TestDebugPassSourceInvariants);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
+        Run("Folded FTFX optimizations math, embedded shader, live PE contracts & IL manipulators", () => FtfxFoldedOptTests.Run(FindRepoRoot(), ResolveSptPath()));
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -3685,8 +3686,17 @@ internal static class Program
             "Settings.ShellPhysicsMaxDistance",
             "Settings.JitPrewarmBudgetMs",
             "Settings.ShadowProxyMinSize",
+            "Settings.FixStreetsGlassCulling",
             "Settings.DistantShadowMoveMeters",
             "Settings.DistantShadowSunDeg",
+            "Settings.FixDistantShadowResolution",
+            "Settings.DistantShadowResolution",
+            "Settings.AdjustDistantShadowFilterSamples",
+            "Settings.DistantShadowQuarterSamples",
+            "Settings.DistantShadowHalfSamples",
+            "Settings.DistantShadowFullSamples",
+            "Settings.PrismExposureResolutionPercent",
+            "Settings.UltimateBloomInputScalePercent",
             "Settings.MipStreamingVramBudgetPercent",
             "Settings.MipStreamingMemoryBudgetMb",
             "Settings.MipStreamingRenderersPerFrame",

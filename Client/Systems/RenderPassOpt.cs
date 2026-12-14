@@ -8,11 +8,14 @@ using EFT.EnvironmentEffect;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
+using MonoMod.Cil;
 using Prism.Utils;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.PostProcessing;
+using UnityEngine.SceneManagement;
 using CameraNightVision = BSG.CameraEffects.NightVision;
+using LegacyDepthOfField = UnityStandardAssets.ImageEffects.DepthOfField;
 
 namespace EngineFixes.Systems;
 
@@ -190,6 +193,15 @@ internal static class RenderPassOpt
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static bool _preCullSubscribed;
+    private static bool _sceneLoadedSubscribed;
+    private static bool _dofManipulatorMatched;
+
+    private static readonly Guid ExpectedAssemblyCSharpMvid = new("cc2d80b0-6d5b-4cb1-a581-6d2cc901d4c7");
+    private static readonly Guid ExpectedFirstpassMvid = new("79ed6e2f-9190-49a0-a4ee-138078f70dc9");
+    private static readonly Guid ExpectedPostProcessMvid = new("bb1716ca-81b5-4288-9a04-95ef431a6ddf");
+
+    private static AccessTools.FieldRef<LegacyDepthOfField, SSAAPropagator?>? _dofPropagatorRef;
+    private static AccessTools.FieldRef<LegacyDepthOfField, float>? _dofFocusRef;
 
     // Non-publicized Unity.Postprocessing.Runtime.dll field refs
     private static AccessTools.FieldRef<PostProcessLayer, Camera?>? _ppCameraRef;
@@ -311,6 +323,8 @@ internal static class RenderPassOpt
 
         Camera.onPreCull += OnCameraPreCull;
         _preCullSubscribed = true;
+        SceneManager.sceneLoaded += OnSceneLoaded;
+        _sceneLoadedSubscribed = true;
 
         _initialized = true;
 
@@ -463,8 +477,17 @@ internal static class RenderPassOpt
             _preCullSubscribed = false;
         }
 
+        if (_sceneLoadedSubscribed)
+        {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+            _sceneLoadedSubscribed = false;
+        }
+
         RestoreAllManagedState();
         ActiveSsaaChains.Clear();
+        _dofManipulatorMatched = false;
+        _dofPropagatorRef = null;
+        _dofFocusRef = null;
 
         TrackedDistortFx.Clear();
         TrackedDecalRenderers.Clear();
@@ -1557,6 +1580,50 @@ internal static class RenderPassOpt
                 MethodInfo? mScreenWaterRender = AccessTools.Method(typeof(ScreenWater), nameof(ScreenWater.OnRenderImage), new[] { typeof(RenderTexture), typeof(RenderTexture) });
                 if (mScreenWaterRender != null)
                     harmony.Patch(mScreenWaterRender, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(ScreenWaterOnRenderImagePrefix)));
+
+                // Neutral status-effect copy skips and zero-aperture DoF disc early exit
+                // (ported from rootdarkarchon's SPT-FuckTheseFX; validated against pinned EFT 40743 MVIDs).
+                if (typeof(DeathFade).Module.ModuleVersionId == ExpectedAssemblyCSharpMvid
+                    && typeof(LegacyDepthOfField).Module.ModuleVersionId == ExpectedFirstpassMvid
+                    && typeof(SSAAPropagator).Module.ModuleVersionId == ExpectedPostProcessMvid)
+                {
+                    MethodInfo? mDeath = AccessTools.DeclaredMethod(typeof(DeathFade), nameof(DeathFade.OnRenderImage), new[] { typeof(RenderTexture), typeof(RenderTexture) });
+                    if (mDeath != null)
+                        harmony.Patch(mDeath, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(DeathFadeOnRenderImagePrefix)));
+
+                    MethodInfo? mBlood = AccessTools.DeclaredMethod(typeof(BloodOnScreen), nameof(BloodOnScreen.OnRenderImage), new[] { typeof(RenderTexture), typeof(RenderTexture) });
+                    if (mBlood != null)
+                        harmony.Patch(mBlood, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(BloodOnScreenOnRenderImagePrefix)));
+
+                    MethodInfo? mGray = AccessTools.DeclaredMethod(typeof(PostprocessGrayscale), nameof(PostprocessGrayscale.OnRenderImage), new[] { typeof(RenderTexture), typeof(RenderTexture) });
+                    if (mGray != null)
+                        harmony.Patch(mGray, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(GrayscaleOnRenderImagePrefix)));
+
+                    MethodInfo? mInfect = AccessTools.DeclaredMethod(typeof(InfectionEffect), nameof(InfectionEffect.OnRenderImage), new[] { typeof(RenderTexture), typeof(RenderTexture) });
+                    if (mInfect != null)
+                        harmony.Patch(mInfect, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(InfectionOnRenderImagePrefix)));
+
+                    _dofPropagatorRef = AccessTools.FieldRefAccess<LegacyDepthOfField, SSAAPropagator?>("_ssaaPropagator");
+                    _dofFocusRef = AccessTools.FieldRefAccess<LegacyDepthOfField, float>("focalDistance01");
+                    MethodInfo? mDof = AccessTools.DeclaredMethod(typeof(LegacyDepthOfField), "OnRenderImage", new[] { typeof(RenderTexture), typeof(RenderTexture) });
+                    if (mDof != null)
+                    {
+                        _dofManipulatorMatched = false;
+                        if (!ManipulatorInstaller.Patch(
+                            harmony,
+                            mDof,
+                            typeof(RenderPassOpt),
+                            nameof(DofZeroExitIlManipulator),
+                            () => _dofManipulatorMatched))
+                        {
+                            log.LogWarning("[RenderPassOpt] DepthOfField.OnRenderImage IL contract mismatch; zero-aperture early exit skipped.");
+                        }
+                    }
+                }
+                else
+                {
+                    log.LogWarning("[RenderPassOpt] Neutral screen-effect MVID mismatch; folded FTFX status/DoF skips left native.");
+                }
             }
             else
             {
@@ -1593,8 +1660,14 @@ internal static class RenderPassOpt
             ActiveSsaaChains.Remove(prop!.GetInstanceID());
     }
 
-    private static bool TrySkipSsaaPropagatorCopy(SSAAPropagator? propagator, RenderTexture? unityDestination)
+    private static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
+        ActiveSsaaChains.Clear();
+    }
+
+    private static bool TryGetActiveSsaaChain(SSAAPropagator? propagator, out RenderTexture? currentSource)
+    {
+        currentSource = null;
         if (!IsUnityAlive(propagator) || !propagator!.isActiveAndEnabled)
             return false;
 
@@ -1613,7 +1686,170 @@ internal static class RenderPassOpt
             return false;
         }
 
+        currentSource = pSrc;
+        return true;
+    }
+
+    private static bool TrySkipSsaaPropagatorCopy(SSAAPropagator? propagator, RenderTexture? unityDestination)
+    {
+        if (!TryGetActiveSsaaChain(propagator, out _))
+            return false;
+
         RenderTexture.active = unityDestination;
+        return true;
+    }
+
+    private static bool DeathFadeOnRenderImagePrefix(
+        DeathFade __instance,
+        RenderTexture destination,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !IsFeatureActive() || !IsUnityAlive(__instance))
+            return true;
+
+        try
+        {
+            if (Math.Abs(__instance._closeEyesValue) < Mathf.Epsilon
+                && Math.Abs(__instance._fadeValue) < Mathf.Epsilon
+                && TrySkipSsaaPropagatorCopy(__instance._ssaaPropagator, destination))
+            {
+                IdentityBlitsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "DeathFade.OnRenderImage");
+        }
+
+        return true;
+    }
+
+    private static bool BloodOnScreenOnRenderImagePrefix(
+        BloodOnScreen __instance,
+        RenderTexture destination,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !IsFeatureActive() || !IsUnityAlive(__instance))
+            return true;
+
+        try
+        {
+            if (Time.time - __instance._lastHitTime > __instance.MaxBloodTime
+                && TrySkipSsaaPropagatorCopy(__instance._ssaaPropagator, destination))
+            {
+                IdentityBlitsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "BloodOnScreen.OnRenderImage");
+        }
+
+        return true;
+    }
+
+    private static bool GrayscaleOnRenderImagePrefix(
+        PostprocessGrayscale __instance,
+        RenderTexture destination,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !IsFeatureActive() || !IsUnityAlive(__instance))
+            return true;
+
+        try
+        {
+            if (Math.Abs(__instance._effectAmount) < Mathf.Epsilon
+                && TrySkipSsaaPropagatorCopy(__instance._ssaaPropagator, destination))
+            {
+                IdentityBlitsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "PostprocessGrayscale.OnRenderImage");
+        }
+
+        return true;
+    }
+
+    private static bool InfectionOnRenderImagePrefix(
+        InfectionEffect __instance,
+        RenderTexture destination,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !IsFeatureActive() || !IsUnityAlive(__instance))
+            return true;
+
+        try
+        {
+            float value = Mathf.Clamp01(__instance._effectValue);
+            // Match the native unordered comparison, including NaN, and preserve the clamp write when skipping.
+            if (value > 0f)
+                return true;
+
+            if (TrySkipSsaaPropagatorCopy(__instance._ssaaPropagator, destination))
+            {
+                __instance._effectValue = value;
+                IdentityBlitsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "InfectionEffect.OnRenderImage");
+        }
+
+        return true;
+    }
+
+    private static void DofZeroExitIlManipulator(ILContext il, ILLabel retLabel)
+    {
+        MethodInfo? canExit = AccessTools.Method(typeof(RenderPassOpt), nameof(CanExitDof));
+        _dofManipulatorMatched = RenderPassIlPatcher.TryPatchDofZeroExit(il, canExit, retLabel);
+    }
+
+    internal static bool CanExitDof(LegacyDepthOfField effect, RenderTexture source)
+    {
+        if (!IsFeatureActive()
+            || !IsUnityAlive(effect)
+            || !IsUnityAlive(source)
+            || _dofPropagatorRef == null
+            || _dofFocusRef == null
+            || effect.aperture != 0f
+            || effect.visualizeFocus
+            || effect.nearBlur
+            || effect.dofHdrShader == null
+            || effect.dofHdrShader.name != "Hidden/Dof/DepthOfFieldHdr"
+            || SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11)
+        {
+            return false;
+        }
+
+        if (!TryGetActiveSsaaChain(_dofPropagatorRef(effect), out RenderTexture? current)
+            || !ReferenceEquals(current, source))
+        {
+            return false;
+        }
+
+        RenderTextureFormat format = source.format;
+        if (format != RenderTextureFormat.ARGB32
+            && format != RenderTextureFormat.ARGBHalf
+            && format != RenderTextureFormat.ARGBFloat)
+        {
+            return false;
+        }
+
+        float focus = _dofFocusRef(effect);
+        if (float.IsNaN(effect.focalSize) || float.IsInfinity(effect.focalSize)
+            || float.IsNaN(focus) || float.IsInfinity(focus))
+        {
+            return false;
+        }
+
+        IdentityBlitsSkipped++;
         return true;
     }
 
@@ -2851,8 +3087,7 @@ internal static class RenderPassOpt
     {
         try
         {
-            // Never patch or transpile UltimateBloom.OnRenderImageInternal so FTFX BloomResolutionIntegration
-            // remains 100% intact. Cache pure helper methods instead.
+            // Cache pure helper methods; PostFxScaleOpt owns OnRenderImageInternal input scaling.
             Type tBloom = typeof(UltimateBloom);
             MethodInfo? mCreateMats = AccessTools.Method(tBloom, nameof(UltimateBloom.CreateMaterials), Type.EmptyTypes);
             MethodInfo? mCompRes = AccessTools.Method(tBloom, nameof(UltimateBloom.ComputeResolutionRelativeData), Type.EmptyTypes);
@@ -3062,7 +3297,7 @@ internal static class RenderPassOpt
                     continue;
 
                 int div = 1 << (i + 1);
-                RenderTexture dst = RenderTexture.GetTemporary(srcW / div, srcH / div, 0, fmt);
+                RenderTexture dst = RenderTexture.GetTemporary(Math.Max(1, srcW / div), Math.Max(1, srcH / div), 0, fmt);
                 destinations[i] = dst;
                 allocatedMask |= 1u << i;
                 dst.filterMode = FilterMode.Bilinear;
@@ -3177,7 +3412,7 @@ internal static class RenderPassOpt
                 if (used || !directUp)
                 {
                     int div = 1 << level;
-                    RenderTexture rt = RenderTexture.GetTemporary(originalWidth / div, originalHeight / div, 0, fmt);
+                    RenderTexture rt = RenderTexture.GetTemporary(Math.Max(1, originalWidth / div), Math.Max(1, originalHeight / div), 0, fmt);
                     upSamples[level] = rt;
                     allocatedMask |= 1u << level;
                     rt.filterMode = FilterMode.Bilinear;
