@@ -153,6 +153,7 @@ public sealed class Plugin : BaseUnityPlugin
             // Pure-GPU native patches (LOD loop, shaders, lights, mip streaming) stay dormant on Headless;
             // Mono, core non-GPU loops (Nav/SMB/NotifyInvisible), UI RectTransform, and JobWait remain active.
             MonoRuntimePatches.Init(Logger);
+            MonoFastOpsPatches.Init(Logger);
             TypeByNameCacheOpt.Init(_harmony, Logger);
             if (!MonoRuntimePatches.IsTypeHashReady && !TypeByNameCacheOpt.IsAvailable)
                 RuntimeGate.MarkUnavailable(Settings.FastMonoTypeHash, "disabled: native type_hash and TypeByName cache unavailable");
@@ -167,6 +168,7 @@ public sealed class Plugin : BaseUnityPlugin
             UnityUiPatches.Init(Logger);
             UnityJobWaitPatch.Init(Logger);
             UnityBotKernelPatches.Init(Logger);
+            UnityIcallPatches.Init(Logger);
             if (!isHeadless)
                 UnityMipStreamingPatch.Init(Logger);
 
@@ -196,6 +198,7 @@ public sealed class Plugin : BaseUnityPlugin
             PhysicsGateOpt.Init(_harmony, Logger);
             BotCoverSearchOpt.Init(_harmony, Logger);
             BotCoreOpt.Init(_harmony, Logger);
+            CombatLoopOpt.Init(_harmony, Logger);
             if (!isHeadless)
                 ViewmodelInterpolation.Init(_harmony, Logger);
             if (!isHeadless)
@@ -269,6 +272,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(RaidGcController.Shutdown);
         if (!RuntimeGate.IsHeadless)
             SafeCleanup(ViewmodelInterpolation.Shutdown);
+        SafeCleanup(CombatLoopOpt.Shutdown);
         SafeCleanup(BotCoreOpt.Shutdown);
         SafeCleanup(BotCoverSearchOpt.Shutdown);
         SafeCleanup(PhysicsGateOpt.Shutdown);
@@ -303,6 +307,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         if (!RuntimeGate.IsHeadless)
             SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+        SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
         SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
         SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
         SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
@@ -314,6 +319,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
         }
         SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
+        SafeCleanup(() => MonoFastOpsPatches.Shutdown(Logger));
         SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger));
 
         SafeCleanup(NativePatchEngine.ClearCaveRegistry);
@@ -360,6 +366,8 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityPhysxShapeChange, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityStackAllocator, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityAnimatorBehaviours, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityIcalls, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastMonoArrayAndCopy, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
@@ -375,6 +383,7 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastMonoWriteBarriers, reason);
             RuntimeGate.MarkUnavailable(Settings.FastMonoHashtableLookup, reason);
             RuntimeGate.MarkUnavailable(Settings.SkipMonoCoopGcStubs, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastMonoArrayAndCopy, reason);
         }
 
         if (!BuildVerifier.UnityPlayerMatched)
@@ -391,6 +400,7 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityPhysxShapeChange, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityStackAllocator, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityAnimatorBehaviours, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityIcalls, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
@@ -575,6 +585,7 @@ public sealed class Plugin : BaseUnityPlugin
                 PhysicsGateOpt.OnRaidEnd();
                 BotCoverSearchOpt.OnRaidEnd();
                 BotCoreOpt.OnRaidEnd();
+                CombatLoopOpt.OnRaidEnd();
                 FrameAllocOpt.OnRaidEnd();
                 if (!RuntimeGate.IsHeadless)
                 {
@@ -614,6 +625,7 @@ public sealed class Plugin : BaseUnityPlugin
         CombatPhysicsOpt.OnRaidStart();
         PhysicsGateOpt.OnRaidStart();
         BotCoreOpt.OnRaidStart();
+        CombatLoopOpt.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
@@ -651,6 +663,7 @@ public sealed class Plugin : BaseUnityPlugin
         PhysicsGateOpt.OnRaidEnd(preserveActiveSceneConfig);
         BotCoverSearchOpt.OnRaidEnd();
         BotCoreOpt.OnRaidEnd();
+        CombatLoopOpt.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
@@ -671,6 +684,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.SyncVolatileGates();
 
         MonoRuntimePatches.Apply(Logger);
+        MonoFastOpsPatches.Apply(Logger);
         TypeByNameCacheOpt.Apply(Logger);
         UnityLoopPatches.Apply(Logger);
         if (!RuntimeGate.IsHeadless)
@@ -683,6 +697,7 @@ public sealed class Plugin : BaseUnityPlugin
         UnityUiPatches.Apply(Logger);
         UnityJobWaitPatch.Apply(Logger);
         UnityBotKernelPatches.Apply(Logger);
+        UnityIcallPatches.Apply(Logger);
         if (!RuntimeGate.IsHeadless)
             UnityMipStreamingPatch.Apply(Logger);
 
@@ -709,6 +724,7 @@ public sealed class Plugin : BaseUnityPlugin
         PhysicsGateOpt.Apply();
         BotCoverSearchOpt.Apply();
         BotCoreOpt.Apply();
+        CombatLoopOpt.Apply();
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.Apply();
         if (!RuntimeGate.IsHeadless)
@@ -782,6 +798,7 @@ public sealed class Plugin : BaseUnityPlugin
                 PhysicsGateOpt.OnRaidEnd();
                 BotCoverSearchOpt.OnRaidEnd();
                 BotCoreOpt.OnRaidEnd();
+                CombatLoopOpt.OnRaidEnd();
                 FrameAllocOpt.OnRaidEnd();
                 if (!RuntimeGate.IsHeadless)
                 {
@@ -882,6 +899,7 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(RaidGcController.Shutdown);
             if (!RuntimeGate.IsHeadless)
                 SafeCleanup(ViewmodelInterpolation.Shutdown);
+            SafeCleanup(CombatLoopOpt.Shutdown);
             SafeCleanup(BotCoreOpt.Shutdown);
             SafeCleanup(BotCoverSearchOpt.Shutdown);
             SafeCleanup(PhysicsGateOpt.Shutdown);
@@ -927,6 +945,7 @@ public sealed class Plugin : BaseUnityPlugin
             //    so active worker threads returning from callees never UAF on VirtualFree.
             if (!RuntimeGate.IsHeadless)
                 SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+            SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
             SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
             SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
             SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
@@ -938,6 +957,7 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
             }
             SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
+            SafeCleanup(() => MonoFastOpsPatches.Shutdown(Logger));
             SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger, _applicationQuitting));
 
             SafeCleanup(NativePatchEngine.ClearCaveRegistry);

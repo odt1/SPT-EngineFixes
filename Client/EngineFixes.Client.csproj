@@ -13,6 +13,7 @@
   <ItemGroup>
     <Reference Include="$(SptRoot)BepInEx\core\Mono.Cecil.dll" Private="false" />
     <Reference Include="$(SptRoot)BepInEx\core\MonoMod.Utils.dll" Private="false" />
+    <Reference Include="$(SptRoot)EscapeFromTarkov_Data\Managed\Meta.XR.Audio.dll" Private="false" />
   </ItemGroup>
 
   <ItemGroup>

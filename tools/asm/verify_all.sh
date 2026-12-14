@@ -39,6 +39,9 @@ CHECKS=(
     unity_physx_shape_change_check.sh
     unity_stack_alloc_check.sh
     unity_animator_behaviours_check.sh
+    unity_icalls_check.sh
+    mono_array_clear_check.sh
+    mono_wbarrier_range_check.sh
 )
 
 passed=0

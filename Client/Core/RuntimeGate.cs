@@ -68,6 +68,7 @@ internal static class RuntimeGate
     public static volatile bool GateSkipThirdPersonFovCoroutines;
     public static volatile bool GateOptimizeBotAndQuestAllocs;
     public static volatile bool GateOptimizeStationaryTriggerSearch;
+    public static volatile bool GateOptimizeCombatLoops;
 
     public static bool IsMainThread => Thread.CurrentThread.ManagedThreadId == _mainThreadId;
     public static bool DisabledAll => _disabledAll;
@@ -211,6 +212,7 @@ internal static class RuntimeGate
                 GateSkipThirdPersonFovCoroutines = IsGlobalFeatureOn(Settings.EnableBotPerfExperimental, Settings.SkipThirdPersonFovCoroutines);
                 GateOptimizeBotAndQuestAllocs = IsGlobalFeatureOn(Settings.EnableBotPerfExperimental, Settings.OptimizeBotAndQuestAllocs);
                 GateOptimizeStationaryTriggerSearch = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.OptimizeStationaryTriggerSearch);
+                GateOptimizeCombatLoops = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.OptimizeCombatLoops);
             }
         }
     }
@@ -351,6 +353,7 @@ internal static class RuntimeGate
             GateSkipThirdPersonFovCoroutines = false;
             GateOptimizeBotAndQuestAllocs = false;
             GateOptimizeStationaryTriggerSearch = false;
+            GateOptimizeCombatLoops = false;
         }
     }
 }

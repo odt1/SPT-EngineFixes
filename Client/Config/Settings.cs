@@ -191,6 +191,9 @@ internal static class Settings
     public static ConfigEntry<bool> FastUnityPhysxShapeChange = null!;
     public static ConfigEntry<bool> FastUnityStackAllocator = null!;
     public static ConfigEntry<bool> FastUnityAnimatorBehaviours = null!;
+    public static ConfigEntry<bool> FastUnityIcalls = null!;
+    public static ConfigEntry<bool> FastMonoArrayAndCopy = null!;
+    public static ConfigEntry<bool> OptimizeCombatLoops = null!;
 
     public static void Init(ConfigFile config)
     {
@@ -1158,6 +1161,30 @@ internal static class Settings
             + "Impact: CPU (~0.12-0.16 ms/frame main thread, ~0.22-0.30 ms/frame across cores; active on Solo, FIKA, and Headless).\n"
             + "Safety: 100% bit-exact (zero C# callback changes). Default: ON.",
             49);
+
+        // Wave 5A - Permanent home: Section 1 (Engine Core Optimizations)
+        FastUnityIcalls = BindAdvanced(config, SectionExperimental,
+            "Speed up Unity scripting bridge calls", true,
+            "Replaces the nine hottest Unity C#-to-C++ bridge wrappers (Component.transform, Component.gameObject, GameObject.transform, Behaviour/Collider/Renderer.enabled, and Transform position/rotation/hasChanged calls) with lean leaf fast paths that drop bogus stack write-barriers and redundant double wrapper lookups while keeping full back-pointer verification and exact vanilla error fallbacks.\n"
+            + "Impact: CPU (~0.40-0.55 ms/frame main thread in combat; active on Solo, FIKA, and Headless).\n"
+            + "Safety: 100% bit-exact (any null, destroyed, weak, or uncached wrapper falls back to vanilla). Default: ON.",
+            47);
+
+        // Wave 5B - Permanent home: Section 1 (Engine Core Optimizations)
+        FastMonoArrayAndCopy = BindAdvanced(config, SectionExperimental,
+            "Speed up Mono Array.Clear and struct copies", true,
+            "Adds zero-barrier leaf fast paths in mono-2.0-bdwgc.dll for System.Array.Clear (removes per-call TLS lookup, unmodified handle-stack lock barrier, and scalar 8-byte zeroing loop) and mono_gc_wbarrier_range_copy (inlines <=64 B managed struct copies and read-before-CAS dirty-page checks instead of calling CRT memcpy).\n"
+            + "Impact: CPU (~0.18-0.22 ms/frame main thread in combat; active on Solo, FIKA, and Headless).\n"
+            + "Safety: 100% bit-exact (exact GC write-barrier and aligned zeroing semantics; falls back to vanilla for edge cases). Default: ON.",
+            45);
+
+        // Wave 5C - Permanent home: Section 4 (Physics and Movement) / Section 3 (Graphics, Textures, and Raid Fixes)
+        OptimizeCombatLoops = BindAdvanced(config, SectionExperimental,
+            "Skip dead-bot late updates, redundant audio & mag loops", true,
+            "Stops truly dead AI corpses from running Player.LateUpdate, ComplexLateUpdate, FixedUpdate, and the never-stopped LateFixedUpdateRoutine coroutine, makes AI FakeCallbackCoroutine event-driven, skips unchanged MetaXR spatializer FMOD parameter writes (client only), skips unchanged SpringMagazineVisual cartridge scans, and short-circuits BasePlayerCulling ballistic angle checks when already visible.\n"
+            + "Impact: CPU (~0.25-0.50 ms/frame in mid/late combat; local player, FIKA Revive downed players, corpses, and active audio remain untouched).\n"
+            + "Safety: Lossless (active on Solo, FIKA, and Headless; audio spatializer cache auto-skips on Headless). Default: ON.",
+            43);
     }
 
     private static ConfigEntry<T> BindStandard<T>(

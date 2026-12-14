@@ -109,7 +109,7 @@ internal static class FrameAllocOpt
         public readonly Dictionary<int, CloudEntryState> Entries = new();
     }
 
-    internal static long TlsBuffersReused, GuiLayoutsReused, UnderbarrelLookups, StringIsNullOrEmptyFast;
+    internal static long TlsBuffersReused, GuiLayoutsReused, UnderbarrelLookups, StringIsNullOrEmptyFast = 0;
     internal static long CloudBuffersReused, ImprovementsSkipped, StencilDrawsFast, AnalyticDrawsFast, PlayerTicksFast;
     internal static long ThirdPersonFovCoroutinesSkipped, QuestItemCountsFast, NightVisionChecksFast;
     internal static long ConditionCounterTestsFast, RollingMedianFast;
@@ -1330,31 +1330,27 @@ internal static class FrameAllocOpt
     private static bool IsNullOrEmptyCharPrefix(IEnumerable<char>? collection, ref bool __result)
     {
         if (!_initialized || !RuntimeGate.GateTrimVanillaFrameAllocs) return true;
-        if (collection == null)
-        {
-            __result = true;
-            Interlocked.Increment(ref StringIsNullOrEmptyFast);
-            return false;
-        }
-
         if (collection is string s)
         {
             __result = s.Length == 0;
-            Interlocked.Increment(ref StringIsNullOrEmptyFast);
+            return false;
+        }
+
+        if (collection == null)
+        {
+            __result = true;
             return false;
         }
 
         if (collection is char[] arr)
         {
             __result = arr.Length == 0;
-            Interlocked.Increment(ref StringIsNullOrEmptyFast);
             return false;
         }
 
         if (collection is ICollection<char> c)
         {
             __result = c.Count == 0;
-            Interlocked.Increment(ref StringIsNullOrEmptyFast);
             return false;
         }
 

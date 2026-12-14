@@ -124,6 +124,7 @@ internal static class Program
         Run("Wave 1 BotPhysicsLeak allowlist, IL audit & live PE targets", BotPhysicsLeakTests.Run);
         Run("Wave 2 BotCoverSearch 10k-seed differential fuzz, heap/NaN, visited wraparound & live PE targets", BotCoverSearchTests.Run);
         Run("Wave 3 BotCoreOpt & FrameAllocOpt math + live PE/IL targets", BotCoreOptTests.Run);
+        Run("Wave 5 CombatLoopPolicy, 10k ballistic fuzz & 24 live PE targets", CombatLoopTests.Run);
         Run("TripwireMath segment distance (parallel, skew, degenerate)", TripwireMathTests.TestTripwireSegmentDistance);
         Run("TripwireMath enter edge & exit hysteresis", TripwireMathTests.TestTripwireEnterExitHysteresis);
         Run("TripwireMath sweep catches fast crossings", TripwireMathTests.TestTripwireSweepCatchesFastCrossing);
