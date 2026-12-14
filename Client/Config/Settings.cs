@@ -55,6 +55,7 @@ internal static class Settings
     public const string SectionMenuUi = "6. Menu and UI Performance";
     public const string SectionDiagnostics = "7. Troubleshooting and Benchmarks";
     public const string SectionLoading = "8. Raid Loading and Bot Spawns";
+    public const string SectionExperimental = "9. Experimental (Bot Perf Pass)";
 
     // Section 1: Engine Core Optimizations
     public static ConfigEntry<bool> EnableNativePatches = null!;
@@ -171,6 +172,25 @@ internal static class Settings
     public static ConfigEntry<bool> RemoveBotSpawnWaits = null!;
     public static ConfigEntry<int> AudioLoadingBatchSize = null!;
     public static ConfigEntry<SoundClipLoadingMode> SoundClipLoading = null!;
+
+    // Section 9: Experimental (Bot Perf Pass) - temporary staging section for A/B testing before promotion.
+    // Permanent section targets once verified are noted above each entry in Init().
+    public static ConfigEntry<bool> EnableBotPerfExperimental = null!;
+    public static ConfigEntry<bool> FixBrokenIndoorTriggers = null!;
+    public static ConfigEntry<bool> RecoverReplacementIndoorTriggers = null!;
+    public static ConfigEntry<bool> FixPhysicsEntityLeaks = null!;
+    public static ConfigEntry<bool> AllowAuditedTriggerMods = null!;
+    public static ConfigEntry<bool> OptimizeBotCoverSearch = null!;
+    public static ConfigEntry<bool> FixAiControllerDeadBotLeak = null!;
+    public static ConfigEntry<bool> SkipDeadMovementRaycast = null!;
+    public static ConfigEntry<bool> OptimizeMuzzleUpdates = null!;
+    public static ConfigEntry<bool> SkipThirdPersonFovCoroutines = null!;
+    public static ConfigEntry<bool> OptimizeBotAndQuestAllocs = null!;
+    public static ConfigEntry<bool> OptimizeStationaryTriggerSearch = null!;
+    public static ConfigEntry<bool> FastUnityPlayableTraversal = null!;
+    public static ConfigEntry<bool> FastUnityPhysxShapeChange = null!;
+    public static ConfigEntry<bool> FastUnityStackAllocator = null!;
+    public static ConfigEntry<bool> FastUnityAnimatorBehaviours = null!;
 
     public static void Init(ConfigFile config)
     {
@@ -1004,6 +1024,140 @@ internal static class Settings
             + "Impact: CPU + stutters (fewer first-play hitches). Weapon preload uses some extra RAM for loaded weapon sounds.\n"
             + "Safety: High (not used on Fika Headless). Default: Background and weapon preload. Recommended: Background and weapon preload.",
             55);
+
+        // =====================================================================
+        // Section 9: Experimental (Bot Perf Pass)
+        // Temporary staging section for the 4-wave bot/core optimization pass.
+        // Permanent destination section for each setting is noted in comments below.
+        // =====================================================================
+
+        // Permanent home: dissolve master switch after testing and promote individual settings.
+        EnableBotPerfExperimental = BindStandard(config, SectionExperimental,
+            "Enable experimental bot and core fixes", true,
+            "Master switch for the experimental 4-wave bot performance and core-engine optimization pass (physics leak guards, zero-allocation cover graph search, per-bot loop/allocation fixes, and bit-exact native animation/physics kernels).\n"
+            + "Impact: CPU + RAM + stability in bot-heavy raids (no bot animation throttling, no IK suppression, and zero AI behavior changes).\n"
+            + "Safety: High (all sub-fixes are live-toggleable and obey Disable all fixes). Default: ON.",
+            100);
+
+        // Wave 1A - Permanent home: Section 3 (Graphics, Textures, and Raid Fixes -> alongside/inside FixAmbientAndSpawnLeaks)
+        FixBrokenIndoorTriggers = BindAdvanced(config, SectionExperimental,
+            "Guard against destroyed indoor trigger crashes", true,
+            "Checks that indoor/outdoor trigger volumes are still alive before querying their transforms so map-rework mods that destroy donor triggers cannot cause NullReferenceExceptions that kill the indoor-check loop or break bot hit reactions and grenade cleanup.\n"
+            + "Impact: Stability (prevents raid-long physics locks triggered by failed grenade explosions on map reworks).\n"
+            + "Safety: Lossless bug fix (active on Solo, FIKA, and Headless). Default: ON.",
+            95);
+
+        // Wave 1A opt-in - Permanent home: Section 3 (Graphics, Textures, and Raid Fixes, opt-in)
+        RecoverReplacementIndoorTriggers = BindAdvanced(config, SectionExperimental,
+            "Recover replacement indoor triggers on map reworks (opt-in)", false,
+            "Opt-in: When Guard against destroyed indoor trigger crashes is ON and a map-rework mod destroyed the base map's triggers while loading a replacement EnvironmentManager or TriggerGroup, hands control over to the live replacement triggers so indoor/outdoor audio and lighting keep working instead of falling back to all-outdoor.\n"
+            + "Impact: Correct indoor/outdoor detection on map reworks like Lighthouse Rework.\n"
+            + "Safety: Medium-High (inactive on vanilla maps where donor triggers stay alive; active on Solo, FIKA, and Headless). Default: OFF.",
+            94);
+
+        // Wave 1B+1C - Permanent home: Section 4 (Physics and Movement, alongside BTR & tripwire releases)
+        FixPhysicsEntityLeaks = BindAdvanced(config, SectionExperimental,
+            "Fix grenade, airdrop, prop, and corpse physics leaks", true,
+            "Fixes four vanilla physics-simulation leaks: guarantees exploded grenades still delete themselves if blast damage throws an error, unregisters airdrops as soon as they touch down (and sweeps already-landed crates), unregisters infinite-lifetime clutter props once they sleep, cleans up PKM ammo belts that fall into the void, and clears corpse interpolation once a ragdoll finishes settling.\n"
+            + "Impact: CPU (prevents Physics.Simulate from locking ON at 2-3 ms/frame for the rest of the raid).\n"
+            + "Safety: Lossless (falling airdrops, active grenades, moving props, and active ragdoll timers are untouched; active on Solo, FIKA, and Headless). Default: ON.",
+            90);
+
+        // Wave 1D - Permanent home: Section 4 (fold into SkipUnusedHitTriggers once verified)
+        AllowAuditedTriggerMods = BindAdvanced(config, SectionExperimental,
+            "Allow audited trigger mods (DoorDash, MapVariants, Icebreaker)", true,
+            "Allows Skip unused collision trigger checks to stay active alongside three audited mods whose trigger callbacks never depend on character hitbox bones (DoorDash PlayerDamager verified via bytecode check, MapVariants TransitPoint hook, and Icebreaker's unused VolumetricFogAndMist FogVolume).\n"
+            + "Impact: CPU (~0.65-0.75 ms/frame saved whenever physics simulation runs during ragdolls or grenades).\n"
+            + "Safety: Very high (unknown trigger mods still automatically disable Skip unused collision trigger checks; live-switchable). Default: ON.",
+            88);
+
+        // Wave 2A - Permanent home: Section 8 (Raid Loading and Bot Spawns) or Section 4
+        OptimizeBotCoverSearch = BindAdvanced(config, SectionExperimental,
+            "Speed up bot cover-point graph search", true,
+            "Replaces the base game's slow O(N^2) cover-search priority list, duplicate visited hash sets, 500-deep recursion, per-node heap allocations, and redundant hide-check closures with a flat value-type binary heap and generation-stamped visited array.\n"
+            + "Impact: CPU + memory (~0.3-0.4 ms/frame average, ~1+ ms smoother combat spikes, and eliminates the #1 vanilla garbage allocator; full win on FIKA Headless too).\n"
+            + "Safety: Lossless (bit-exact cover selection and tie-breaking; verified against vanilla). Default: ON.",
+            80);
+
+        // Wave 2B - Permanent home: Section 3 (FixAmbientAndSpawnLeaks) or Section 5 (Memory and Stutter Reduction)
+        FixAiControllerDeadBotLeak = BindAdvanced(config, SectionExperimental,
+            "Fix AI controller dead-bot memory leak", true,
+            "Vanilla adds dead and despawned bots to AICoreController's removal list and forgets to clear the list after removing them, pinning dead bot brains and players in memory for the whole raid and re-hashing them every frame.\n"
+            + "Impact: RAM + CPU (especially valuable in long raids, wave spawners, and FIKA Headless servers).\n"
+            + "Safety: Lossless bug fix. Default: ON.",
+            78);
+
+        // Wave 3A - Permanent home: Section 4 (Physics and Movement -> alongside/inside OptimizeCombatPhysics)
+        SkipDeadMovementRaycast = BindAdvanced(config, SectionExperimental,
+            "Remove unused bot and player ground raycast", true,
+            "Removes a dead per-frame downward Physics.Raycast in SimpleCharacterController.Move that writes a private _isAbsoluteGrounded flag read only by an unused step-up helper with zero callers.\n"
+            + "Impact: CPU (eliminates ~1 dead raycast per active bot per frame; full win on Solo, FIKA, and Headless).\n"
+            + "Safety: Lossless (all real ground, slope, and stair checks stay untouched). Default: ON.",
+            70);
+
+        // Wave 3B - Permanent home: Section 3 (Graphics, Textures, and Raid Fixes -> alongside DisableOtherMuzzleShadows)
+        OptimizeMuzzleUpdates = BindAdvanced(config, SectionExperimental,
+            "Gate distant muzzle fume and fix 58x indoor check", true,
+            "Skips per-frame muzzle-fume position tracking on weapons far beyond the 10 m fume emission radius (using a staggered 20 m check buffer) and fixes a vanilla bug that ran global muzzle indoor attenuation once per weapon per frame instead of once per frame.\n"
+            + "Impact: CPU + visual accuracy on healthy maps (disabled on FIKA Headless).\n"
+            + "Safety: Lossless (nearby visuals within 10 m are identical; compatible with HollywoodFX and FIKA). Default: ON.",
+            68);
+
+        // Wave 3C - Permanent home: Section 5 (Memory and Stutter Reduction -> inside/alongside TrimVanillaFrameAllocs)
+        SkipThirdPersonFovCoroutines = BindAdvanced(config, SectionExperimental,
+            "Skip no-op third-person weapon FOV coroutines", true,
+            "Stops third-person bots and characters from spawning ~1,800+ end-of-frame WaitForEndOfFrame coroutines per second that only check an already-1.0 ribcage scale, while keeping first-person scaling and FreeCam/Spectator transitions untouched.\n"
+            + "Impact: CPU + memory (cuts ~0.13 MB/s churn and coroutine scheduler overhead; skipped on FIKA Headless).\n"
+            + "Safety: Lossless (compatible with FOVFix, FreeCam, and Spectator). Default: ON.",
+            66);
+
+        // Wave 3D - Permanent home: Section 5 (Memory and Stutter Reduction -> inside/alongside TrimVanillaFrameAllocs)
+        OptimizeBotAndQuestAllocs = BindAdvanced(config, SectionExperimental,
+            "Remove quest, NVG check, and movement median allocations", true,
+            "Replaces allocation-heavy LINQ and yield-iterator loops in quest item counting, bot night-vision checks, 1-second quest condition checks, and movement slope rolling averages with plain allocation-free loops.\n"
+            + "Impact: Memory + CPU (~0.50 MB/s less main-thread garbage churn; active on Solo, FIKA, and Headless).\n"
+            + "Safety: Lossless (exact same results and floating-point precision). Default: ON.",
+            64);
+
+        // Wave 3E - Permanent home: Section 4 (Physics and Movement)
+        OptimizeStationaryTriggerSearch = BindAdvanced(config, SectionExperimental,
+            "Skip redundant stationary trigger-searcher passes", true,
+            "Skips the unchanged enter/exit diff pass on bots that have not moved since the last trigger scan (while still firing stay callbacks every frame) and removes unused 10-second Stopwatch timer calls on the non-yielding default trigger searcher.\n"
+            + "Impact: CPU (small steady savings on stationary bots; all gameplay triggers including bushes, mines, barbed wire, and trains remain 100% active).\n"
+            + "Safety: Lossless (active on Solo, FIKA, and Headless). Default: ON.",
+            62);
+
+        // Wave 4A - Permanent home: Section 1 (Engine Core Optimizations)
+        FastUnityPlayableTraversal = BindAdvanced(config, SectionExperimental,
+            "Speed up native animation graph traversal", true,
+            "Replaces Unity's cache-miss-heavy PlayableGraph traversal and AnimationPlayable pre-processing loops with prefetched native C kernels that handle plain animation clip leaves inline and skip proven no-op virtual calls.\n"
+            + "Impact: CPU (~0.2-0.3 ms/frame main thread, ~1.3-1.6 ms/frame across CPU cores; huge on 4-6 core CPUs and FIKA Headless).\n"
+            + "Safety: 100% bit-exact (zero Animator throttling or skipping; every animation evaluates at full rate). Default: ON.",
+            55);
+
+        // Wave 4B - Permanent home: Section 1 (Engine Core Optimizations)
+        FastUnityPhysxShapeChange = BindAdvanced(config, SectionExperimental,
+            "Prefetch native physics shape interaction scans", true,
+            "Fuses PhysX's ShapeSim transform-change interaction iterator into a single native C kernel with 5-ahead pointer prefetching to reduce main-thread cache stalls when syncing animated bot bone colliders.\n"
+            + "Impact: CPU (~0.15-0.25 ms/frame main thread in bot-heavy raids; full win on Solo, FIKA, and Headless).\n"
+            + "Safety: 100% bit-exact (stateless drop-in replacement). Default: ON.",
+            53);
+
+        // Wave 4C - Permanent home: Section 1 (Engine Core Optimizations)
+        FastUnityStackAllocator = BindAdvanced(config, SectionExperimental,
+            "Remove redundant locks in native thread-local stack allocator", true,
+            "Replaces five redundant CPU-wide atomic LOCK instructions and a redundant virtual size call in Unity's strictly thread-local StackAllocator<0> with plain aligned updates.\n"
+            + "Impact: CPU (~0.16-0.20 ms/frame across all threads during animation, culling, and rendering; active on Solo, FIKA, and Headless).\n"
+            + "Safety: 100% bit-exact on x86-64. Default: ON.",
+            51);
+
+        // Wave 4D - Permanent home: Section 1 (Engine Core Optimizations)
+        FastUnityAnimatorBehaviours = BindAdvanced(config, SectionExperimental,
+            "Speed up native animator behaviour dispatch and blend counts", true,
+            "Eliminates per-call heap allocations and eager scripting-wrapper locking inside Unity's Animator::FireBehaviours (while running every C# OnStateMove/OnStateUpdate callback identically) and vectorizes blend-tree active-child counting with SSE2/AVX2.\n"
+            + "Impact: CPU (~0.12-0.16 ms/frame main thread, ~0.22-0.30 ms/frame across cores; active on Solo, FIKA, and Headless).\n"
+            + "Safety: 100% bit-exact (zero C# callback changes). Default: ON.",
+            49);
     }
 
     private static ConfigEntry<T> BindStandard<T>(

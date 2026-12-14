@@ -166,6 +166,7 @@ public sealed class Plugin : BaseUnityPlugin
             }
             UnityUiPatches.Init(Logger);
             UnityJobWaitPatch.Init(Logger);
+            UnityBotKernelPatches.Init(Logger);
             if (!isHeadless)
                 UnityMipStreamingPatch.Init(Logger);
 
@@ -193,6 +194,8 @@ public sealed class Plugin : BaseUnityPlugin
             VaultingPerfOpt.Init(_harmony, Logger);
             CombatPhysicsOpt.Init(_harmony, Logger);
             PhysicsGateOpt.Init(_harmony, Logger);
+            BotCoverSearchOpt.Init(_harmony, Logger);
+            BotCoreOpt.Init(_harmony, Logger);
             if (!isHeadless)
                 ViewmodelInterpolation.Init(_harmony, Logger);
             if (!isHeadless)
@@ -266,6 +269,8 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(RaidGcController.Shutdown);
         if (!RuntimeGate.IsHeadless)
             SafeCleanup(ViewmodelInterpolation.Shutdown);
+        SafeCleanup(BotCoreOpt.Shutdown);
+        SafeCleanup(BotCoverSearchOpt.Shutdown);
         SafeCleanup(PhysicsGateOpt.Shutdown);
         SafeCleanup(CombatPhysicsOpt.Shutdown);
         SafeCleanup(VaultingPerfOpt.Shutdown);
@@ -298,6 +303,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         if (!RuntimeGate.IsHeadless)
             SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+        SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
         SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
         SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
         if (!RuntimeGate.IsHeadless)
@@ -350,6 +356,10 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityPlayableTraversal, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityPhysxShapeChange, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityStackAllocator, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityAnimatorBehaviours, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
@@ -377,6 +387,10 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityPlayableTraversal, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityPhysxShapeChange, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityStackAllocator, reason);
+            RuntimeGate.MarkUnavailable(Settings.FastUnityAnimatorBehaviours, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
@@ -448,6 +462,9 @@ public sealed class Plugin : BaseUnityPlugin
         // FIKA Headless stubs SpatialAudioSystem.Initialize and has no audio listener.
         RuntimeGate.MarkUnavailable(Settings.AudioLoadingBatchSize, reason);
         RuntimeGate.MarkUnavailable(Settings.SoundClipLoading, reason);
+        // Section 9 visual-only / Headless-stubbed items (all other Section 9 items stay active on Headless).
+        RuntimeGate.MarkUnavailable(Settings.OptimizeMuzzleUpdates, reason);
+        RuntimeGate.MarkUnavailable(Settings.SkipThirdPersonFovCoroutines, reason);
     }
 
     private void PatchLifecycle(Harmony harmony)
@@ -554,7 +571,10 @@ public sealed class Plugin : BaseUnityPlugin
                 // Always clear systems that can observe objects before OnGameStarted (pre-raid aborts)
                 // or inside Hideout (Shooting Range viewmodel smoothing, AmbientLight, AreaLights, RenderPassOpt)
                 // so no GameWorld or scene refs leak.
+                RaidFixes.OnRaidEnd();
                 PhysicsGateOpt.OnRaidEnd();
+                BotCoverSearchOpt.OnRaidEnd();
+                BotCoreOpt.OnRaidEnd();
                 FrameAllocOpt.OnRaidEnd();
                 if (!RuntimeGate.IsHeadless)
                 {
@@ -593,6 +613,7 @@ public sealed class Plugin : BaseUnityPlugin
         VaultingPerfOpt.OnRaidStart();
         CombatPhysicsOpt.OnRaidStart();
         PhysicsGateOpt.OnRaidStart();
+        BotCoreOpt.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
@@ -628,6 +649,8 @@ public sealed class Plugin : BaseUnityPlugin
         VaultingPerfOpt.OnRaidEnd();
         CombatPhysicsOpt.OnRaidEnd();
         PhysicsGateOpt.OnRaidEnd(preserveActiveSceneConfig);
+        BotCoverSearchOpt.OnRaidEnd();
+        BotCoreOpt.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.OnRaidEnd();
         if (!RuntimeGate.IsHeadless)
@@ -659,6 +682,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         UnityUiPatches.Apply(Logger);
         UnityJobWaitPatch.Apply(Logger);
+        UnityBotKernelPatches.Apply(Logger);
         if (!RuntimeGate.IsHeadless)
             UnityMipStreamingPatch.Apply(Logger);
 
@@ -683,6 +707,8 @@ public sealed class Plugin : BaseUnityPlugin
         }
         PhysicsFixes.Apply();
         PhysicsGateOpt.Apply();
+        BotCoverSearchOpt.Apply();
+        BotCoreOpt.Apply();
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.Apply();
         if (!RuntimeGate.IsHeadless)
@@ -752,7 +778,10 @@ public sealed class Plugin : BaseUnityPlugin
             }
             else if (wasInHideout)
             {
+                RaidFixes.OnRaidEnd();
                 PhysicsGateOpt.OnRaidEnd();
+                BotCoverSearchOpt.OnRaidEnd();
+                BotCoreOpt.OnRaidEnd();
                 FrameAllocOpt.OnRaidEnd();
                 if (!RuntimeGate.IsHeadless)
                 {
@@ -853,6 +882,8 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(RaidGcController.Shutdown);
             if (!RuntimeGate.IsHeadless)
                 SafeCleanup(ViewmodelInterpolation.Shutdown);
+            SafeCleanup(BotCoreOpt.Shutdown);
+            SafeCleanup(BotCoverSearchOpt.Shutdown);
             SafeCleanup(PhysicsGateOpt.Shutdown);
             SafeCleanup(CombatPhysicsOpt.Shutdown);
             SafeCleanup(VaultingPerfOpt.Shutdown);
@@ -896,6 +927,7 @@ public sealed class Plugin : BaseUnityPlugin
             //    so active worker threads returning from callees never UAF on VirtualFree.
             if (!RuntimeGate.IsHeadless)
                 SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+            SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
             SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
             SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
             if (!RuntimeGate.IsHeadless)

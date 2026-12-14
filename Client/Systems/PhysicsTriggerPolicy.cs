@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 
 namespace EngineFixes.Systems;
 
@@ -20,6 +22,35 @@ internal static class PhysicsTriggerPolicy
 {
     private const BindingFlags DeclaredInstanceFlags =
         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+    private static readonly OpCode[] SingleByteOpCodes = new OpCode[256];
+    private static readonly bool[] SingleByteOpCodeValid = new bool[256];
+    private static readonly OpCode[] MultiByteOpCodes = new OpCode[256];
+    private static readonly bool[] MultiByteOpCodeValid = new bool[256];
+
+    static PhysicsTriggerPolicy()
+    {
+        FieldInfo[] fields = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static);
+        for (int i = 0; i < fields.Length; i++)
+        {
+            if (fields[i].FieldType != typeof(OpCode))
+                continue;
+
+            OpCode op = (OpCode)fields[i].GetValue(null)!;
+            ushort val = unchecked((ushort)op.Value);
+            if (op.Size == 1 && val < 256)
+            {
+                SingleByteOpCodes[val] = op;
+                SingleByteOpCodeValid[val] = true;
+            }
+            else if (op.Size == 2 && (val >> 8) == 0xFE)
+            {
+                byte lo = (byte)(val & 0xFF);
+                MultiByteOpCodes[lo] = op;
+                MultiByteOpCodeValid[lo] = true;
+            }
+        }
+    }
 
     /// <summary>
     /// Scans <paramref name="types"/> and returns the first type that declares (or inherits from
@@ -253,6 +284,366 @@ internal static class PhysicsTriggerPolicy
     }
 
     /// <summary>
+    /// Returns true for audited third-party library MonoBehaviours that are allowed ONLY when the
+    /// live-toggleable <c>AllowAuditedTriggerMods</c> gate is ON.
+    /// Currently strictly <c>VolumetricFogAndMist.FogVolume</c> (exact full name, any assembly —
+    /// bundled Kronnect VolumetricFogAndMist script that checks only camera/targetCollider).
+    /// </summary>
+    public static bool IsAuditedOptInTriggerType(string? typeFullName)
+    {
+        return string.Equals(typeFullName, "VolumetricFogAndMist.FogVolume", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Returns true strictly for <c>tarkin.doordash.PlayerDamager</c> inside <c>tarkin.doordash.dll</c>.
+    /// Must NEVER be trusted on name alone — callers must also verify <c>OnTriggerEnter</c> IL via
+    /// <see cref="EvaluateDoorDashPlayerDamagerSymbols"/> (Cecil) or
+    /// <see cref="VerifyDoorDashPlayerDamagerByReflection"/> (Reflection fallback).
+    /// </summary>
+    public static bool IsDoorDashPlayerDamagerType(string? assemblyName, string? typeFullName)
+    {
+        return string.Equals(assemblyName, "tarkin.doordash", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(typeFullName, "tarkin.doordash.PlayerDamager", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Pure IL-symbol audit for <c>tarkin.doordash.PlayerDamager.OnTriggerEnter</c>.
+    /// Returns true iff the trigger method references <c>PlayerLayer</c> (e.g.
+    /// <c>LayersMaskController.PlayerLayer</c>) AND does NOT reference <c>HitColliderLayer</c> /
+    /// <c>HitCollider</c> or <c>BodyPartCollider</c> anywhere in its own body (opcodes, locals,
+    /// generic arguments, or string literals).
+    /// </summary>
+    public static bool EvaluateDoorDashPlayerDamagerSymbols(
+        IEnumerable<string>? memberAndTypeSymbols,
+        IEnumerable<string>? stringLiterals = null)
+    {
+        if (memberAndTypeSymbols == null)
+            return false;
+
+        bool hasPlayerLayer = false;
+        foreach (string symbol in memberAndTypeSymbols)
+        {
+            if (string.IsNullOrEmpty(symbol))
+                continue;
+
+            if (IsForbiddenDoorDashSymbol(symbol))
+                return false;
+
+            if (IsPlayerLayerSymbol(symbol))
+                hasPlayerLayer = true;
+        }
+
+        if (stringLiterals != null)
+        {
+            foreach (string lit in stringLiterals)
+            {
+                if (!string.IsNullOrEmpty(lit) && IsForbiddenDoorDashSymbol(lit))
+                    return false;
+            }
+        }
+
+        return hasPlayerLayer;
+    }
+
+    /// <summary>
+    /// Pure-Reflection <c>MethodBody</c> IL verifier for <c>tarkin.doordash.PlayerDamager</c>,
+    /// used both as the runtime fallback when <c>Assembly.Location</c> is unavailable for Cecil
+    /// and directly in unit tests. Fails closed on any missing/unreadable body, unexpected
+    /// <c>OnTriggerStay</c>/<c>OnTriggerExit</c>, hidden base class, <c>calli</c>, or unresolvable
+    /// metadata token.
+    /// </summary>
+    public static bool VerifyDoorDashPlayerDamagerByReflection(
+        Type? type,
+        Type monoBehaviourBaseType,
+        Type? colliderType)
+    {
+        if (type == null || monoBehaviourBaseType == null || type.IsInterface)
+            return false;
+
+        try
+        {
+            // Require direct MonoBehaviour inheritance so no non-audited base can smuggle extra trigger callbacks.
+            if (type.BaseType != monoBehaviourBaseType)
+                return false;
+
+            MethodInfo[] methods = type.GetMethods(DeclaredInstanceFlags);
+            MethodInfo? onTriggerEnter = null;
+            for (int i = 0; i < methods.Length; i++)
+            {
+                MethodInfo m = methods[i];
+                if (m.IsAbstract || m.IsGenericMethod || !IsUnityTriggerMethodName(m.Name))
+                    continue;
+                if (!HasUnityTriggerSignature(m, colliderType))
+                    continue;
+
+                if (!string.Equals(m.Name, "OnTriggerEnter", StringComparison.Ordinal))
+                    return false;
+                if (onTriggerEnter != null)
+                    return false;
+
+                onTriggerEnter = m;
+            }
+
+            if (onTriggerEnter == null)
+                return false;
+
+            MethodBody? body = onTriggerEnter.GetMethodBody();
+            if (body == null)
+                return false;
+
+            byte[]? il = body.GetILAsByteArray();
+            if (il == null || il.Length == 0)
+                return false;
+
+            var symbols = new List<string>(32);
+            var stringLiterals = new List<string>(4);
+
+            IList<LocalVariableInfo> locals = body.LocalVariables;
+            for (int i = 0; i < locals.Count; i++)
+                CollectReflectionTypeSymbols(locals[i].LocalType, symbols, 0);
+
+            Module module = onTriggerEnter.Module;
+            Type[]? typeGenArgs = type.IsGenericType ? type.GetGenericArguments() : null;
+            Type[]? methodGenArgs = onTriggerEnter.IsGenericMethod ? onTriggerEnter.GetGenericArguments() : null;
+
+            int offset = 0;
+            while (offset < il.Length)
+            {
+                byte opByte = il[offset++];
+                OpCode op;
+                if (opByte == 0xFE)
+                {
+                    if (offset >= il.Length)
+                        return false;
+                    byte second = il[offset++];
+                    if (!MultiByteOpCodeValid[second])
+                        return false;
+                    op = MultiByteOpCodes[second];
+                }
+                else
+                {
+                    if (!SingleByteOpCodeValid[opByte])
+                        return false;
+                    op = SingleByteOpCodes[opByte];
+                }
+
+                switch (op.OperandType)
+                {
+                    case OperandType.InlineNone:
+                        break;
+                    case OperandType.ShortInlineBrTarget:
+                    case OperandType.ShortInlineI:
+                    case OperandType.ShortInlineVar:
+                        if (offset + 1 > il.Length)
+                            return false;
+                        offset += 1;
+                        break;
+                    case OperandType.InlineVar:
+                        if (offset + 2 > il.Length)
+                            return false;
+                        offset += 2;
+                        break;
+                    case OperandType.InlineBrTarget:
+                    case OperandType.InlineI:
+                    case OperandType.ShortInlineR:
+                        if (offset + 4 > il.Length)
+                            return false;
+                        offset += 4;
+                        break;
+                    case OperandType.InlineI8:
+                    case OperandType.InlineR:
+                        if (offset + 8 > il.Length)
+                            return false;
+                        offset += 8;
+                        break;
+                    case OperandType.InlineSwitch:
+                        if (offset + 4 > il.Length)
+                            return false;
+                        int count = ReadInt32LittleEndian(il, offset);
+                        offset += 4;
+                        if (count < 0 || count > (il.Length - offset) / 4)
+                            return false;
+                        offset += count * 4;
+                        break;
+                    case OperandType.InlineSig:
+                        // Fail closed on indirect calli signatures.
+                        return false;
+                    case OperandType.InlineString:
+                        if (offset + 4 > il.Length)
+                            return false;
+                        int strToken = ReadInt32LittleEndian(il, offset);
+                        offset += 4;
+                        string? literal = module.ResolveString(strToken);
+                        if (literal != null)
+                            stringLiterals.Add(literal);
+                        break;
+                    case OperandType.InlineField:
+                        if (offset + 4 > il.Length)
+                            return false;
+                        int fieldToken = ReadInt32LittleEndian(il, offset);
+                        offset += 4;
+                        FieldInfo? field = module.ResolveField(fieldToken, typeGenArgs, methodGenArgs);
+                        if (field == null)
+                            return false;
+                        CollectReflectionMemberSymbols(field, symbols);
+                        break;
+                    case OperandType.InlineMethod:
+                        if (offset + 4 > il.Length)
+                            return false;
+                        int methodToken = ReadInt32LittleEndian(il, offset);
+                        offset += 4;
+                        MethodBase? resolvedMethod = module.ResolveMethod(methodToken, typeGenArgs, methodGenArgs);
+                        if (resolvedMethod == null)
+                            return false;
+                        CollectReflectionMemberSymbols(resolvedMethod, symbols);
+                        break;
+                    case OperandType.InlineType:
+                        if (offset + 4 > il.Length)
+                            return false;
+                        int typeToken = ReadInt32LittleEndian(il, offset);
+                        offset += 4;
+                        Type? resolvedType = module.ResolveType(typeToken, typeGenArgs, methodGenArgs);
+                        if (resolvedType == null)
+                            return false;
+                        CollectReflectionTypeSymbols(resolvedType, symbols, 0);
+                        break;
+                    case OperandType.InlineTok:
+                        if (offset + 4 > il.Length)
+                            return false;
+                        int tok = ReadInt32LittleEndian(il, offset);
+                        offset += 4;
+                        MemberInfo? member = module.ResolveMember(tok, typeGenArgs, methodGenArgs);
+                        if (member == null)
+                            return false;
+                        CollectReflectionMemberSymbols(member, symbols);
+                        break;
+                    default:
+                        return false;
+                }
+            }
+
+            return EvaluateDoorDashPlayerDamagerSymbols(symbols, stringLiterals);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsForbiddenDoorDashSymbol(string symbol)
+    {
+        return symbol.IndexOf("HitCollider", StringComparison.OrdinalIgnoreCase) >= 0
+            || symbol.IndexOf("BodyPartCollider", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static bool IsPlayerLayerSymbol(string symbol)
+    {
+        return string.Equals(symbol, "PlayerLayer", StringComparison.Ordinal)
+            || symbol.EndsWith(".PlayerLayer", StringComparison.Ordinal)
+            || symbol.EndsWith("::PlayerLayer", StringComparison.Ordinal);
+    }
+
+    private static int ReadInt32LittleEndian(byte[] buf, int offset)
+    {
+        return buf[offset]
+            | (buf[offset + 1] << 8)
+            | (buf[offset + 2] << 16)
+            | (buf[offset + 3] << 24);
+    }
+
+    private static void CollectReflectionMemberSymbols(MemberInfo member, List<string> symbols)
+    {
+        if (member is Type t)
+        {
+            CollectReflectionTypeSymbols(t, symbols, 0);
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(member.Name))
+            symbols.Add(member.Name);
+
+        Type? decl = member.DeclaringType;
+        if (decl != null)
+        {
+            symbols.Add($"{decl.Name}.{member.Name}");
+            if (!string.IsNullOrEmpty(decl.FullName))
+                symbols.Add($"{decl.FullName}::{member.Name}");
+            CollectReflectionTypeSymbols(decl, symbols, 0);
+        }
+
+        if (member is FieldInfo fi)
+        {
+            CollectReflectionTypeSymbols(fi.FieldType, symbols, 0);
+        }
+        else if (member is MethodBase mb)
+        {
+            if (mb is MethodInfo mi)
+            {
+                if (mi.IsGenericMethod)
+                {
+                    Type[] genArgs = mi.GetGenericArguments();
+                    for (int i = 0; i < genArgs.Length; i++)
+                        CollectReflectionTypeSymbols(genArgs[i], symbols, 0);
+                }
+
+                CollectReflectionTypeSymbols(mi.ReturnType, symbols, 0);
+            }
+
+            ParameterInfo[] parameters = mb.GetParameters();
+            for (int i = 0; i < parameters.Length; i++)
+                CollectReflectionTypeSymbols(parameters[i].ParameterType, symbols, 0);
+        }
+    }
+
+    private static void CollectReflectionTypeSymbols(Type? type, List<string> symbols, int depth)
+    {
+        if (type == null || depth > 8)
+            return;
+
+        if (!string.IsNullOrEmpty(type.Name))
+            symbols.Add(type.Name);
+        if (!string.IsNullOrEmpty(type.FullName))
+            symbols.Add(type.FullName!);
+
+        if (type.HasElementType)
+            CollectReflectionTypeSymbols(type.GetElementType(), symbols, depth + 1);
+
+        if (type.IsGenericType)
+        {
+            Type[] genArgs = type.GetGenericArguments();
+            for (int i = 0; i < genArgs.Length; i++)
+                CollectReflectionTypeSymbols(genArgs[i], symbols, depth + 1);
+        }
+    }
+
+    /// <summary>
+    /// Returns true for audited opt-in Harmony trigger patches controlled live by
+    /// <c>AllowAuditedTriggerMods</c> (currently MapVariants' <c>TransitPoint.OnTriggerEnter</c>
+    /// patch, which resolves only the local player's capsule via <c>GetComponentInParent&lt;Player&gt;</c>
+    /// and never depends on Layer 16 HitCollider).
+    /// </summary>
+    public static bool IsAuditedOptInHarmonyTriggerPatch(
+        string? targetDeclaringTypeFullName,
+        string? targetMethodName,
+        string? patchOwner,
+        string? patchDeclaringTypeFullName)
+    {
+        if (string.Equals(targetDeclaringTypeFullName, "EFT.Interactive.TransitPoint", StringComparison.Ordinal)
+            && string.Equals(targetMethodName, "OnTriggerEnter", StringComparison.Ordinal))
+        {
+            bool ownerMatches = !string.IsNullOrEmpty(patchOwner)
+                && string.Equals(patchOwner, "com.lennoxp90.mapvariants.transitclaim", StringComparison.OrdinalIgnoreCase);
+            bool typeMatches = !string.IsNullOrEmpty(patchDeclaringTypeFullName)
+                && (string.Equals(patchDeclaringTypeFullName, "MapVariants.Client.TransitVariantClaim", StringComparison.Ordinal)
+                    || patchDeclaringTypeFullName!.StartsWith("MapVariants.Client.TransitVariantClaim+", StringComparison.Ordinal));
+            if (ownerMatches || typeMatches)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Returns true for audited third-party Harmony patches on vanilla trigger callbacks that
     /// resolve only character capsule/spirit colliders (never Layer 16 HitCollider).
     /// </summary>
@@ -276,6 +667,15 @@ internal static class PhysicsTriggerPolicy
             {
                 return true;
             }
+        }
+
+        if (IsAuditedOptInHarmonyTriggerPatch(
+                targetDeclaringTypeFullName,
+                targetMethodName,
+                patchOwner,
+                patchDeclaringTypeFullName))
+        {
+            return true;
         }
 
         return false;

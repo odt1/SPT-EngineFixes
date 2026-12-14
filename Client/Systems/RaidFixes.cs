@@ -7,6 +7,7 @@ using Comfort.Common;
 using EFT;
 using EFT.Airdrop;
 using EFT.CameraControl;
+using EFT.EnvironmentEffect;
 using EFT.Hideout;
 using EFT.InventoryLogic;
 using EFT.SynchronizableObjects;
@@ -45,8 +46,14 @@ internal static class RaidFixes
     private static readonly Dictionary<int, int> CameraLastCullFrame = new();
     private static readonly HashSet<int> InactiveAmbientCamIds = new();
 
-    // Landed airdrop rigidbody tracking (strictly int Transform instance IDs; zero ServerAirDrop refs)
-    private static readonly HashSet<int> LandedAirdropIds = new();
+    // Broken indoor trigger recovery attempts (strictly int EnvironmentManagerBase instance IDs;
+    // guarantees at most one scene scan per broken manager instance when opt-in recovery is ON)
+    private static readonly HashSet<int> RecoveryAttemptedEnvManagerIds = new();
+    // Duplicate EnvironmentManager instances that deactivated themselves in Init() while the donor singleton
+    // was still alive (captured at scene load so opt-in recovery can bind their TriggerGroup in O(1) without
+    // scanning inactive objects). Cleared only in OnRaidEnd()/Shutdown(), never OnRaidStart().
+    private static readonly List<WeakReference<EnvironmentManager>> DeferredReplacementEnvManagers = new();
+    private static readonly HashSet<int> DeferredReplacementEnvManagerIds = new();
 
     // Truly dead player tracking (strictly int Player instance IDs populated on Player.OnDead;
     // keeps FIKA Revive downed players, whose IsAlive is false without OnDead, completely untouched)
@@ -90,6 +97,7 @@ internal static class RaidFixes
         }
 
         InstallAmbientAndLeakPatches(harmony, includeVisualGuards: !isHeadless);
+        InstallIndoorTriggerPatches(harmony);
         if (!isHeadless)
         {
             InstallMenuVideoPatches(harmony);
@@ -112,7 +120,7 @@ internal static class RaidFixes
 
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
-        LandedAirdropIds.Clear();
+        RecoveryAttemptedEnvManagerIds.Clear();
         DeadPlayerIds.Clear();
         ClearEffectDiscoveryCache();
         _pendingMenuVideoPauseRetries = 0;
@@ -139,7 +147,9 @@ internal static class RaidFixes
 
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
-        LandedAirdropIds.Clear();
+        RecoveryAttemptedEnvManagerIds.Clear();
+        DeferredReplacementEnvManagers.Clear();
+        DeferredReplacementEnvManagerIds.Clear();
         DeadPlayerIds.Clear();
         _pendingMenuVideoPauseRetries = 0;
     }
@@ -237,7 +247,9 @@ internal static class RaidFixes
 
         CameraLastCullFrame.Clear();
         InactiveAmbientCamIds.Clear();
-        LandedAirdropIds.Clear();
+        RecoveryAttemptedEnvManagerIds.Clear();
+        DeferredReplacementEnvManagers.Clear();
+        DeferredReplacementEnvManagerIds.Clear();
         DeadPlayerIds.Clear();
         _pendingMenuVideoPauseRetries = 0;
 
@@ -486,11 +498,7 @@ internal static class RaidFixes
                 AccessTools.Method(typeof(SpawnDelaysService), nameof(SpawnDelaysService.Dispose), Type.EmptyTypes),
                 nameof(SpawnDelaysDisposePostfix));
 
-            PatchPostfix(
-                harmony,
-                AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.ManualUpdate), new[] { typeof(float) }),
-                nameof(ServerAirDropManualUpdatePostfix));
-
+            // Clear _offlineSyncPacket on pool return (airdrop physics release lives in PhysicsGateOpt).
             PatchPostfix(
                 harmony,
                 AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.ReturnToPool), Type.EmptyTypes),
@@ -697,55 +705,15 @@ internal static class RaidFixes
         }
     }
 
-    private static void ServerAirDropManualUpdatePostfix(ServerAirDrop __instance)
-    {
-        if (!RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
-            return;
-
-        try
-        {
-            if (__instance._fallingStage != EAirdropFallingStage.Landed || __instance._syncObject == null)
-                return;
-
-            Transform? tr = __instance.SyncObjectTransform;
-            if (tr == null)
-                return;
-
-            int id = tr.GetInstanceID();
-            if (!LandedAirdropIds.Add(id))
-                return;
-
-            Rigidbody? rb = __instance.SyncObjectRigidbody;
-            if (rb != null)
-                ReleaseAirdropRigidbody(rb, syncTransformsFirst: true);
-        }
-        catch (Exception ex)
-        {
-            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(ServerAirDropManualUpdatePostfix));
-        }
-    }
-
     private static void ServerAirDropReturnToPoolPostfix(ServerAirDrop __instance)
     {
         try
         {
-            bool featureOn = RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks);
-            if (featureOn && __instance != null)
+            if (__instance != null
+                && RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+            {
                 __instance._offlineSyncPacket = default;
-
-            if (__instance == null || __instance._syncObject == null)
-                return;
-
-            Transform? tr = __instance.SyncObjectTransform;
-            if (tr != null)
-                LandedAirdropIds.Remove(tr.GetInstanceID());
-
-            if (!featureOn)
-                return;
-
-            Rigidbody? rb = __instance.SyncObjectRigidbody;
-            if (rb != null)
-                ReleaseAirdropRigidbody(rb, syncTransformsFirst: false);
+            }
         }
         catch (Exception ex)
         {
@@ -1186,32 +1154,366 @@ internal static class RaidFixes
         }
     }
 
-    private static void ReleaseAirdropRigidbody(Rigidbody rb, bool syncTransformsFirst)
+    // =========================================================================
+    // 2b. Broken Indoor Trigger Crash Guards & Opt-In Replacement Recovery
+    // =========================================================================
+
+    private static void InstallIndoorTriggerPatches(Harmony harmony)
     {
-        if (!PhysicsExtensions.UpdateController._enabled)
-            return;
-
-        List<PhysicsExtensions.UpdateController.RigidbodyData>? list = PhysicsExtensions.UpdateController._rigidbodies;
-        if (list == null || list.Count == 0)
-            return;
-
-        int matches = 0;
-        for (int i = 0; i < list.Count; i++)
+        try
         {
-            if (list[i].rigidbody == rb)
-                matches++;
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(EnvironmentManagerBase), nameof(EnvironmentManagerBase.TryFindTriggerByPos), new[] { typeof(Vector3) }),
+                nameof(EnvironmentManagerTryFindTriggerPrefix),
+                Priority.First);
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(EnvironmentManagerBase), nameof(EnvironmentManagerBase.TryFindEnvironmentIdByPos), new[] { typeof(Vector3) }),
+                nameof(EnvironmentManagerTryFindEnvIdPrefix),
+                Priority.First);
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(IndoorTrigger), nameof(IndoorTrigger.Check), new[] { typeof(Vector3) }),
+                nameof(IndoorTriggerCheckPrefix),
+                Priority.First);
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(TriggerGroup), nameof(TriggerGroup.Check), new[] { typeof(Vector3) }),
+                nameof(TriggerGroupCheckPrefix),
+                Priority.First);
+
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(EnvironmentManager), nameof(EnvironmentManager.OnDestroy), Type.EmptyTypes),
+                nameof(EnvironmentManagerOnDestroyPrefix),
+                Priority.First);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(InstallIndoorTriggerPatches));
         }
 
-        if (matches == 0)
-            return;
+        try
+        {
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(EnvironmentManager), nameof(EnvironmentManager.Init), Type.EmptyTypes),
+                nameof(EnvironmentManagerInitPrefix),
+                Priority.First);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.RecoverReplacementIndoorTriggers, ex, nameof(InstallIndoorTriggerPatches));
+        }
+    }
 
-        // Flush final landed crate transforms into PhysX before releasing simulation support,
-        // and drain any duplicate SupportRigidbody registrations cleanly.
-        if (syncTransformsFirst)
-            PhysicsExtensions.SyncTransforms();
+    /// <summary>
+    /// Guards <c>EnvironmentManagerBase.TryFindTriggerByPos(Vector3)</c> when <c>_haveRoot</c> is latched true
+    /// while <c>_rootTriggerGroup</c> was destroyed by a map-rework mod (Unity fake-null). Optionally invokes
+    /// one-shot replacement trigger recovery when <c>RecoverReplacementIndoorTriggers</c> is enabled.
+    /// </summary>
+    private static bool EnvironmentManagerTryFindTriggerPrefix(
+        EnvironmentManagerBase __instance,
+        ref IndoorTrigger? __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return true;
 
-        for (int i = 0; i < matches; i++)
-            PhysicsExtensions.UpdateController.UnsupportRigidbody(rb);
+        try
+        {
+            if (__instance == null)
+            {
+                __result = null;
+                return false;
+            }
+
+            if (!__instance._haveRoot || __instance._rootTriggerGroup == null)
+            {
+                if (__instance._haveRoot
+                    && RuntimeGate.GateRecoverReplacementIndoorTriggers
+                    && TryRecoverRootTriggerGroup(__instance))
+                {
+                    return true;
+                }
+
+                __result = null;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(EnvironmentManagerTryFindTriggerPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Guards <c>EnvironmentManagerBase.TryFindEnvironmentIdByPos(Vector3)</c> against a destroyed
+    /// <c>_rootTriggerGroup</c> (Unity fake-null), returning 0 (outdoor) or recovering a replacement root once.
+    /// </summary>
+    private static bool EnvironmentManagerTryFindEnvIdPrefix(
+        EnvironmentManagerBase __instance,
+        ref int __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return true;
+
+        try
+        {
+            if (__instance == null)
+            {
+                __result = 0;
+                return false;
+            }
+
+            if (!__instance._haveRoot || __instance._rootTriggerGroup == null)
+            {
+                if (__instance._haveRoot
+                    && RuntimeGate.GateRecoverReplacementIndoorTriggers
+                    && TryRecoverRootTriggerGroup(__instance))
+                {
+                    return true;
+                }
+
+                __result = 0;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(EnvironmentManagerTryFindEnvIdPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Guards <c>IndoorTrigger.Check(Vector3)</c> against a destroyed <c>IndoorTrigger</c> inside an otherwise
+    /// live <c>TriggerGroup._childrenTriggers</c> list before <c>base.transform.InverseTransformPoint(pos)</c> throws.
+    /// </summary>
+    private static bool IndoorTriggerCheckPrefix(
+        IndoorTrigger __instance,
+        ref IndoorTrigger? __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return true;
+
+        if (__instance == null)
+        {
+            __result = null;
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Guards <c>TriggerGroup.Check(Vector3)</c> against a destroyed child <c>TriggerGroup</c> in
+    /// <c>_childrenGroups</c>.
+    /// </summary>
+    private static bool TriggerGroupCheckPrefix(
+        TriggerGroup __instance,
+        ref IndoorTrigger? __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return true;
+
+        if (__instance == null)
+        {
+            __result = null;
+            return false;
+        }
+
+        return true;
+    }
+
+    private static readonly FieldInfo? EnvChangedBackingField =
+        AccessTools.Field(typeof(EnvironmentManager), "_onPlayerEnvironmentChanged");
+
+    /// <summary>
+    /// Guards <c>EnvironmentManager.OnDestroy()</c> so a retired or deactivated non-current manager
+    /// cleans up its own event subscribers and cancellation token without nulling the active
+    /// <c>EnvironmentManagerBase._instance</c> singleton or resetting <c>QualitySettings.shadowDistance</c>.
+    /// </summary>
+    private static bool EnvironmentManagerOnDestroyPrefix(EnvironmentManager __instance, bool __runOriginal)
+    {
+        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return true;
+
+        try
+        {
+            if (__instance != null
+                && EnvironmentManagerBase._instance != null
+                && !ReferenceEquals(EnvironmentManagerBase._instance, __instance))
+            {
+                EnvChangedBackingField?.SetValue(__instance, null);
+                try
+                {
+                    __instance._checkTriggersCancelationToken?.Cancel();
+                }
+                catch
+                {
+                }
+
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(EnvironmentManagerOnDestroyPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Opt-in recovery on <c>EnvironmentManager.Init()</c>: if an existing singleton lost its
+    /// <c>_rootTriggerGroup</c> (destroyed by a map rework) and the newly initializing manager carries a live
+    /// active <c>TriggerGroup</c>, cleanly retires the broken singleton so this replacement takes over.
+    /// </summary>
+    private static bool EnvironmentManagerInitPrefix(EnvironmentManager __instance, bool __runOriginal)
+    {
+        if (!__runOriginal || __instance == null)
+            return true;
+
+        try
+        {
+            EnvironmentManagerBase? existing = EnvironmentManagerBase._instance;
+            if (existing == null || ReferenceEquals(existing, __instance))
+                return true;
+
+            TriggerGroup? replacementGroup = __instance.GetComponentInChildren<TriggerGroup>(includeInactive: true);
+            if (replacementGroup == null)
+                return true;
+
+            // Require an active child TriggerGroup for immediate Init() handoff because vanilla
+            // Init() -> InitIndoors() uses includeInactive: false and would otherwise latch _haveRoot = false.
+            if (RuntimeGate.GateRecoverReplacementIndoorTriggers
+                && existing._rootTriggerGroup == null
+                && __instance.GetComponentInChildren<TriggerGroup>(includeInactive: false) != null)
+            {
+                if (existing is EnvironmentManager oldEnv && EnvChangedBackingField != null)
+                {
+                    if (EnvChangedBackingField.GetValue(oldEnv) is Action<string, EnvironmentType> existingHandlers)
+                    {
+                        __instance.OnPlayerEnvironmentChanged += existingHandlers;
+                        EnvChangedBackingField.SetValue(oldEnv, null);
+                    }
+                }
+
+                existing.Stop();
+                try
+                {
+                    existing._checkTriggersCancelationToken?.Cancel();
+                }
+                catch
+                {
+                }
+
+                existing.enabled = false;
+                RecoveryAttemptedEnvManagerIds.Remove(existing.GetInstanceID());
+                EnvironmentManagerBase._instance = null;
+
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo($"[RaidFixes] Handed off broken EnvironmentManager '{existing.name}' to replacement '{__instance.name}'.");
+            }
+            else if (DeferredReplacementEnvManagerIds.Add(__instance.GetInstanceID()))
+            {
+                // Remember duplicate managers deactivated by vanilla Init() so opt-in recovery can bind
+                // their TriggerGroup in O(1) if a map rework later destroys the donor's triggers.
+                DeferredReplacementEnvManagers.Add(new WeakReference<EnvironmentManager>(__instance));
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.RecoverReplacementIndoorTriggers, ex, nameof(EnvironmentManagerInitPrefix));
+        }
+
+        return true;
+    }
+
+    private static bool TryRecoverRootTriggerGroup(EnvironmentManagerBase instance)
+    {
+        if (!instance._haveRoot || instance._rootTriggerGroup != null)
+            return false;
+
+        int id = instance.GetInstanceID();
+        if (!RecoveryAttemptedEnvManagerIds.Add(id))
+            return false;
+
+        try
+        {
+            TriggerGroup? replacement = FindLiveRootTriggerGroup(instance);
+            if (replacement == null)
+                return false;
+
+            instance._rootTriggerGroup = replacement;
+            instance._haveRoot = true;
+
+            if (Settings.DetailedPatchLogging.Value)
+                _log?.LogInfo($"[RaidFixes] Recovered replacement root TriggerGroup '{replacement.name}' for broken EnvironmentManager '{instance.name}'.");
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.RecoverReplacementIndoorTriggers, ex, nameof(TryRecoverRootTriggerGroup));
+            return false;
+        }
+    }
+
+    private static TriggerGroup? FindLiveRootTriggerGroup(EnvironmentManagerBase current)
+    {
+        // 1. Check any duplicate EnvironmentManager captured at Init() (handles managers deactivated by vanilla Init()
+        //    without running a full inactive Unity object-table scan).
+        for (int i = DeferredReplacementEnvManagers.Count - 1; i >= 0; i--)
+        {
+            if (!DeferredReplacementEnvManagers[i].TryGetTarget(out EnvironmentManager? mgr) || mgr == null)
+            {
+                DeferredReplacementEnvManagers.RemoveAt(i);
+                continue;
+            }
+
+            if (ReferenceEquals(mgr, current))
+                continue;
+
+            TriggerGroup? candidate = mgr._rootTriggerGroup;
+            if (candidate == null)
+                candidate = mgr.GetComponentInChildren<TriggerGroup>(includeInactive: true);
+            if (candidate != null)
+                return WalkToRootTriggerGroup(candidate);
+        }
+
+        // 2. Fallback: look for any active TriggerGroup in the scene and walk up to its root group.
+        TriggerGroup? activeGroup = UnityEngine.Object.FindObjectOfType<TriggerGroup>();
+        if (activeGroup != null)
+            return WalkToRootTriggerGroup(activeGroup);
+
+        return null;
+    }
+
+    private static TriggerGroup WalkToRootTriggerGroup(TriggerGroup group)
+    {
+        TriggerGroup root = group;
+        Transform? parent = group.transform != null ? group.transform.parent : null;
+        int depth = 0;
+        while (parent != null && depth++ < 32)
+        {
+            TriggerGroup? parentGroup = parent.GetComponent<TriggerGroup>();
+            if (parentGroup != null)
+                root = parentGroup;
+            parent = parent.parent;
+        }
+        return root;
     }
 
     // =========================================================================

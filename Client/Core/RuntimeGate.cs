@@ -56,6 +56,19 @@ internal static class RuntimeGate
     public static volatile bool GateKeepTransformSyncAfterDeath;
     public static volatile bool GateSmoothViewmodelSway;
 
+    // Section 9: Experimental (Bot Perf Pass) volatile gates
+    public static volatile bool GateFixBrokenIndoorTriggers;
+    public static volatile bool GateRecoverReplacementIndoorTriggers;
+    public static volatile bool GateFixPhysicsEntityLeaks;
+    public static volatile bool GateAllowAuditedTriggerMods;
+    public static volatile bool GateOptimizeBotCoverSearch;
+    public static volatile bool GateFixAiControllerDeadBotLeak;
+    public static volatile bool GateSkipDeadMovementRaycast;
+    public static volatile bool GateOptimizeMuzzleUpdates;
+    public static volatile bool GateSkipThirdPersonFovCoroutines;
+    public static volatile bool GateOptimizeBotAndQuestAllocs;
+    public static volatile bool GateOptimizeStationaryTriggerSearch;
+
     public static bool IsMainThread => Thread.CurrentThread.ManagedThreadId == _mainThreadId;
     public static bool DisabledAll => _disabledAll;
     public static bool InHideout => _inHideout;
@@ -182,6 +195,23 @@ internal static class RuntimeGate
             GateKeepTransformSyncAfterDeath = IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.KeepTransformSyncAfterDeath);
             // Active in both raids and the Hideout Shooting Range (disabled on FIKA Headless via MarkUnavailable).
             GateSmoothViewmodelSway = IsGlobalFeatureOn(Settings.EnablePhysicsAndMovement, Settings.SmoothViewmodelSway);
+
+            // Section 9: Experimental (Bot Perf Pass)
+            if (Settings.EnableBotPerfExperimental != null)
+            {
+                GateFixBrokenIndoorTriggers = IsGlobalFeatureOn(Settings.EnableBotPerfExperimental, Settings.FixBrokenIndoorTriggers);
+                GateRecoverReplacementIndoorTriggers = GateFixBrokenIndoorTriggers
+                    && IsGlobalFeatureOn(Settings.EnableBotPerfExperimental, Settings.RecoverReplacementIndoorTriggers);
+                GateFixPhysicsEntityLeaks = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.FixPhysicsEntityLeaks);
+                GateAllowAuditedTriggerMods = IsGlobalFeatureOn(Settings.EnableBotPerfExperimental, Settings.AllowAuditedTriggerMods);
+                GateOptimizeBotCoverSearch = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.OptimizeBotCoverSearch);
+                GateFixAiControllerDeadBotLeak = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.FixAiControllerDeadBotLeak);
+                GateSkipDeadMovementRaycast = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.SkipDeadMovementRaycast);
+                GateOptimizeMuzzleUpdates = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.OptimizeMuzzleUpdates);
+                GateSkipThirdPersonFovCoroutines = IsGlobalFeatureOn(Settings.EnableBotPerfExperimental, Settings.SkipThirdPersonFovCoroutines);
+                GateOptimizeBotAndQuestAllocs = IsGlobalFeatureOn(Settings.EnableBotPerfExperimental, Settings.OptimizeBotAndQuestAllocs);
+                GateOptimizeStationaryTriggerSearch = IsRaidFeatureOn(Settings.EnableBotPerfExperimental, Settings.OptimizeStationaryTriggerSearch);
+            }
         }
     }
 
@@ -310,6 +340,17 @@ internal static class RuntimeGate
             GateReleaseIdleTripwires = false;
             GateKeepTransformSyncAfterDeath = false;
             GateSmoothViewmodelSway = false;
+            GateFixBrokenIndoorTriggers = false;
+            GateRecoverReplacementIndoorTriggers = false;
+            GateFixPhysicsEntityLeaks = false;
+            GateAllowAuditedTriggerMods = false;
+            GateOptimizeBotCoverSearch = false;
+            GateFixAiControllerDeadBotLeak = false;
+            GateSkipDeadMovementRaycast = false;
+            GateOptimizeMuzzleUpdates = false;
+            GateSkipThirdPersonFovCoroutines = false;
+            GateOptimizeBotAndQuestAllocs = false;
+            GateOptimizeStationaryTriggerSearch = false;
         }
     }
 }

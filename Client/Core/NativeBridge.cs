@@ -131,6 +131,9 @@ internal static class NativeBridge
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr EngineFixesMonoTypeHashLastError();
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void EngineFixesBotKernelsInit(IntPtr unityBase);
+
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void FtjSetIntDelegate(int value);
 
@@ -251,6 +254,60 @@ internal static class NativeBridge
     public static IntPtr GetUpdateStreamingRenderersAddress()
     {
         return GetExportAddress("EngineFixesUpdateStreamingRenderers");
+    }
+
+    public static bool TryInitBotKernels(IntPtr unityBase)
+    {
+        if (!Available || unityBase == IntPtr.Zero)
+            return false;
+        try
+        {
+            EngineFixesBotKernelsInit(unityBase);
+            return true;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _log?.LogWarning($"[NativeBridge] EngineFixesBotKernelsInit export missing in {DllName}; native bot kernels unavailable.");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[NativeBridge] EngineFixesBotKernelsInit failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static IntPtr GetPlayableTraverseAddress()
+    {
+        return GetExportAddress("EngineFixesPlayableTraverse");
+    }
+
+    public static IntPtr GetPreProcessAnimationAddress()
+    {
+        return GetExportAddress("EngineFixesPreProcessAnimation");
+    }
+
+    public static IntPtr GetPhysxShapeChangeAddress()
+    {
+        return GetExportAddress("EngineFixesShapeSimOnVolumeOrTransformChange");
+    }
+
+    public static IntPtr GetAnimatorFireBehavioursAddress()
+    {
+        return GetExportAddress("EngineFixesAnimatorFireBehaviours");
+    }
+
+    public static IntPtr GetActiveChildCountAddress(out bool isAvx2)
+    {
+        isAvx2 = HasAvx2;
+        if (isAvx2)
+        {
+            IntPtr avx2 = GetExportAddress("EngineFixesGetActiveChildCountAvx2");
+            if (avx2 != IntPtr.Zero)
+                return avx2;
+            isAvx2 = false;
+        }
+        return GetExportAddress("EngineFixesGetActiveChildCountSse2");
     }
 
     public static ulong CalibrateTscPerUs()

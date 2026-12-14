@@ -9,6 +9,7 @@ using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 using UnityEngine;
 
 namespace EngineFixes.Systems;
@@ -85,6 +86,10 @@ internal static class PhysicsFixes
     private static int _uncheckedListenerDetected;
     private static bool _uncheckedListenerReported;
     private static volatile string? _detectedListenerDescription;
+    private static int _auditedListenerDetected;
+    private static bool _auditedListenerLogged;
+    private static bool _auditedBlockLogged;
+    private static volatile string? _detectedAuditedListenerDescription;
 
     // Main-thread assembly inspection state (OnAssemblyLoaded only enqueues; never calls GetTypes()
     // synchronously inside Assembly.LoadFile before a plugin's Awake/AssemblyResolve runs).
@@ -98,6 +103,8 @@ internal static class PhysicsFixes
 
     public static bool UncheckedTriggerListenerDetected => Volatile.Read(ref _uncheckedListenerDetected) != 0;
     public static string? DetectedTriggerListener => _detectedListenerDescription;
+    public static bool AuditedTriggerListenerDetected => Volatile.Read(ref _auditedListenerDetected) != 0;
+    public static string? DetectedAuditedTriggerListener => _detectedAuditedListenerDescription;
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -234,6 +241,10 @@ internal static class PhysicsFixes
         Interlocked.Exchange(ref _uncheckedListenerDetected, 0);
         _uncheckedListenerReported = false;
         _detectedListenerDescription = null;
+        Interlocked.Exchange(ref _auditedListenerDetected, 0);
+        _auditedListenerLogged = false;
+        _auditedBlockLogged = false;
+        _detectedAuditedListenerDescription = null;
         _log = null;
     }
 
@@ -447,35 +458,249 @@ internal static class PhysicsFixes
             return;
         }
 
-        Type? listener = PhysicsTriggerPolicy.FindDeclaredTriggerListener(
-            types,
-            typeof(MonoBehaviour),
-            typeof(Collider),
-            IsAuditedTriggerBaseType,
-            out bool hadInspectionFailure);
-
-        if (listener == null)
+        string asmName = asm.GetName().Name ?? "unknown";
+        bool hadInspectionFailure = false;
+        for (int i = 0; i < types.Length; i++)
         {
-            if (hadPartialLoad || hadInspectionFailure)
+            Type? type = types[i];
+            if (!PhysicsTriggerPolicy.DeclaresUnityTriggerCallback(
+                    type,
+                    typeof(MonoBehaviour),
+                    typeof(Collider),
+                    IsAuditedTriggerBaseType,
+                    asmName,
+                    out bool failed))
             {
-                if (!isRetry)
-                {
-                    RetryOnRaidStartAssemblies.Add(asm);
-                }
-                else if (Settings.DetailedPatchLogging.Value)
-                {
-                    string partialAsmName = asm.GetName().Name ?? "unknown";
-                    _log?.LogWarning(
-                        $"[PhysicsFixes] Trigger scan retry still incomplete for '{partialAsmName}' " +
-                        $"(partialLoad={hadPartialLoad}, inspectionFailure={hadInspectionFailure}); some types could not be inspected.");
-                }
+                if (failed)
+                    hadInspectionFailure = true;
+                continue;
             }
+
+            if (type == null)
+                continue;
+
+            string? fullName = type.FullName;
+
+            // Rule 1: Audited bundled library script (VolumetricFogAndMist.FogVolume) -> opt-in bucket, keep scanning!
+            if (PhysicsTriggerPolicy.IsAuditedOptInTriggerType(fullName))
+            {
+                RecordAuditedTriggerListener($"{asmName} ({fullName})");
+                continue;
+            }
+
+            // Rule 2: tarkin.doordash.PlayerDamager -> allow into opt-in bucket ONLY after live IL audit passes!
+            if (PhysicsTriggerPolicy.IsDoorDashPlayerDamagerType(asmName, fullName))
+            {
+                if (VerifyDoorDashPlayerDamager(asm, type))
+                {
+                    RecordAuditedTriggerListener($"{asmName} ({fullName}, IL-verified)");
+                    continue;
+                }
+
+                RecordDetectedTriggerListener($"{asmName} ({fullName}, failed IL check)");
+                return;
+            }
+
+            RecordDetectedTriggerListener($"{asmName} ({fullName ?? type.Name})");
             return;
         }
 
-        string asmName = asm.GetName().Name ?? "unknown";
-        string desc = $"{asmName} ({listener.FullName ?? listener.Name})";
-        RecordDetectedTriggerListener(desc);
+        if (hadPartialLoad || hadInspectionFailure)
+        {
+            if (!isRetry)
+            {
+                RetryOnRaidStartAssemblies.Add(asm);
+            }
+            else if (Settings.DetailedPatchLogging.Value)
+            {
+                _log?.LogWarning(
+                    $"[PhysicsFixes] Trigger scan retry still incomplete for '{asmName}' " +
+                    $"(partialLoad={hadPartialLoad}, inspectionFailure={hadInspectionFailure}); some types could not be inspected.");
+            }
+        }
+    }
+
+    private static bool VerifyDoorDashPlayerDamager(Assembly asm, Type type)
+    {
+        if (TryVerifyDoorDashPlayerDamagerByCecil(asm, out bool cecilVerified))
+            return cecilVerified;
+
+        return PhysicsTriggerPolicy.VerifyDoorDashPlayerDamagerByReflection(
+            type,
+            typeof(MonoBehaviour),
+            typeof(Collider));
+    }
+
+    private static bool TryVerifyDoorDashPlayerDamagerByCecil(Assembly asm, out bool verified)
+    {
+        verified = false;
+
+        string? location;
+        try
+        {
+            location = asm.Location;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(location) || !File.Exists(location))
+            return false;
+
+        try
+        {
+            using ModuleDefinition module = ModuleDefinition.ReadModule(
+                location,
+                new ReaderParameters { ReadSymbols = false, ReadingMode = ReadingMode.Deferred });
+
+            TypeDefinition? td = module.GetType("tarkin.doordash.PlayerDamager");
+            if (td == null
+                || td.BaseType == null
+                || !string.Equals(td.BaseType.FullName, "UnityEngine.MonoBehaviour", StringComparison.Ordinal))
+            {
+                verified = false;
+                return true;
+            }
+
+            MethodDefinition? onTriggerEnter = null;
+            for (int i = 0; i < td.Methods.Count; i++)
+            {
+                MethodDefinition md = td.Methods[i];
+                if (md.IsStatic || md.IsAbstract || md.HasGenericParameters)
+                    continue;
+
+                bool isTriggerName = string.Equals(md.Name, "OnTriggerEnter", StringComparison.Ordinal)
+                    || string.Equals(md.Name, "OnTriggerStay", StringComparison.Ordinal)
+                    || string.Equals(md.Name, "OnTriggerExit", StringComparison.Ordinal);
+                if (!isTriggerName)
+                    continue;
+
+                if (!HasCecilUnityTriggerSignature(md))
+                    continue;
+
+                if (!string.Equals(md.Name, "OnTriggerEnter", StringComparison.Ordinal) || onTriggerEnter != null)
+                {
+                    verified = false;
+                    return true;
+                }
+
+                onTriggerEnter = md;
+            }
+
+            if (onTriggerEnter == null
+                || !onTriggerEnter.HasBody
+                || onTriggerEnter.Body == null
+                || onTriggerEnter.Body.Instructions.Count == 0)
+            {
+                verified = false;
+                return true;
+            }
+
+            var symbols = new List<string>(32);
+            var stringLiterals = new List<string>(4);
+
+            foreach (VariableDefinition v in onTriggerEnter.Body.Variables)
+                CollectCecilTypeSymbols(v.VariableType, symbols, 0);
+
+            foreach (Instruction ins in onTriggerEnter.Body.Instructions)
+            {
+                if (ins.OpCode.Code == Code.Calli)
+                {
+                    verified = false;
+                    return true;
+                }
+
+                if (ins.Operand is string literal)
+                {
+                    stringLiterals.Add(literal);
+                }
+                else if (ins.Operand is TypeReference tr)
+                {
+                    CollectCecilTypeSymbols(tr, symbols, 0);
+                }
+                else if (ins.Operand is MemberReference mr)
+                {
+                    CollectCecilMemberSymbols(mr, symbols);
+                }
+            }
+
+            verified = PhysicsTriggerPolicy.EvaluateDoorDashPlayerDamagerSymbols(symbols, stringLiterals);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (Settings.DetailedPatchLogging.Value)
+                _log?.LogWarning($"[PhysicsFixes] DoorDash Cecil IL audit fell back to Reflection: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool HasCecilUnityTriggerSignature(MethodDefinition md)
+    {
+        if (md.Parameters.Count == 0)
+            return true;
+
+        if (md.Parameters.Count == 1)
+        {
+            string? paramFullName = md.Parameters[0].ParameterType?.FullName;
+            return string.Equals(paramFullName, "UnityEngine.Collider", StringComparison.Ordinal)
+                || string.Equals(paramFullName, "UnityEngine.Component", StringComparison.Ordinal)
+                || string.Equals(paramFullName, "UnityEngine.Object", StringComparison.Ordinal)
+                || string.Equals(paramFullName, "System.Object", StringComparison.Ordinal);
+        }
+
+        return false;
+    }
+
+    private static void CollectCecilMemberSymbols(MemberReference mr, List<string> symbols)
+    {
+        if (!string.IsNullOrEmpty(mr.Name))
+            symbols.Add(mr.Name);
+
+        if (mr.DeclaringType != null)
+        {
+            symbols.Add($"{mr.DeclaringType.Name}.{mr.Name}");
+            symbols.Add($"{mr.DeclaringType.FullName}::{mr.Name}");
+            CollectCecilTypeSymbols(mr.DeclaringType, symbols, 0);
+        }
+
+        if (mr is FieldReference fr)
+        {
+            CollectCecilTypeSymbols(fr.FieldType, symbols, 0);
+        }
+        else if (mr is MethodReference methRef)
+        {
+            CollectCecilTypeSymbols(methRef.ReturnType, symbols, 0);
+            for (int i = 0; i < methRef.Parameters.Count; i++)
+                CollectCecilTypeSymbols(methRef.Parameters[i].ParameterType, symbols, 0);
+
+            if (methRef is GenericInstanceMethod gim)
+            {
+                for (int i = 0; i < gim.GenericArguments.Count; i++)
+                    CollectCecilTypeSymbols(gim.GenericArguments[i], symbols, 0);
+            }
+        }
+    }
+
+    private static void CollectCecilTypeSymbols(TypeReference? tr, List<string> symbols, int depth)
+    {
+        if (tr == null || depth > 8)
+            return;
+
+        if (!string.IsNullOrEmpty(tr.Name))
+            symbols.Add(tr.Name);
+        if (!string.IsNullOrEmpty(tr.FullName))
+            symbols.Add(tr.FullName);
+
+        if (tr is TypeSpecification ts)
+            CollectCecilTypeSymbols(ts.ElementType, symbols, depth + 1);
+
+        if (tr is GenericInstanceType git)
+        {
+            for (int i = 0; i < git.GenericArguments.Count; i++)
+                CollectCecilTypeSymbols(git.GenericArguments[i], symbols, depth + 1);
+        }
     }
 
     private static bool TryFindUniTaskTriggerReference(Assembly asm, out string? referenceDescription)
@@ -620,6 +845,15 @@ internal static class PhysicsFixes
                 continue;
 
             string? patchTypeName = pm?.DeclaringType?.FullName;
+            if (PhysicsTriggerPolicy.IsAuditedOptInHarmonyTriggerPatch(targetTypeName, target.Name, p.owner, patchTypeName))
+            {
+                string auditedOwner = !string.IsNullOrEmpty(p.owner)
+                    ? p.owner
+                    : (patchAsm?.GetName().Name ?? "unknown");
+                RecordAuditedTriggerListener($"Harmony patch by {auditedOwner} on {targetTypeName}.{target.Name}");
+                continue;
+            }
+
             if (PhysicsTriggerPolicy.IsKnownSafeHarmonyTriggerPatch(targetTypeName, target.Name, p.owner, patchTypeName))
                 continue;
 
@@ -632,6 +866,20 @@ internal static class PhysicsFixes
         }
 
         return false;
+    }
+
+    private static void RecordAuditedTriggerListener(string desc)
+    {
+        Interlocked.CompareExchange(ref _detectedAuditedListenerDescription, desc, null);
+        if (Interlocked.Exchange(ref _auditedListenerDetected, 1) == 0)
+        {
+            if (!_auditedListenerLogged)
+            {
+                _auditedListenerLogged = true;
+                _log?.LogInfo($"[PhysicsFixes] Audited physics trigger listener detected in {desc}; allowed while AllowAuditedTriggerMods is ON.");
+            }
+            RuntimeGate.RequestApplyFixes();
+        }
     }
 
     private static void RecordDetectedTriggerListener(string desc)
@@ -702,15 +950,39 @@ internal static class PhysicsFixes
 
     private static void ReconcileTriggerListenerGuard()
     {
-        if (Volatile.Read(ref _uncheckedListenerDetected) == 0 || _uncheckedListenerReported)
+        if (Volatile.Read(ref _uncheckedListenerDetected) != 0)
+        {
+            if (!_uncheckedListenerReported)
+            {
+                _uncheckedListenerReported = true;
+                string who = _detectedListenerDescription ?? "external mod";
+                RuntimeGate.MarkUnavailable(
+                    Settings.SkipUnusedHitTriggers,
+                    $"disabled: trigger listener in {who}");
+                RestoreHitColliderMatrix();
+            }
             return;
+        }
 
-        _uncheckedListenerReported = true;
-        string who = _detectedListenerDescription ?? "external mod";
-        RuntimeGate.MarkUnavailable(
-            Settings.SkipUnusedHitTriggers,
-            $"disabled: trigger listener in {who}");
-        RestoreHitColliderMatrix();
+        if (Volatile.Read(ref _auditedListenerDetected) != 0)
+        {
+            if (!RuntimeGate.GateAllowAuditedTriggerMods)
+            {
+                if (!_auditedBlockLogged)
+                {
+                    _auditedBlockLogged = true;
+                    string who = _detectedAuditedListenerDescription ?? "audited mod";
+                    _log?.LogInfo(
+                        $"[PhysicsFixes] SkipUnusedHitTriggers paused while AllowAuditedTriggerMods is OFF " +
+                        $"(audited trigger listener in {who}).");
+                }
+                RestoreHitColliderMatrix();
+            }
+            else
+            {
+                _auditedBlockLogged = false;
+            }
+        }
     }
 
     private static void ApplyHitColliderMatrix()
@@ -718,9 +990,13 @@ internal static class PhysicsFixes
         if (_hitColliderLayer < 0 || _hitColliderLayer >= 32 || _safeIgnoreLayers.Length == 0)
             return;
 
+        bool blockedByAudited = Volatile.Read(ref _auditedListenerDetected) != 0
+            && !RuntimeGate.GateAllowAuditedTriggerMods;
+
         bool wantPrune = RuntimeGate.InRaid
             && !RuntimeGate.InHideout
             && Volatile.Read(ref _uncheckedListenerDetected) == 0
+            && !blockedByAudited
             && RuntimeGate.IsRaidFeatureOn(Settings.EnablePhysicsAndMovement, Settings.SkipUnusedHitTriggers);
 
         try

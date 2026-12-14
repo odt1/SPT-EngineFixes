@@ -121,6 +121,9 @@ internal static class Program
         Run("CameraCullPolicy active/external/multi-camera classification", TestCameraCullPolicy);
         Run("PhysicsRateMath 60 Hz accumulator across 30-240 fps + hitches", TestPhysicsRateMath);
         Run("PhysicsTriggerPolicy declared MonoBehaviour trigger classification", TestPhysicsTriggerPolicy);
+        Run("Wave 1 BotPhysicsLeak allowlist, IL audit & live PE targets", BotPhysicsLeakTests.Run);
+        Run("Wave 2 BotCoverSearch 10k-seed differential fuzz, heap/NaN, visited wraparound & live PE targets", BotCoverSearchTests.Run);
+        Run("Wave 3 BotCoreOpt & FrameAllocOpt math + live PE/IL targets", BotCoreOptTests.Run);
         Run("TripwireMath segment distance (parallel, skew, degenerate)", TripwireMathTests.TestTripwireSegmentDistance);
         Run("TripwireMath enter edge & exit hysteresis", TripwireMathTests.TestTripwireEnterExitHysteresis);
         Run("TripwireMath sweep catches fast crossings", TripwireMathTests.TestTripwireSweepCatchesFastCrossing);
@@ -2025,7 +2028,7 @@ internal static class Program
             Assert(val.IndexOfAny(forbidden) < 0, $"Forbidden char in section '{val}'");
             sectionCount++;
         }
-        Assert(sectionCount == 8, $"Expected 8 config sections, found {sectionCount}");
+        Assert(sectionCount == 9, $"Expected 9 config sections, found {sectionCount}");
 
         int totalBindCalls = Regex.Matches(src, @"\bBind(?:Standard|Advanced)\(config,").Count;
         int keyCount = 0;
@@ -3693,6 +3696,8 @@ internal static class Program
             "Settings.JobWorkerSpinUs",
             "Settings.FixOpticScopeRendering",
             "Settings.FastOpticDepthPrepass",
+            "Settings.OptimizeMuzzleUpdates",
+            "Settings.SkipThirdPersonFovCoroutines",
         };
         foreach (string key in requiredHeadlessMarks)
         {

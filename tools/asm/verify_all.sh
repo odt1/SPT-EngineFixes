@@ -35,6 +35,10 @@ CHECKS=(
     unity_mip_distsq_check.sh
     unity_mip_combine_check.sh
     unity_mip_update_check.sh
+    unity_playable_traverse_check.sh
+    unity_physx_shape_change_check.sh
+    unity_stack_alloc_check.sh
+    unity_animator_behaviours_check.sh
 )
 
 passed=0

@@ -7,14 +7,22 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using BepInEx.Logging;
+using Comfort.Common;
 using EFT;
+using EFT.Animations;
+using EFT.HandBook;
 using EFT.Hideout;
 using EFT.InventoryLogic;
+using EFT.Quests;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
+using Mono.Cecil;
+using MonoMod.Cil;
 using UnityEngine;
 using UnityEngine.Rendering;
+using CecilInstruction = Mono.Cecil.Cil.Instruction;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 
 namespace EngineFixes.Systems;
 
@@ -55,9 +63,26 @@ namespace EngineFixes.Systems;
 //    e. GameWorld.PlayerTick / GameWorld.AfterPlayerTick / GameWorld.DoOtherWorldTick:
 //       replaces per-frame `new Action<Player>(...)` delegate allocations with cached static
 //       readonly Action<Player> delegates.
+//
+// 5. SkipThirdPersonFovCoroutines (Player.LateUpdate -> ProceduralWeaponAnimation.StartFovCoroutine,
+//    skipped on FIKA Headless):
+//    Replaces the single StartFovCoroutine call site in Player.LateUpdate (avoiding 15-byte
+//    StartFovCoroutine Mono JIT inlining) so 3P bots with unchanged 1.0 ribcage scale skip
+//    allocating WaitForEndOfFrame coroutines while keeping 1P and 1P->3P transitions untouched.
+//
+// 6. OptimizeBotAndQuestAllocs:
+//    a. ConditionsConnectorsManagerQuestClientBackend/Game.GetItemsForConditionCount: zero-alloc
+//       inventory tree walk matching AllExceptHideoutStashes + all 6 vanilla condition checks
+//       (preserving CurrencyUtil.IsCurrencyId verbatim).
+//    b. EnemyInfo.HaveNightVision: zero-alloc merged-children NightVisionComponent walk.
+//    c. ConditionCounterManager.Test(int, ConditionCheck[]): zero-alloc for 0 or 1 matching
+//       counter, snapshotting only when >= 2 counters match (exact re-entrancy parity).
+//    d. RollingMedian.get_Avarage: zero-alloc double-accumulated sum matching Enumerable.Sum
+//       bit-for-bit.
 internal static class FrameAllocOpt
 {
     private const int MaxSlotDepth = 16;
+    private const int MaxContainerDepth = 64;
     private const int CloudVerifyInterval = 60;
 
     private delegate bool TryReuseEmptyGuiLayoutFn(
@@ -86,6 +111,8 @@ internal static class FrameAllocOpt
 
     internal static long TlsBuffersReused, GuiLayoutsReused, UnderbarrelLookups, StringIsNullOrEmptyFast;
     internal static long CloudBuffersReused, ImprovementsSkipped, StencilDrawsFast, AnalyticDrawsFast, PlayerTicksFast;
+    internal static long ThirdPersonFovCoroutinesSkipped, QuestItemCountsFast, NightVisionChecksFast;
+    internal static long ConditionCounterTestsFast, RollingMedianFast;
 
     private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
 
@@ -152,6 +179,7 @@ internal static class FrameAllocOpt
 
     private static volatile bool _initialized;
     private static ManualLogSource? _log;
+    private static bool _fovCoroutineMatched;
 
     // 1. ReuseTlsBuffers
     private static Func<object, bool>? _tryResetTlsBuffer;
@@ -280,6 +308,12 @@ internal static class FrameAllocOpt
         if (!RuntimeGate.IsHeadless)
             EnableAmbientLightStencilTrim(harmony);
         EnableGameWorldPlayerTickTrim(harmony);
+        if (!RuntimeGate.IsHeadless)
+            EnableThirdPersonFovCoroutineSkip(harmony);
+        EnableQuestItemCountFastPath(harmony);
+        EnableEnemyNightVisionFastPath(harmony);
+        EnableConditionCounterTestFastPath(harmony);
+        EnableRollingMedianAverageFastPath(harmony);
 
         _initialized = true;
     }
@@ -296,6 +330,7 @@ internal static class FrameAllocOpt
     public static void Shutdown()
     {
         _initialized = false;
+        _fovCoroutineMatched = false;
         _tryResetTlsBuffer = null;
         _tryReuseGuiLayout = null;
         _guiLayoutGroupType = null;
@@ -2131,5 +2166,1079 @@ internal static class FrameAllocOpt
             RuntimeGate.Fail(Settings.TrimVanillaFrameAllocs, ex, "GameWorld.DoOtherWorldTick");
             return true;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. SkipThirdPersonFovCoroutines: Player.LateUpdate -> StartFovCoroutine
+    //    (Skipped entirely on FIKA Headless; uses IL call-site replacement so
+    //     15-byte StartFovCoroutine cannot be inlined past a Harmony prefix.)
+    // -------------------------------------------------------------------------
+
+    private static void EnableThirdPersonFovCoroutineSkip(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo? lateUpdate = AccessTools.Method(typeof(Player), nameof(Player.LateUpdate), Type.EmptyTypes);
+            if (lateUpdate == null)
+            {
+                RuntimeGate.MarkUnavailable(Settings.SkipThirdPersonFovCoroutines, "disabled: Player.LateUpdate not found");
+                return;
+            }
+
+            _fovCoroutineMatched = false;
+            bool installed = ManipulatorInstaller.Patch(
+                harmony,
+                lateUpdate,
+                typeof(FrameAllocOpt),
+                nameof(PlayerLateUpdateFovManipulator),
+                () => _fovCoroutineMatched);
+
+            if (!installed)
+            {
+                RuntimeGate.MarkUnavailable(Settings.SkipThirdPersonFovCoroutines, "disabled: Player.LateUpdate IL mismatch");
+                _log?.LogWarning("[FrameAllocOpt] Player.LateUpdate did not match expected StartFovCoroutine call; skipped.");
+            }
+            else if (Settings.DetailedPatchLogging.Value)
+            {
+                _log?.LogInfo("[FrameAllocOpt] Installed Player.LateUpdate third-person FOV coroutine skip IL manipulator.");
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.SkipThirdPersonFovCoroutines, ex, "Player.LateUpdate(StartFovCoroutine)");
+        }
+    }
+
+    private static void PlayerLateUpdateFovManipulator(ILContext il)
+    {
+        _fovCoroutineMatched = false;
+        MethodInfo? replacement = AccessTools.DeclaredMethod(typeof(FrameAllocOpt), nameof(StartFovCoroutineFast));
+        if (replacement == null)
+            return;
+
+        var instrs = il.Instrs;
+        int matchCount = 0;
+        CecilInstruction? targetInstr = null;
+
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            CecilInstruction ins = instrs[i];
+            if ((ins.OpCode == CecilOpCodes.Call || ins.OpCode == CecilOpCodes.Callvirt)
+                && ins.Operand is MethodReference mr
+                && mr.HasThis
+                && string.Equals(mr.Name, nameof(ProceduralWeaponAnimation.StartFovCoroutine), StringComparison.Ordinal)
+                && mr.Parameters.Count == 1
+                && mr.DeclaringType != null
+                && string.Equals(mr.DeclaringType.FullName, "EFT.Animations.ProceduralWeaponAnimation", StringComparison.Ordinal)
+                && string.Equals(mr.Parameters[0].ParameterType.FullName, "EFT.Player", StringComparison.Ordinal)
+                && string.Equals(mr.ReturnType.FullName, "System.Void", StringComparison.Ordinal))
+            {
+                matchCount++;
+                targetInstr = ins;
+            }
+        }
+
+        if (matchCount != 1 || targetInstr == null)
+            return;
+
+        targetInstr.OpCode = CecilOpCodes.Call;
+        targetInstr.Operand = il.Import(replacement);
+        _fovCoroutineMatched = true;
+    }
+
+    private static void StartFovCoroutineFast(ProceduralWeaponAnimation pwa, Player player)
+    {
+        if (_initialized && RuntimeGate.GateSkipThirdPersonFovCoroutines && pwa is not null && player is not null)
+        {
+            try
+            {
+                IProceduralAnimationStrategy? strategy = pwa._strategy;
+                bool isNoOpStrategy = strategy is ThirdPersonStrategy
+                    || (strategy is StationaryStrategy && pwa.PointOfView != EPointOfView.FirstPerson)
+                    || (strategy is MountingStrategy && pwa.PointOfView != EPointOfView.FirstPerson);
+
+                if (isNoOpStrategy)
+                {
+                    PlayerBones? bones = player.PlayerBones;
+                    Transform? ribcage = IsUnityAlive(bones) ? bones!.Ribcage?.Original : null;
+                    if (IsUnityAlive(ribcage) && Mathf.Approximately(ribcage!.localScale.z, 1f))
+                    {
+                        player.RibcageScaleCurrent = 1f;
+                        ThirdPersonFovCoroutinesSkipped++;
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                RuntimeGate.Fail(Settings.SkipThirdPersonFovCoroutines, ex, "ProceduralWeaponAnimation.StartFovCoroutine");
+            }
+        }
+
+        pwa!.StartFovCoroutine(player);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6a. OptimizeBotAndQuestAllocs:
+    //     ConditionsConnectorsManagerQuestClientBackend/Game.GetItemsForConditionCount
+    // -------------------------------------------------------------------------
+
+    private static void EnableQuestItemCountFastPath(Harmony harmony)
+    {
+        try
+        {
+            Type[] paramTypes = { typeof(Inventory), typeof(ConditionFindItem) };
+            MethodInfo? prefix = AccessTools.DeclaredMethod(typeof(FrameAllocOpt), nameof(QuestGetItemsForConditionCountPrefix));
+            if (prefix == null)
+                return;
+
+            MethodInfo? mBackend = AccessTools.Method(
+                typeof(ConditionsConnectorsManagerQuestClientBackend),
+                nameof(ConditionsConnectorsManagerQuestClientBackend.GetItemsForConditionCount),
+                paramTypes);
+            if (mBackend != null)
+            {
+                harmony.Patch(mBackend, prefix: new HarmonyMethod(prefix));
+            }
+            else
+            {
+                _log?.LogWarning("[FrameAllocOpt] ConditionsConnectorsManagerQuestClientBackend.GetItemsForConditionCount not found, skipping");
+            }
+
+            MethodInfo? mGame = AccessTools.Method(
+                typeof(ConditionsConnectorsManagerQuestClientGame),
+                nameof(ConditionsConnectorsManagerQuestClientGame.GetItemsForConditionCount),
+                paramTypes);
+            if (mGame != null)
+            {
+                harmony.Patch(mGame, prefix: new HarmonyMethod(prefix));
+            }
+            else
+            {
+                _log?.LogWarning("[FrameAllocOpt] ConditionsConnectorsManagerQuestClientGame.GetItemsForConditionCount not found, skipping");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[FrameAllocOpt] quest item count fast path skipped: {ex.Message}");
+        }
+    }
+
+    private static bool QuestGetItemsForConditionCountPrefix(
+        Inventory? inventory,
+        ConditionFindItem? condition,
+        ref int __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !_initialized || !RuntimeGate.GateOptimizeBotAndQuestAllocs)
+            return true;
+        if (inventory == null || condition == null || condition.target == null || condition.target.Length == 0)
+            return true;
+
+        try
+        {
+            // Preserve vanilla's currency branch (GetMoneySums over NonQuestItems[ECurrencyType.RUB]).
+            if (CurrencyUtil.IsCurrencyId(condition.target[0]))
+                return true;
+
+            bool targetIsCategory = condition.TargetIsCategory;
+            IBaseHandbook? handbook = targetIsCategory ? Singleton<IBaseHandbook>.Instance : null;
+            Item? equippedDogtag = inventory.Equipment?.GetSlot(EquipmentSlot.Dogtag)?.ContainedItem;
+
+            int total = 0;
+            bool depthExceeded = false;
+            // Exact match for Inventory.GetPlayerItems(EPlayerItems.AllExceptHideoutStashes)
+            // (Stash | Equipment | QuestItems | SortingTable).
+            if (inventory.Stash != null)
+                CountMatchingItemsInCollection(inventory.Stash, condition, targetIsCategory, handbook, equippedDogtag, ref total, 0, ref depthExceeded);
+            if (!depthExceeded && inventory.Equipment != null)
+                CountMatchingItemsInCollection(inventory.Equipment, condition, targetIsCategory, handbook, equippedDogtag, ref total, 0, ref depthExceeded);
+            if (!depthExceeded && inventory.QuestRaidItems != null)
+                CountMatchingItemsInCollection(inventory.QuestRaidItems, condition, targetIsCategory, handbook, equippedDogtag, ref total, 0, ref depthExceeded);
+            if (!depthExceeded && inventory.QuestStashItems != null)
+                CountMatchingItemsInCollection(inventory.QuestStashItems, condition, targetIsCategory, handbook, equippedDogtag, ref total, 0, ref depthExceeded);
+            if (!depthExceeded && inventory.SortingTable != null)
+                CountMatchingItemsInCollection(inventory.SortingTable, condition, targetIsCategory, handbook, equippedDogtag, ref total, 0, ref depthExceeded);
+
+            if (depthExceeded)
+                return true;
+
+            __result = total;
+            Interlocked.Increment(ref QuestItemCountsFast);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeBotAndQuestAllocs, ex, "GetItemsForConditionCount");
+            return true;
+        }
+    }
+
+    private static void CountMatchingItem(
+        Item item,
+        ConditionFindItem condition,
+        bool targetIsCategory,
+        IBaseHandbook? handbook,
+        Item? equippedDogtag,
+        ref int total,
+        int depth,
+        ref bool depthExceeded)
+    {
+        if (item is ContainerCollection cc)
+        {
+            CountMatchingItemsInCollection(cc, condition, targetIsCategory, handbook, equippedDogtag, ref total, depth, ref depthExceeded);
+            return;
+        }
+
+        if (MatchesFindItemCondition(item, condition, targetIsCategory, handbook, equippedDogtag))
+        {
+            total += item.StackObjectsCount;
+        }
+    }
+
+    private static void CountMatchingItemsInCollection(
+        ContainerCollection collection,
+        ConditionFindItem condition,
+        bool targetIsCategory,
+        IBaseHandbook? handbook,
+        Item? equippedDogtag,
+        ref int total,
+        int depth,
+        ref bool depthExceeded)
+    {
+        if (depth >= MaxContainerDepth)
+        {
+            depthExceeded = true;
+            return;
+        }
+
+        if (MatchesFindItemCondition(collection, condition, targetIsCategory, handbook, equippedDogtag))
+        {
+            total += collection.StackObjectsCount;
+        }
+
+        int nextDepth = depth + 1;
+
+        // Magazine inherits GearMod -> Mod -> CompoundItem, overriding Containers to yield only Cartridges
+        // (and CylinderMagazine appends Camoras).
+        if (collection is Magazine magazine)
+        {
+            CountMatchingItemsInStackSlot(magazine.Cartridges, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+            if (!depthExceeded && magazine is CylinderMagazine cylinder)
+            {
+                CountMatchingItemsInSlots(cylinder.Camoras, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+            }
+            return;
+        }
+
+        // SortingTable inherits Stash -> CompoundItem, overriding Containers to yield Grids + BuildSlot.
+        if (collection is SortingTable sortingTable)
+        {
+            CountMatchingItemsInGrids(sortingTable.Grids, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+            if (!depthExceeded)
+            {
+                Item? buildItem = sortingTable.BuildSlot?.ContainedItem;
+                if (buildItem != null)
+                {
+                    CountMatchingItem(buildItem, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+                }
+            }
+            return;
+        }
+
+        if (collection is CompoundItem compound)
+        {
+            CountMatchingItemsInSlots(compound.Slots, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+            if (!depthExceeded)
+                CountMatchingItemsInGrids(compound.Grids, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+            if (!depthExceeded)
+            {
+                if (compound is Weapon weapon)
+                {
+                    CountMatchingItemsInSlots(weapon.Chambers, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+                }
+                else if (compound is Launcher launcher)
+                {
+                    CountMatchingItemsInSlots(launcher.Chambers, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+                }
+            }
+            return;
+        }
+
+        if (collection is AmmoBox ammoBox)
+        {
+            CountMatchingItemsInStackSlot(ammoBox.Cartridges, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+            return;
+        }
+
+        // Safe fallback for any unknown third-party ContainerCollection subclass.
+        foreach (IContainer container in collection.Containers)
+        {
+            if (container == null)
+                continue;
+            foreach (Item child in container.Items)
+            {
+                if (child != null)
+                {
+                    CountMatchingItem(child, condition, targetIsCategory, handbook, equippedDogtag, ref total, nextDepth, ref depthExceeded);
+                    if (depthExceeded)
+                        return;
+                }
+            }
+        }
+    }
+
+    private static void CountMatchingItemsInSlots(
+        Slot[]? slots,
+        ConditionFindItem condition,
+        bool targetIsCategory,
+        IBaseHandbook? handbook,
+        Item? equippedDogtag,
+        ref int total,
+        int depth,
+        ref bool depthExceeded)
+    {
+        if (slots == null)
+            return;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            Item? child = slots[i]?.ContainedItem;
+            if (child != null)
+            {
+                CountMatchingItem(child, condition, targetIsCategory, handbook, equippedDogtag, ref total, depth, ref depthExceeded);
+                if (depthExceeded)
+                    return;
+            }
+        }
+    }
+
+    private static void CountMatchingItemsInGrids(
+        EFT.InventoryLogic.Grid[]? grids,
+        ConditionFindItem condition,
+        bool targetIsCategory,
+        IBaseHandbook? handbook,
+        Item? equippedDogtag,
+        ref int total,
+        int depth,
+        ref bool depthExceeded)
+    {
+        if (grids == null)
+            return;
+        for (int i = 0; i < grids.Length; i++)
+        {
+            GridItemCollection? itemCol = grids[i]?.ItemCollection;
+            if (itemCol?.Items == null || itemCol.Items.Count == 0)
+                continue;
+            foreach (Item child in itemCol.Items.Keys)
+            {
+                if (child != null)
+                {
+                    CountMatchingItem(child, condition, targetIsCategory, handbook, equippedDogtag, ref total, depth, ref depthExceeded);
+                    if (depthExceeded)
+                        return;
+                }
+            }
+        }
+    }
+
+    private static void CountMatchingItemsInStackSlot(
+        StackSlot? stackSlot,
+        ConditionFindItem condition,
+        bool targetIsCategory,
+        IBaseHandbook? handbook,
+        Item? equippedDogtag,
+        ref int total,
+        int depth,
+        ref bool depthExceeded)
+    {
+        List<Item>? items = stackSlot?._items;
+        if (items == null)
+            return;
+        for (int i = 0; i < items.Count; i++)
+        {
+            Item? child = items[i];
+            if (child != null)
+            {
+                CountMatchingItem(child, condition, targetIsCategory, handbook, equippedDogtag, ref total, depth, ref depthExceeded);
+                if (depthExceeded)
+                    return;
+            }
+        }
+    }
+
+    private static bool MatchesFindItemCondition(
+        Item item,
+        ConditionFindItem condition,
+        bool targetIsCategory,
+        IBaseHandbook? handbook,
+        Item? equippedDogtag)
+    {
+        // 1. CheckForValidParent
+        if (item.CurrentAddress?.Container is StackSlot)
+            return false;
+
+        // 2. ContainsPass (pure read-only; checked early to reject ~99.9% of items before component/slot checks)
+        string[] targets = condition.target;
+        string stringTplId = item.StringTemplateId;
+        bool matched = false;
+        for (int i = 0; i < targets.Length; i++)
+        {
+            if (targets[i] == stringTplId)
+            {
+                matched = true;
+                break;
+            }
+        }
+
+        if (!matched)
+        {
+            if (!targetIsCategory || handbook == null)
+                return false;
+
+            MongoID tplId = item.TemplateId;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                if (handbook.IsChildOf(tplId, targets[i]))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched)
+                return false;
+        }
+
+        // 3. FindInItemPass (onlyFoundInRaid -> MarkedAsSpawnedInSession)
+        if (condition.onlyFoundInRaid && !IsMarkedAsSpawnedInSessionFast(item, 0))
+            return false;
+
+        // 4. CheckItemPredicate (durability, food/drink, medkit, resource, armor holder locked plates, dogtag)
+        if (!CheckItemPredicateFast(condition, item, equippedDogtag))
+            return false;
+
+        // 5. VitalPartsAcceptable (CompoundItem && !(item is Mod) -> !MissingVitalParts.Any())
+        if (item is CompoundItem compound && item is not Mod && HasMissingVitalPart(compound))
+            return false;
+
+        // 6. CheckRecodableComponent
+        if (item is IRecodableItem recodable && recodable.IsEncoded() != condition.isEncoded)
+            return false;
+
+        return true;
+    }
+
+    private static bool CheckItemPredicateFast(ConditionFindItem condition, Item currentItem, Item? equippedDogtag)
+    {
+        float minDur = condition.minDurability;
+        float maxDur = condition.maxDurability;
+        if (minDur > 0f || maxDur > 0f)
+        {
+            if (currentItem.TryGetItemComponent<RepairableComponent>(out var repairable)
+                && (repairable.Durability < minDur * (float)repairable.TemplateDurability / 100f
+                    || repairable.Durability > maxDur * (float)repairable.TemplateDurability / 100f))
+            {
+                return false;
+            }
+
+            if (currentItem.TryGetItemComponent<FoodDrinkComponent>(out var foodDrink)
+                && (foodDrink.HpPercent < minDur * foodDrink.MaxResource / 100f
+                    || foodDrink.HpPercent > maxDur * foodDrink.MaxResource / 100f))
+            {
+                return false;
+            }
+
+            if (currentItem.TryGetItemComponent<MedKitComponent>(out var medKit)
+                && (medKit.HpResource < minDur * (float)medKit.MaxHpResource / 100f
+                    || medKit.HpResource > maxDur * (float)medKit.MaxHpResource / 100f))
+            {
+                return false;
+            }
+
+            if (currentItem.TryGetItemComponent<ResourceComponent>(out var resource)
+                && (resource.Value < minDur * resource.MaxResource / 100f
+                    || resource.Value > maxDur * resource.MaxResource / 100f))
+            {
+                return false;
+            }
+
+            if (currentItem.TryGetItemComponent<ArmorHolderComponent>(out var _))
+            {
+                float curDur = 0f;
+                float maxDurSum = 0f;
+                int durCount = 0;
+                if (currentItem.TryGetItemComponent<RepairableComponent>(out var armorRepairable))
+                {
+                    curDur += armorRepairable.Durability;
+                    maxDurSum += armorRepairable.MaxDurability;
+                    durCount++;
+                }
+
+                // Exact zero-alloc match for ArmorHolderComponent.LockedArmorPlates.
+                bool hasLockedPlates = false;
+                if (currentItem is CompoundItem holderCompound && holderCompound.Slots != null)
+                {
+                    Slot[] slots = holderCompound.Slots;
+                    for (int i = 0; i < slots.Length; i++)
+                    {
+                        Slot? slot = slots[i];
+                        if (slot is ArmorSlot && slot.Locked && slot.ContainedItem is ArmorPlate plate)
+                        {
+                            hasLockedPlates = true;
+                            if (plate.TryGetItemComponent<RepairableComponent>(out var plateRep))
+                            {
+                                curDur += plateRep.Durability;
+                                maxDurSum += plateRep.MaxDurability;
+                                durCount++;
+                            }
+                        }
+                    }
+                }
+
+                if (!hasLockedPlates)
+                {
+                    return true;
+                }
+
+                if (durCount == 0)
+                {
+                    return false;
+                }
+
+                float pct = curDur / maxDurSum * 100f;
+                if (pct < minDur || pct > maxDur)
+                {
+                    return false;
+                }
+            }
+        }
+
+        if (currentItem.TryGetItemComponent<DogtagComponent>(out var dogtag)
+            && (dogtag == null || dogtag.Level < condition.dogtagLevel || equippedDogtag == currentItem))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsMarkedAsSpawnedInSessionFast(Item item, int depth)
+    {
+        if (!item.SpawnedInSession)
+            return false;
+        if (item is not CompoundItem compound || depth >= MaxSlotDepth)
+            return true;
+
+        if (!AllSlotsSpawnedInSession(compound.Slots, depth + 1))
+            return false;
+
+        if (compound is Weapon weapon && !ChambersSpawnedInSession(weapon.Chambers, depth + 1))
+            return false;
+        if (compound is Launcher launcher && !ChambersSpawnedInSession(launcher.Chambers, depth + 1))
+            return false;
+
+        return true;
+    }
+
+    private static bool ChambersSpawnedInSession(Slot[]? chambers, int depth)
+    {
+        if (chambers == null)
+            return true;
+        for (int i = 0; i < chambers.Length; i++)
+        {
+            Item? child = chambers[i]?.ContainedItem;
+            if (child != null && child.ImportantForCheckSpawnedInSession && !IsMarkedAsSpawnedInSessionFast(child, depth))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool AllSlotsSpawnedInSession(Slot[]? slots, int depth)
+    {
+        if (slots == null || depth > MaxSlotDepth)
+            return true;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            Item? child = slots[i]?.ContainedItem;
+            if (child == null)
+                continue;
+            if (child.ImportantForCheckSpawnedInSession && !IsMarkedAsSpawnedInSessionFast(child, depth))
+                return false;
+            if (child is ContainerCollection childCc && !AllCollectionSlotsSpawnedInSession(childCc, depth + 1))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool AllCollectionSlotsSpawnedInSession(ContainerCollection cc, int depth)
+    {
+        if (depth > MaxSlotDepth)
+            return true;
+
+        if (cc is Magazine magazine)
+        {
+            return magazine is not CylinderMagazine cylinder || AllSlotsSpawnedInSession(cylinder.Camoras, depth);
+        }
+
+        if (cc is SortingTable sortingTable)
+        {
+            Item? child = sortingTable.BuildSlot?.ContainedItem;
+            if (child == null)
+                return true;
+            if (child.ImportantForCheckSpawnedInSession && !IsMarkedAsSpawnedInSessionFast(child, depth))
+                return false;
+            return child is not ContainerCollection childCc || AllCollectionSlotsSpawnedInSession(childCc, depth + 1);
+        }
+
+        if (cc is CompoundItem compound)
+        {
+            if (!AllSlotsSpawnedInSession(compound.Slots, depth))
+                return false;
+            if (compound is Weapon weapon && !AllSlotsSpawnedInSession(weapon.Chambers, depth))
+                return false;
+            if (compound is Launcher launcher && !AllSlotsSpawnedInSession(launcher.Chambers, depth))
+                return false;
+            return true;
+        }
+
+        if (cc is AmmoBox)
+            return true;
+
+        foreach (IContainer container in cc.Containers)
+        {
+            if (container is Slot slot && slot.ContainedItem is { } child)
+            {
+                if (child.ImportantForCheckSpawnedInSession && !IsMarkedAsSpawnedInSessionFast(child, depth))
+                    return false;
+                if (child is ContainerCollection childCc && !AllCollectionSlotsSpawnedInSession(childCc, depth + 1))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasMissingVitalPart(CompoundItem compound)
+    {
+        if (HasMissingVitalPartInSlots(compound.Slots, 0))
+            return true;
+        if (compound is Weapon weapon && HasMissingVitalPartInDirectSlots(weapon.Chambers))
+            return true;
+        if (compound is Launcher launcher && HasMissingVitalPartInDirectSlots(launcher.Chambers))
+            return true;
+        return false;
+    }
+
+    private static bool HasMissingVitalPartInDirectSlots(Slot[]? slots)
+    {
+        if (slots == null)
+            return false;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            Slot? slot = slots[i];
+            if (slot != null && slot.Required && slot.ContainedItem == null)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasMissingVitalPartInSlots(Slot[]? slots, int depth)
+    {
+        if (slots == null || depth > MaxSlotDepth)
+            return false;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            Slot? slot = slots[i];
+            if (slot == null)
+                continue;
+            Item? child = slot.ContainedItem;
+            if (child == null)
+            {
+                if (slot.Required)
+                    return true;
+                continue;
+            }
+            if (child is ContainerCollection childCc && HasMissingVitalPartInCollection(childCc, depth + 1))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasMissingVitalPartInCollection(ContainerCollection cc, int depth)
+    {
+        if (depth > MaxSlotDepth)
+            return false;
+
+        if (cc is Magazine magazine)
+        {
+            return magazine is CylinderMagazine cylinder && HasMissingVitalPartInSlots(cylinder.Camoras, depth);
+        }
+
+        if (cc is SortingTable sortingTable)
+        {
+            Slot? buildSlot = sortingTable.BuildSlot;
+            if (buildSlot == null)
+                return false;
+            if (buildSlot.ContainedItem == null)
+                return buildSlot.Required;
+            return buildSlot.ContainedItem is ContainerCollection nested && HasMissingVitalPartInCollection(nested, depth + 1);
+        }
+
+        if (cc is CompoundItem compound)
+        {
+            if (HasMissingVitalPartInSlots(compound.Slots, depth))
+                return true;
+            if (compound is Weapon weapon && HasMissingVitalPartInSlots(weapon.Chambers, depth))
+                return true;
+            if (compound is Launcher launcher && HasMissingVitalPartInSlots(launcher.Chambers, depth))
+                return true;
+            return false;
+        }
+
+        if (cc is AmmoBox)
+            return false;
+
+        foreach (IContainer container in cc.Containers)
+        {
+            if (container is Slot slot)
+            {
+                Item? child = slot.ContainedItem;
+                if (child == null)
+                {
+                    if (slot.Required)
+                        return true;
+                }
+                else if (child is ContainerCollection childCc && HasMissingVitalPartInCollection(childCc, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6b. OptimizeBotAndQuestAllocs: EnemyInfo.HaveNightVision()
+    // -------------------------------------------------------------------------
+
+    private static void EnableEnemyNightVisionFastPath(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo? target = AccessTools.Method(typeof(EnemyInfo), nameof(EnemyInfo.HaveNightVision), Type.EmptyTypes);
+            MethodInfo? prefix = AccessTools.DeclaredMethod(typeof(FrameAllocOpt), nameof(EnemyInfoHaveNightVisionPrefix));
+            if (target == null || prefix == null)
+            {
+                _log?.LogWarning("[FrameAllocOpt] EnemyInfo.HaveNightVision not found, skipping");
+                return;
+            }
+
+            harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[FrameAllocOpt] EnemyInfo.HaveNightVision fast path skipped: {ex.Message}");
+        }
+    }
+
+    private static bool EnemyInfoHaveNightVisionPrefix(EnemyInfo __instance, ref bool __result, bool __runOriginal)
+    {
+        if (!__runOriginal || !_initialized || !RuntimeGate.GateOptimizeBotAndQuestAllocs)
+            return true;
+
+        try
+        {
+            Item? headwear = __instance.Person.AIData.Player.InventoryController.Inventory.Equipment
+                .GetSlot(EquipmentSlot.Headwear).ContainedItem;
+            __result = headwear is CompoundItem compound && HasNightVisionInMergedChildren(compound, 0);
+            Interlocked.Increment(ref NightVisionChecksFast);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeBotAndQuestAllocs, ex, "EnemyInfo.HaveNightVision");
+            return true;
+        }
+    }
+
+    private static bool HasNightVisionInMergedChildren(Item item, int depth)
+    {
+        if (item.GetItemComponent<NightVisionComponent>() != null)
+            return true;
+
+        if (depth >= MaxContainerDepth || item is not ContainerCollection cc)
+            return false;
+
+        int nextDepth = depth + 1;
+
+        if (cc is Magazine magazine)
+        {
+            StackSlot? cartridges = magazine.Cartridges;
+            if (cartridges != null && cartridges.MergesWithChildren() && HasNightVisionInStackSlot(cartridges, nextDepth))
+                return true;
+            if (magazine is CylinderMagazine cylinder && HasNightVisionInSlots(cylinder.Camoras, nextDepth))
+                return true;
+            return false;
+        }
+
+        if (cc is SortingTable sortingTable)
+        {
+            if (HasNightVisionInGrids(sortingTable.Grids, nextDepth))
+                return true;
+            Slot? buildSlot = sortingTable.BuildSlot;
+            return buildSlot != null && buildSlot.MergesWithChildren() && buildSlot.ContainedItem != null
+                && HasNightVisionInMergedChildren(buildSlot.ContainedItem, nextDepth);
+        }
+
+        if (cc is CompoundItem compound)
+        {
+            if (HasNightVisionInSlots(compound.Slots, nextDepth))
+                return true;
+            if (HasNightVisionInGrids(compound.Grids, nextDepth))
+                return true;
+            if (compound is Weapon weapon && HasNightVisionInSlots(weapon.Chambers, nextDepth))
+                return true;
+            if (compound is Launcher launcher && HasNightVisionInSlots(launcher.Chambers, nextDepth))
+                return true;
+            return false;
+        }
+
+        if (cc is AmmoBox ammoBox)
+        {
+            StackSlot? cartridges = ammoBox.Cartridges;
+            return cartridges != null && cartridges.MergesWithChildren() && HasNightVisionInStackSlot(cartridges, nextDepth);
+        }
+
+        foreach (IContainer container in cc.Containers)
+        {
+            if (container == null || !container.MergesWithChildren())
+                continue;
+            foreach (Item child in container.Items)
+            {
+                if (child != null && HasNightVisionInMergedChildren(child, nextDepth))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasNightVisionInSlots(Slot[]? slots, int depth)
+    {
+        if (slots == null)
+            return false;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            Slot? slot = slots[i];
+            if (slot == null || !slot.MergesWithChildren())
+                continue;
+            Item? child = slot.ContainedItem;
+            if (child != null && HasNightVisionInMergedChildren(child, depth))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasNightVisionInGrids(EFT.InventoryLogic.Grid[]? grids, int depth)
+    {
+        if (grids == null)
+            return false;
+        for (int i = 0; i < grids.Length; i++)
+        {
+            EFT.InventoryLogic.Grid? grid = grids[i];
+            if (grid == null || !grid.MergesWithChildren())
+                continue;
+            GridItemCollection? itemCol = grid.ItemCollection;
+            if (itemCol?.Items == null || itemCol.Items.Count == 0)
+                continue;
+            foreach (Item child in itemCol.Items.Keys)
+            {
+                if (child != null && HasNightVisionInMergedChildren(child, depth))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasNightVisionInStackSlot(StackSlot stackSlot, int depth)
+    {
+        List<Item>? items = stackSlot._items;
+        if (items == null)
+            return false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            Item? child = items[i];
+            if (child != null && HasNightVisionInMergedChildren(child, depth))
+                return true;
+        }
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6c. OptimizeBotAndQuestAllocs: ConditionCounterManager.Test(int, ConditionCheck[])
+    // -------------------------------------------------------------------------
+
+    private static void EnableConditionCounterTestFastPath(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo? target = AccessTools.Method(
+                typeof(ConditionCounterManager),
+                nameof(ConditionCounterManager.Test),
+                new[] { typeof(int), typeof(ConditionCheck[]) });
+            MethodInfo? prefix = AccessTools.DeclaredMethod(typeof(FrameAllocOpt), nameof(ConditionCounterManagerTestPrefix));
+            if (target == null || prefix == null)
+            {
+                _log?.LogWarning("[FrameAllocOpt] ConditionCounterManager.Test(int, ConditionCheck[]) not found, skipping");
+                return;
+            }
+
+            harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[FrameAllocOpt] ConditionCounterManager.Test fast path skipped: {ex.Message}");
+        }
+    }
+
+    private static bool ConditionCounterManagerTestPrefix(
+        ConditionCounterManager __instance,
+        int valueToAdd,
+        ConditionCheck[]? checks,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !_initialized || !RuntimeGate.GateOptimizeBotAndQuestAllocs)
+            return true;
+        if (checks == null)
+            return true;
+
+        try
+        {
+            if (valueToAdd == 0)
+            {
+                Interlocked.Increment(ref ConditionCounterTestsFast);
+                return false;
+            }
+
+            List<TaskConditionCounter>? counters = __instance._counters;
+            if (counters == null || counters.Count == 0)
+            {
+                Interlocked.Increment(ref ConditionCounterTestsFast);
+                return false;
+            }
+
+            TaskConditionCounter? firstMatch = null;
+            List<TaskConditionCounter>? multiMatches = null;
+            int count = counters.Count;
+
+            for (int i = 0; i < count; i++)
+            {
+                TaskConditionCounter counter = counters[i];
+                if (counter.Template is ConditionCounterCreator creator
+                    && creator.Conditions != null
+                    && creator.Conditions.MatchIdentities(checks))
+                {
+                    if (firstMatch == null)
+                    {
+                        firstMatch = counter;
+                    }
+                    else
+                    {
+                        if (multiMatches == null)
+                        {
+                            multiMatches = new List<TaskConditionCounter>(4);
+                            multiMatches.Add(firstMatch);
+                        }
+                        multiMatches.Add(counter);
+                    }
+                }
+            }
+
+            if (multiMatches != null)
+            {
+                for (int i = 0; i < multiMatches.Count; i++)
+                {
+                    ConditionCounterManager.Test(valueToAdd, multiMatches[i], checks);
+                }
+            }
+            else if (firstMatch != null)
+            {
+                ConditionCounterManager.Test(valueToAdd, firstMatch, checks);
+            }
+
+            Interlocked.Increment(ref ConditionCounterTestsFast);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.OptimizeBotAndQuestAllocs, ex, "ConditionCounterManager.Test");
+            return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6d. OptimizeBotAndQuestAllocs: RollingMedian.get_Avarage()
+    // -------------------------------------------------------------------------
+
+    private static void EnableRollingMedianAverageFastPath(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo? target = AccessTools.PropertyGetter(typeof(RollingMedian), nameof(RollingMedian.Avarage));
+            MethodInfo? prefix = AccessTools.DeclaredMethod(typeof(FrameAllocOpt), nameof(RollingMedianAveragePrefix));
+            if (target == null || prefix == null)
+            {
+                _log?.LogWarning("[FrameAllocOpt] RollingMedian.get_Avarage not found, skipping");
+                return;
+            }
+
+            harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[FrameAllocOpt] RollingMedian.Avarage fast path skipped: {ex.Message}");
+        }
+    }
+
+    private static bool RollingMedianAveragePrefix(RollingMedian __instance, ref float __result, bool __runOriginal)
+    {
+        if (!__runOriginal || !_initialized || !RuntimeGate.GateOptimizeBotAndQuestAllocs)
+            return true;
+
+        int count = __instance.bufferCount;
+        if (count == 0)
+        {
+            __result = 0f;
+            Interlocked.Increment(ref RollingMedianFast);
+            return false;
+        }
+
+        if (__instance._dirty)
+        {
+            float[]? buf = __instance.buffer;
+            if (buf == null)
+                return true;
+
+            // Match System.Linq.Enumerable.Sum(IEnumerable<float>) bit-for-bit:
+            // accumulate in double, cast to float, then divide by (float)bufferCount.
+            double sum = 0.0;
+            for (int i = 0; i < buf.Length; i++)
+            {
+                sum += buf[i];
+            }
+
+            __instance._dirty = false;
+            float avg = (float)sum / (float)count;
+            __instance.cachedAvarage = avg;
+            __result = avg;
+        }
+        else
+        {
+            __result = __instance.cachedAvarage;
+        }
+
+        Interlocked.Increment(ref RollingMedianFast);
+        return false;
     }
 }

@@ -4,6 +4,8 @@ using System.Reflection;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
+using EFT.Airdrop;
+using EFT.Interactive;
 using EFT.SynchronizableObjects;
 using EngineFixes.Config;
 using EngineFixes.Core;
@@ -27,6 +29,22 @@ internal static class PhysicsGateOpt
 {
     private const int PosePruneFrames = 600;
     private const int InitialSlots = 64;
+    private const int LeakSweepFrameInterval = 30;
+    private const float BeltPartVoidTimeoutSec = 15f;
+
+    private struct TrackedSmallBody
+    {
+        public Rigidbody Body;
+        public int InstanceId;
+        public int AddedFrame;
+    }
+
+    private struct TrackedBeltPart
+    {
+        public BeltDetachablePart Part;
+        public int InstanceId;
+        public float SpawnTime;
+    }
 
     // Everything the detector needs about one planted wire. Pooled BaseTripwire instances get a fresh Wire per Init.
     private sealed class Wire
@@ -64,11 +82,18 @@ internal static class PhysicsGateOpt
     }
 
     private static bool _initialized;
+    private static bool _simulationUpdatePatched;
     private static ManualLogSource? _log;
 
     private static readonly List<Wire> Wires = new(32);
     private static readonly List<Wire> Armed = new(32);
     private static readonly List<VehicleSuspension> ActiveBtrSuspensions = new(4);
+    private static readonly HashSet<int> ReleasedAirdropIds = new();
+    private static readonly HashSet<int> SyncedLandedAirdropIds = new();
+    private static readonly List<TrackedSmallBody> TrackedSmallPhysicsBodies = new(32);
+    private static readonly HashSet<int> TrackedSmallPhysicsBodyIds = new();
+    private static readonly List<TrackedBeltPart> TrackedBeltParts = new(16);
+    private static readonly HashSet<int> TrackedBeltPartIds = new();
     private static Slot[] _slots = new Slot[InitialSlots];
     private static readonly Dictionary<int, Pose> Poses = new(InitialSlots);
     private static readonly List<int> PruneScratch = new(InitialSlots);
@@ -76,6 +101,7 @@ internal static class PhysicsGateOpt
     private static int _version;
     private static int _lastFrame = -1;
     private static int _lastPruneFrame;
+    private static int _lastLeakSweepFrame;
     private static int _prevSlotCount;
 
     private static bool _heldLogged;
@@ -119,6 +145,15 @@ internal static class PhysicsGateOpt
             RuntimeGate.Fail(Settings.ReleaseIdleTripwires, ex, nameof(InstallTripwirePatches));
         }
 
+        try
+        {
+            InstallPhysicsLeakPatches(harmony);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(InstallPhysicsLeakPatches));
+        }
+
         if (!RuntimeGate.IsHeadless)
         {
             try
@@ -135,7 +170,7 @@ internal static class PhysicsGateOpt
         }
 
         if (Settings.DetailedPatchLogging.Value)
-            log.LogInfo($"[PhysicsGateOpt] Installed BTR suspension, tripwire{(RuntimeGate.IsHeadless ? string.Empty : ", and post-death sync")} hooks.");
+            log.LogInfo($"[PhysicsGateOpt] Installed BTR suspension, tripwire, physics entity leak{(RuntimeGate.IsHeadless ? string.Empty : ", and post-death sync")} hooks.");
     }
 
     /// <summary>
@@ -157,6 +192,15 @@ internal static class PhysicsGateOpt
             {
                 RuntimeGate.Fail(Settings.SkipBtrSuspension, ex, nameof(ReleaseActiveBtrSuspensions));
             }
+        }
+
+        if (RuntimeGate.GateFixPhysicsEntityLeaks)
+        {
+            TrySweepSettledAirdrops();
+        }
+        else
+        {
+            ClearTrackedPhysicsLeakMonitors();
         }
 
         if (_heldCount == 0 || RuntimeGate.GateReleaseIdleTripwires)
@@ -189,6 +233,11 @@ internal static class PhysicsGateOpt
             {
                 RuntimeGate.Fail(Settings.SkipBtrSuspension, ex, nameof(ReleaseActiveBtrSuspensions));
             }
+        }
+
+        if (RuntimeGate.GateFixPhysicsEntityLeaks)
+        {
+            TrySweepSettledAirdrops();
         }
     }
 
@@ -224,12 +273,16 @@ internal static class PhysicsGateOpt
 
         Armed.Clear();
         Poses.Clear();
+        ReleasedAirdropIds.Clear();
+        SyncedLandedAirdropIds.Clear();
+        ClearTrackedPhysicsLeakMonitors();
         if (_prevSlotCount > 0)
         {
             Array.Clear(_slots, 0, _prevSlotCount);
             _prevSlotCount = 0;
         }
         _lastFrame = -1;
+        _lastLeakSweepFrame = 0;
         _unsupportedColliderLogged = false;
         _collisionEnterErrorLogged = false;
         _postDeathLoggedPlayerId = 0;
@@ -247,6 +300,7 @@ internal static class PhysicsGateOpt
         }
 
         ClearState();
+        _simulationUpdatePatched = false;
         _initialized = false;
     }
 
@@ -255,16 +309,28 @@ internal static class PhysicsGateOpt
         Wires.Clear();
         Armed.Clear();
         ActiveBtrSuspensions.Clear();
+        ReleasedAirdropIds.Clear();
+        SyncedLandedAirdropIds.Clear();
+        ClearTrackedPhysicsLeakMonitors();
         Poses.Clear();
         Array.Clear(_slots, 0, _slots.Length);
         _prevSlotCount = 0;
         _heldCount = 0;
         _version++;
         _lastFrame = -1;
+        _lastLeakSweepFrame = 0;
         _heldLogged = false;
         _unsupportedColliderLogged = false;
         _collisionEnterErrorLogged = false;
         _postDeathLoggedPlayerId = 0;
+    }
+
+    private static void ClearTrackedPhysicsLeakMonitors()
+    {
+        TrackedSmallPhysicsBodies.Clear();
+        TrackedSmallPhysicsBodyIds.Clear();
+        TrackedBeltParts.Clear();
+        TrackedBeltPartIds.Clear();
     }
 
     private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName)
@@ -283,6 +349,27 @@ internal static class PhysicsGateOpt
         MethodInfo postfix = AccessTools.Method(typeof(PhysicsGateOpt), postfixName)
             ?? throw new MissingMethodException(typeof(PhysicsGateOpt).FullName, postfixName);
         harmony.Patch(target, postfix: new HarmonyMethod(postfix));
+    }
+
+    private static void PatchFinalizer(Harmony harmony, MethodBase? target, string finalizerName, int priority = Priority.Normal)
+    {
+        if (target == null)
+            throw new MissingMethodException($"Target method missing for {finalizerName}.");
+        MethodInfo finalizer = AccessTools.Method(typeof(PhysicsGateOpt), finalizerName)
+            ?? throw new MissingMethodException(typeof(PhysicsGateOpt).FullName, finalizerName);
+        harmony.Patch(target, finalizer: new HarmonyMethod(finalizer) { priority = priority });
+    }
+
+    private static void EnsureSimulationUpdatePatched(Harmony harmony)
+    {
+        if (_simulationUpdatePatched)
+            return;
+
+        PatchPrefix(
+            harmony,
+            AccessTools.Method(typeof(PhysicsExtensions.Simulation), nameof(PhysicsExtensions.Simulation.Update), Type.EmptyTypes),
+            nameof(SimulationUpdatePrefix));
+        _simulationUpdatePatched = true;
     }
 
     #endregion
@@ -476,10 +563,7 @@ internal static class PhysicsGateOpt
             AccessTools.Method(typeof(BaseTripwire), nameof(BaseTripwire.ReturnToPool), Type.EmptyTypes),
             nameof(TripwireReturnToPoolPrefix));
 
-        PatchPrefix(
-            harmony,
-            AccessTools.Method(typeof(PhysicsExtensions.Simulation), nameof(PhysicsExtensions.Simulation.Update), Type.EmptyTypes),
-            nameof(SimulationUpdatePrefix));
+        EnsureSimulationUpdatePatched(harmony);
 
         PatchPrefix(
             harmony,
@@ -557,36 +641,55 @@ internal static class PhysicsGateOpt
     /// <summary>
     /// Runs once per frame (PhysicsExtensions.Update -> Simulation.Update), where vanilla would run Physics.Simulate and
     /// deliver its trigger callbacks. Priority.First keeps the detector ahead of other mods' prefixes on this method.
+    /// Also drives the throttled 30-frame sweep for sleeping SmallPhysicsObject rigidbodies and void-falling PKM belts.
     /// </summary>
     [HarmonyPriority(Priority.First)]
     private static void SimulationUpdatePrefix()
     {
-        if (Wires.Count == 0)
+        bool hasWires = Wires.Count > 0;
+        bool hasLeakTracked = TrackedSmallPhysicsBodies.Count > 0 || TrackedBeltParts.Count > 0;
+        if (!hasWires && !hasLeakTracked)
             return;
 
-        try
-        {
-            int frame = Time.frameCount;
-            if (frame == _lastFrame)
-                return;
-            _lastFrame = frame;
+        int frame = Time.frameCount;
+        if (frame == _lastFrame)
+            return;
+        _lastFrame = frame;
 
-            if (!RuntimeGate.GateReleaseIdleTripwires)
+        if (hasWires)
+        {
+            try
             {
-                // Gate off live: vanilla from now on (re-registered wires hold the step again, the relay is not skipped).
-                if (_heldCount > 0)
-                    ResupportHeld();
-                return;
+                if (!RuntimeGate.GateReleaseIdleTripwires)
+                {
+                    // Gate off live: vanilla from now on (re-registered wires hold the step again, the relay is not skipped).
+                    if (_heldCount > 0)
+                        ResupportHeld();
+                }
+                else
+                {
+                    if (_heldCount < Wires.Count)
+                        ReleaseUnheld();
+                    if (_heldCount > 0)
+                        Detect(frame);
+                }
             }
-
-            if (_heldCount < Wires.Count)
-                ReleaseUnheld();
-            if (_heldCount > 0)
-                Detect(frame);
+            catch (Exception ex)
+            {
+                FailTripwires(ex, nameof(SimulationUpdatePrefix));
+            }
         }
-        catch (Exception ex)
+
+        if (hasLeakTracked)
         {
-            FailTripwires(ex, nameof(SimulationUpdatePrefix));
+            try
+            {
+                SweepTrackedPhysicsLeaks(frame);
+            }
+            catch (Exception ex)
+            {
+                RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(SweepTrackedPhysicsLeaks));
+            }
         }
     }
 
@@ -686,7 +789,7 @@ internal static class PhysicsGateOpt
     /// </summary>
     private static int RemoveAllRegistryEntries(Rigidbody rb)
     {
-        if (!PhysicsExtensions.UpdateController._enabled)
+        if (rb == null || !PhysicsExtensions.UpdateController._enabled)
             return 0;
 
         List<PhysicsExtensions.UpdateController.RigidbodyData> registry = PhysicsExtensions.UpdateController._rigidbodies;
@@ -700,6 +803,25 @@ internal static class PhysicsGateOpt
         for (int i = 0; i < matches; i++)
             PhysicsExtensions.UpdateController.UnsupportRigidbody(rb);
         return matches;
+    }
+
+    private static int RemoveAllRegistryEntriesNoCheck(Rigidbody rb)
+    {
+        if (rb == null || !PhysicsExtensions.UpdateController._enabled)
+            return 0;
+
+        List<PhysicsExtensions.UpdateController.RigidbodyData> registry = PhysicsExtensions.UpdateController._rigidbodies;
+        int removed = 0;
+        for (int i = registry.Count - 1; i >= 0; i--)
+        {
+            if (registry[i].rigidbody == rb)
+            {
+                registry.RemoveAt(i);
+                removed++;
+            }
+        }
+
+        return removed;
     }
 
     /// <summary>Drops every registry entry for the wire rigidbody and makes this class the wire's detector.</summary>
@@ -1049,6 +1171,448 @@ internal static class PhysicsGateOpt
     }
 
     private static TripwireMath.Point ToPoint(Vector3 v) => new(v.x, v.y, v.z);
+
+    #endregion
+
+    #region Physics entity leak fixes (Grenades, Airdrops, SmallPhysicsObject, BeltDetachablePart, CorpseRagdoll)
+
+    private static void InstallPhysicsLeakPatches(Harmony harmony)
+    {
+        // 1B: Guarantee exploded grenades clean up even if Explosion() throws downstream (void finalizer -> rethrow).
+        PatchFinalizer(
+            harmony,
+            AccessTools.Method(typeof(Grenade), nameof(Grenade.InvokeBlowUpEvent), Type.EmptyTypes),
+            nameof(GrenadeInvokeBlowUpFinalizer),
+            Priority.Last);
+
+        // 1C-1: Hardened ServerAirDrop physics release (keep SupportRigidbody while descending; release on Contact/Landed).
+        PatchPrefix(
+            harmony,
+            AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.Init), new[] { typeof(int), typeof(Vector3), typeof(Vector3) }),
+            nameof(ServerAirDropInitPrefix));
+
+        PatchPostfix(
+            harmony,
+            AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.CollisionEnter), new[] { typeof(Collider) }),
+            nameof(ServerAirDropCollisionEnterPostfix));
+
+        PatchPostfix(
+            harmony,
+            AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.ManualUpdate), new[] { typeof(float) }),
+            nameof(ServerAirDropManualUpdatePostfix));
+
+        PatchPostfix(
+            harmony,
+            AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.ReturnToPool), Type.EmptyTypes),
+            nameof(ServerAirDropReturnToPoolPostfix));
+
+        // 1C-2: Release sleeping infinite-lifetime (TimeOfLife <= 0f) SmallPhysicsObject rigidbodies.
+        PatchPostfix(
+            harmony,
+            AccessTools.Method(typeof(SmallPhysicsObject), nameof(SmallPhysicsObject.PlayCollision), new[] { typeof(Vector3), typeof(Vector3), typeof(float) }),
+            nameof(SmallPhysicsPlayCollisionPostfix));
+
+        // 1C-3: Timeout PKM ammo belt detachable parts that fall into the void without colliding.
+        PatchPostfix(
+            harmony,
+            AccessTools.Method(typeof(BeltDetachablePart), nameof(BeltDetachablePart.Spawn), Type.EmptyTypes),
+            nameof(BeltDetachablePartSpawnPostfix));
+
+        EnsureSimulationUpdatePatched(harmony);
+
+        // 1C-4: Clear interpolation on settled kinematic corpse ragdoll rigidbodies (never shortens settle timers).
+        PatchPostfix(
+            harmony,
+            AccessTools.Method(typeof(CorpseRagdoll), nameof(CorpseRagdoll.StopRigidbody), new[] { typeof(Rigidbody) }),
+            nameof(CorpseRagdollStopRigidbodyPostfix));
+    }
+
+    /// <summary>
+    /// Void-returning Harmony finalizer on <c>EFT.Grenade.InvokeBlowUpEvent()</c> (Harmony emits <c>rethrow</c>,
+    /// preserving the exact original stack trace). Zero cost on the normal non-throwing path; when <c>Explosion()</c>
+    /// throws, clears <c>_needExplodeByContact</c> so impact grenades cannot re-trigger every frame and completes
+    /// <c>OnExplosion()</c> / rigidbody cleanup so the grenade never locks <c>Physics.Simulate</c> ON for the raid.
+    /// </summary>
+    private static void GrenadeInvokeBlowUpFinalizer(Grenade __instance, Exception? __exception)
+    {
+        if (__exception == null || !RuntimeGate.GateFixPhysicsEntityLeaks)
+            return;
+
+        try
+        {
+            if (ReferenceEquals(__instance, null))
+                return;
+
+            __instance._needExplodeByContact = false;
+
+            if (__instance == null)
+                return;
+
+            if (__instance is SmokeGrenade smoke)
+            {
+                try
+                {
+                    smoke.OnExplosion();
+                }
+                catch
+                {
+                }
+
+                if (smoke != null && !smoke.isActiveAndEnabled && smoke.Rigidbody != null)
+                {
+                    RemoveAllRegistryEntries(smoke.Rigidbody);
+                }
+            }
+            else
+            {
+                Rigidbody? rb = __instance.Rigidbody;
+                try
+                {
+                    __instance.OnExplosion();
+                }
+                catch
+                {
+                    if (rb != null)
+                        RemoveAllRegistryEntries(rb);
+                    else if (PhysicsExtensions.UpdateController._enabled)
+                        PhysicsExtensions.UpdateController.CheckRigidbodiesDone();
+
+                    if (__instance != null)
+                        UnityEngine.Object.Destroy(__instance.gameObject);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(GrenadeInvokeBlowUpFinalizer));
+        }
+    }
+
+    private static void ServerAirDropInitPrefix(ServerAirDrop __instance)
+    {
+        try
+        {
+            if (__instance == null || __instance._syncObject == null)
+                return;
+
+            Transform? tr = __instance.SyncObjectTransform;
+            if (tr == null)
+                return;
+
+            int id = tr.GetInstanceID();
+            ReleasedAirdropIds.Remove(id);
+            SyncedLandedAirdropIds.Remove(id);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(ServerAirDropInitPrefix));
+        }
+    }
+
+    private static void ServerAirDropCollisionEnterPostfix(ServerAirDrop __instance)
+    {
+        if (!RuntimeGate.GateFixPhysicsEntityLeaks)
+            return;
+
+        try
+        {
+            ReleaseAirdropIfSettled(__instance, forceSettled: false);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(ServerAirDropCollisionEnterPostfix));
+        }
+    }
+
+    private static void ServerAirDropManualUpdatePostfix(ServerAirDrop __instance)
+    {
+        if (!RuntimeGate.GateFixPhysicsEntityLeaks)
+            return;
+
+        try
+        {
+            ReleaseAirdropIfSettled(__instance, forceSettled: false);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(ServerAirDropManualUpdatePostfix));
+        }
+    }
+
+    private static void ServerAirDropReturnToPoolPostfix(ServerAirDrop __instance)
+    {
+        try
+        {
+            if (__instance == null || __instance._syncObject == null)
+                return;
+
+            Transform? tr = __instance.SyncObjectTransform;
+            if (tr != null)
+            {
+                int id = tr.GetInstanceID();
+                ReleasedAirdropIds.Remove(id);
+                SyncedLandedAirdropIds.Remove(id);
+            }
+
+            if (!RuntimeGate.GateFixPhysicsEntityLeaks)
+                return;
+
+            Rigidbody? rb = __instance.SyncObjectRigidbody;
+            if (rb != null)
+                RemoveAllRegistryEntries(rb);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(ServerAirDropReturnToPoolPostfix));
+        }
+    }
+
+    private static void TrySweepSettledAirdrops()
+    {
+        if (!Singleton<GameWorld>.Instantiated)
+            return;
+
+        try
+        {
+            GameWorld? world = Singleton<GameWorld>.Instance;
+            if (world == null)
+                return;
+
+            SynchronizableObjectLogicProcessor? primary = world.SynchronizableObjectLogicProcessor;
+            SweepSynchronizableProcessorAirdrops(primary);
+
+            SynchronizableObjectLogicProcessor? client = (world as ClientGameWorld)?.ClientSynchronizableObjectLogicProcessor;
+            if (client != null && !ReferenceEquals(client, primary))
+                SweepSynchronizableProcessorAirdrops(client);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(TrySweepSettledAirdrops));
+        }
+    }
+
+    private static void SweepSynchronizableProcessorAirdrops(SynchronizableObjectLogicProcessor? processor)
+    {
+        if (processor == null)
+            return;
+
+        SweepSynchronizableListAirdrops(processor._activeSynchronizableObjects);
+        SweepSynchronizableListAirdrops(processor._staticSynchronizableObjects);
+    }
+
+    private static void SweepSynchronizableListAirdrops(List<SynchronizableObject>? list)
+    {
+        if (list == null || list.Count == 0)
+            return;
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            SynchronizableObject? syncObj = list[i];
+            if (syncObj == null)
+                continue;
+
+            ISynchronizableLogic? logic = syncObj.Logic;
+            if (logic is ClientAirDrop clientDrop && clientDrop.OfflineServerLogic != null)
+            {
+                ReleaseAirdropIfSettled(clientDrop.OfflineServerLogic, forceSettled: syncObj.IsStatic);
+            }
+            else if (logic is ServerAirDrop serverDrop)
+            {
+                ReleaseAirdropIfSettled(serverDrop, forceSettled: syncObj.IsStatic);
+            }
+        }
+    }
+
+    private static void ReleaseAirdropIfSettled(ServerAirDrop? airdrop, bool forceSettled)
+    {
+        if (airdrop == null || airdrop._syncObject == null)
+            return;
+
+        EAirdropFallingStage stage = airdrop._fallingStage;
+        bool landed = stage == EAirdropFallingStage.Landed || forceSettled;
+        bool settled = !airdrop._descending
+            || stage == EAirdropFallingStage.Contact
+            || landed;
+        if (!settled)
+            return;
+
+        Transform? tr = airdrop.SyncObjectTransform;
+        if (tr == null)
+            return;
+
+        int id = tr.GetInstanceID();
+        bool needRelease = ReleasedAirdropIds.Add(id);
+        bool needSync = landed && SyncedLandedAirdropIds.Add(id);
+        if (!needRelease && !needSync)
+            return;
+
+        if (needSync)
+            PhysicsExtensions.Simulation.SyncTransforms();
+
+        if (needRelease)
+        {
+            Rigidbody? rb = airdrop.SyncObjectRigidbody;
+            if (rb != null)
+            {
+                int removed = RemoveAllRegistryEntries(rb);
+                if (removed > 0 && Settings.DetailedPatchLogging.Value)
+                {
+                    _log?.LogInfo(
+                        $"[PhysicsGateOpt] Released settled airdrop rigidbody (stage={stage}, removed={removed}, registry={PhysicsExtensions.UpdateController._rigidbodies.Count}).");
+                }
+            }
+        }
+    }
+
+    private static void SmallPhysicsPlayCollisionPostfix(SmallPhysicsObject __instance)
+    {
+        if (!RuntimeGate.GateFixPhysicsEntityLeaks || __instance == null || __instance.TimeOfLife > 0f)
+            return;
+
+        try
+        {
+            List<Rigidbody>? bodies = __instance.Rigidbodies;
+            if (bodies == null || bodies.Count == 0)
+                return;
+
+            int frame = Time.frameCount;
+            for (int i = 0; i < bodies.Count; i++)
+            {
+                Rigidbody? rb = bodies[i];
+                if (rb == null || !rb.gameObject.activeInHierarchy)
+                    continue;
+
+                int id = rb.GetInstanceID();
+                if (TrackedSmallPhysicsBodyIds.Add(id))
+                {
+                    TrackedSmallPhysicsBodies.Add(new TrackedSmallBody
+                    {
+                        Body = rb,
+                        InstanceId = id,
+                        AddedFrame = frame,
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(SmallPhysicsPlayCollisionPostfix));
+        }
+    }
+
+    private static void BeltDetachablePartSpawnPostfix(BeltDetachablePart __instance)
+    {
+        if (!RuntimeGate.GateFixPhysicsEntityLeaks || __instance == null)
+            return;
+
+        try
+        {
+            int id = __instance.GetInstanceID();
+            if (TrackedBeltPartIds.Add(id))
+            {
+                TrackedBeltParts.Add(new TrackedBeltPart
+                {
+                    Part = __instance,
+                    InstanceId = id,
+                    SpawnTime = Time.time,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(BeltDetachablePartSpawnPostfix));
+        }
+    }
+
+    private static void SweepTrackedPhysicsLeaks(int frame)
+    {
+        if (!RuntimeGate.GateFixPhysicsEntityLeaks)
+        {
+            ClearTrackedPhysicsLeakMonitors();
+            return;
+        }
+
+        if (frame - _lastLeakSweepFrame < LeakSweepFrameInterval)
+            return;
+        _lastLeakSweepFrame = frame;
+
+        bool anyRegistryDirty = false;
+
+        if (TrackedSmallPhysicsBodies.Count > 0 && PhysicsExtensions.Simulation.CanRunSimulate)
+        {
+            for (int i = TrackedSmallPhysicsBodies.Count - 1; i >= 0; i--)
+            {
+                TrackedSmallBody entry = TrackedSmallPhysicsBodies[i];
+                Rigidbody rb = entry.Body;
+                if (rb == null)
+                {
+                    TrackedSmallPhysicsBodies.RemoveAt(i);
+                    TrackedSmallPhysicsBodyIds.Remove(entry.InstanceId);
+                    anyRegistryDirty = true;
+                    continue;
+                }
+
+                if (!rb.gameObject.activeInHierarchy || (frame > entry.AddedFrame && rb.IsSleeping()))
+                {
+                    TrackedSmallPhysicsBodies.RemoveAt(i);
+                    TrackedSmallPhysicsBodyIds.Remove(entry.InstanceId);
+                    if (RemoveAllRegistryEntriesNoCheck(rb) > 0)
+                        anyRegistryDirty = true;
+                }
+            }
+        }
+
+        if (TrackedBeltParts.Count > 0)
+        {
+            float now = Time.time;
+            for (int i = TrackedBeltParts.Count - 1; i >= 0; i--)
+            {
+                TrackedBeltPart entry = TrackedBeltParts[i];
+                BeltDetachablePart part = entry.Part;
+                if (part == null || !part.gameObject.activeInHierarchy || part._collided)
+                {
+                    TrackedBeltParts.RemoveAt(i);
+                    TrackedBeltPartIds.Remove(entry.InstanceId);
+                    continue;
+                }
+
+                float timeoutSec = Mathf.Max(BeltPartVoidTimeoutSec, part._beltLifetime + 10f);
+                if (now - entry.SpawnTime >= timeoutSec)
+                {
+                    TrackedBeltParts.RemoveAt(i);
+                    TrackedBeltPartIds.Remove(entry.InstanceId);
+
+                    Rigidbody rb = part._rigidbody;
+                    if (rb != null)
+                        RemoveAllRegistryEntriesNoCheck(rb);
+
+                    UnityEngine.Object.Destroy(part.gameObject);
+                    anyRegistryDirty = true;
+                }
+            }
+        }
+
+        if (anyRegistryDirty && PhysicsExtensions.UpdateController._enabled)
+        {
+            PhysicsExtensions.UpdateController.CheckRigidbodiesDone();
+        }
+    }
+
+    private static void CorpseRagdollStopRigidbodyPostfix(Rigidbody rigidbody)
+    {
+        if (!RuntimeGate.GateFixPhysicsEntityLeaks)
+            return;
+
+        try
+        {
+            if (rigidbody != null && rigidbody.interpolation != RigidbodyInterpolation.None)
+                rigidbody.interpolation = RigidbodyInterpolation.None;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(CorpseRagdollStopRigidbodyPostfix));
+        }
+    }
 
     #endregion
 
