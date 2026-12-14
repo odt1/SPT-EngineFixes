@@ -18,6 +18,7 @@
     <Compile Include="..\..\Client\Systems\TripwireMath.cs" Link="Shared\TripwireMath.cs" />
     <Compile Include="..\..\Client\Systems\ViewmodelBlendMath.cs" Link="Shared\ViewmodelBlendMath.cs" />
     <Compile Include="..\..\Client\Systems\PhysicsTriggerPolicy.cs" Link="Shared\PhysicsTriggerPolicy.cs" />
+    <Compile Include="..\..\Client\Systems\OpticSightPolicy.cs" Link="Shared\OpticSightPolicy.cs" />
     <Compile Include="..\..\Client\Systems\BotCoverSearchMath.cs" Link="Shared\BotCoverSearchMath.cs" />
     <Compile Include="..\..\Client\Systems\RaidGcMath.cs" Link="Shared\RaidGcMath.cs" />
     <Compile Include="..\..\Client\Systems\AssetPoolPolicy.cs" Link="Shared\AssetPoolPolicy.cs" />

@@ -2756,7 +2756,7 @@ internal static class Program
         CheckM(asmCSharp, "UltimateBloom", "CachedDownsample", 4);
         CheckM(asmCSharp, "UltimateBloom", "CachedUpsample", 5);
 
-        // OpticFixes (D1-D3)
+        // OpticFixes (D1-D4)
         CheckM(asmCSharp, "EFT.Animations.ProceduralWeaponAnimation", "method_1", 0);
         CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "OpticCameraManagerOnCollimatorDisabled", 1);
         CheckM(unityPost, "SSAA", "DisableCollimatorRenderer", 1);
@@ -2771,6 +2771,10 @@ internal static class Program
         CheckF(unityPost, "SSAAPropagator", "_otherWeaponRenderers");
         CheckF(unityPost, "SSAAPropagator", "_otherWeaponRenderersMaterials");
         CheckF(unityPost, "SSAAPropagator", "_collimatorRenderer");
+        CheckM(asmCSharp, "SightModVisualControllers", "Init", 0);
+        CheckM(asmCSharp, "EFT.CameraControl.OpticSight", "OnEnable", 0);
+        CheckM(asmCSharp, "EFT.CameraControl.OpticSight", "OnDisable", 0);
+        CheckF(asmCSharp, "ScopeZoomHandler", "_adjustableOpticData");
 
         // MenuUiOpt (Wave 7A + Wave 7B)
         CheckM(asmCSharp, "EFT.MongoID", "ConvertTimeStamp", 1);
@@ -3719,8 +3723,26 @@ internal static class Program
         Assert(opticSrc.Contains("BoneRelatesToOptics", StringComparison.Ordinal)
             && opticSrc.Contains("SetLensCollimator(null)", StringComparison.Ordinal)
             && opticSrc.Contains("Custom/DepthWriter", StringComparison.Ordinal)
-            && opticSrc.Contains("DetectDerpOverlap", StringComparison.Ordinal),
-            "OpticFixes must enforce BoneRelatesToOptics sibling guard, SetLensCollimator(null), Custom/DepthWriter, and DERP overlap yield");
+            && opticSrc.Contains("DetectDerpOverlap", StringComparison.Ordinal)
+            && opticSrc.Contains("SightModVisualControllersInitPostfix", StringComparison.Ordinal)
+            && opticSrc.Contains("OpticSightOnEnablePrefix", StringComparison.Ordinal)
+            && opticSrc.Contains("OpticSightOnDisablePrefix", StringComparison.Ordinal),
+            "OpticFixes must enforce BoneRelatesToOptics sibling guard, SetLensCollimator(null), Custom/DepthWriter, DERP overlap yield, and D4 loose-loot OpticSight guards");
+        // Verify D4 rogue optic classification truth table directly:
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: true, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+            "D4 must block loose-loot OpticSight on Loot layer");
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: false, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+            "D4 must block unmounted WeaponModPoolObject OpticSight without WeaponPrefab parent");
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: true, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+            "D4 must block AI-bot-owned OpticSight");
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: false, isAdjustableOptic: true, hasInitializedZoomHandler: false),
+            "D4 must block uninitialized adjustable ScopeZoomHandler OpticSight");
+        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: false, isAdjustableOptic: true, hasInitializedZoomHandler: true),
+            "D4 must allow initialized local-player adjustable OpticSight (e.g. March Shorty 1-8x24)");
+        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+            "D4 must allow standard local-player / FIKA Spectator mounted OpticSight");
+        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+            "D4 must not block standalone custom non-loot non-pool OpticSight mods");
         string opticWithoutGuid = opticSrc.Replace("com.Shibatsu.DynamicExternalResolution", string.Empty, StringComparison.Ordinal);
         Assert(!opticWithoutGuid.Contains("Shibatsui", StringComparison.OrdinalIgnoreCase)
             && !opticWithoutGuid.Contains("DynamicExternalResolution", StringComparison.OrdinalIgnoreCase),

@@ -448,9 +448,9 @@ internal static class Settings
 
         FixOpticScopeRendering = BindAdvanced(config, SectionRendering,
             "Disable hidden backup scope camera and fix black lens bug", true,
-            "Fixes two vanilla magnified-scope bugs: when aiming through a non-magnified backup sight on a hybrid or canted setup, the hidden magnified picture-in-picture camera stayed enabled and kept rendering the whole map a second time off-screen; and disabling a collimator sight accidentally cleared the scope lens instead of the collimator, causing intermittent black lenses.\n"
-            + "Impact: Huge CPU + GPU gain when aiming through backup sights on hybrid optics, plus eliminates vanilla black-lens glitches.\n"
-            + "Safety: Lossless bug fixes (preserves thermal/rangefinder/camera sights like T-12W, MP-155 Ultima, and PAG-17). Default: ON. Recommended: Keep ON.",
+            "Fixes three vanilla magnified-scope bugs: when aiming through a non-magnified backup sight on a hybrid or canted setup, the hidden magnified picture-in-picture camera stayed enabled and kept rendering the whole map a second time off-screen; disabling a collimator sight accidentally cleared the scope lens instead of the collimator, causing intermittent black lenses; and broken scope prefabs shipped with OpticSight enabled (such as the March Tactical 1-8x24) hijacked the off-screen scope camera permanently when spawned as loose loot or on bots while spamming ScopeZoomHandler NullReferenceExceptions every frame.\n"
+            + "Impact: Huge CPU + GPU gain when aiming through backup sights or when affected scopes spawn as loot, plus eliminates vanilla black-lens glitches and per-frame scope exception storms.\n"
+            + "Safety: Lossless bug fixes (preserves thermal/rangefinder/camera sights like T-12W, MP-155 Ultima, and PAG-17, as well as FIKA Spectator). Default: ON. Recommended: Keep ON.",
             67);
 
         FastOpticDepthPrepass = BindAdvanced(config, SectionRendering,

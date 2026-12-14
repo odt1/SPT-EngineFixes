@@ -9,7 +9,9 @@ using Diz.DependencyManager;
 using Diz.Resources;
 using EFT;
 using EFT.Animations;
+using EFT.AssetsManager;
 using EFT.CameraControl;
+using EFT.InventoryLogic;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
@@ -38,6 +40,14 @@ namespace EngineFixes.Systems;
 ///    with a single shared 1-pass depth-only shader (Custom/DepthWriter with opaque 1-pass
 ///    fallbacks), keeping identical depth occlusion, cutout fidelity, and full compatibility
 ///    with FuckTheseOptics and ScopeGlassplay (SSAAPropagator.FillCommandBuffer is untouched).
+/// 4. D4 (Settings.FixOpticScopeRendering): Fixes broken vanilla scope prefabs shipped with
+///    OpticSight.enabled == true (e.g. scope_30mm_march_f_shorty_1_8x24.bundle) that hijack
+///    BaseOpticCamera(Clone) permanently when spawned as loose loot or on AI weapons and spam
+///    ScopeZoomHandler.get_MinFov() NullReferenceExceptions every frame. Disables rogue
+///    OpticSight components at pool creation (SightModVisualControllers.Init, mirroring
+///    WeaponModPoolObject.ReturnToPool) and guards OpticSight.OnEnable against loose-loot,
+///    unmounted weapon-mod, AI-owned, and uninitialized adjustable optics without touching
+///    valid local-player optics, standalone optics, or FIKA Spectator.
 /// </summary>
 internal static class OpticFixes
 {
@@ -78,6 +88,7 @@ internal static class OpticFixes
     private static AccessTools.FieldRef<SSAAPropagator, Renderer?[]?>? _propOtherRenderersRef;
     private static AccessTools.FieldRef<SSAAPropagator, Material?[]?>? _propOtherMaterialsRef;
     private static AccessTools.FieldRef<SSAAPropagator, Renderer?>? _propCollimatorRendererRef;
+    private static AccessTools.FieldRef<ScopeZoomHandler, IAdjustableOpticData?>? _zoomAdjustableDataRef;
 
     private static ManualLogSource? _log;
     private static bool _initialized;
@@ -87,6 +98,9 @@ internal static class OpticFixes
     private static bool _lastFixOpticGate;
     private static bool _lastFastPrepassGate;
     private static bool _suppressedBackupOptic;
+    private static int _lootLayer = -2;
+    private static OpticSight? _suppressingOnDisable;
+    private static bool _loggedRogueOpticBlock;
 
     // D3 shared depth-prepass material state
     private static Material? _depthMaterial;
@@ -193,7 +207,12 @@ internal static class OpticFixes
         {
             _lastFixOpticGate = nowFixOptic;
             // On OFF transition, restore any backup-suppressed OpticSight to vanilla state;
-            // on ON transition, immediately suppress a hidden backup optic if currently aiming one.
+            // on ON transition, immediately suppress a hidden backup optic or release a
+            // hijacked loose-loot/uninitialized optic camera.
+            if (nowFixOptic)
+            {
+                ReleaseRogueActiveOpticSafe();
+            }
             if (nowFixOptic || _suppressedBackupOptic)
             {
                 RefreshLocalPlayerOpticStateSafe();
@@ -220,6 +239,7 @@ internal static class OpticFixes
     public static void OnRaidEnd()
     {
         _suppressedBackupOptic = false;
+        _suppressingOnDisable = null;
         if (_depthMaterial != null)
         {
             SweepTrackedMaterialReferences(_depthMaterial, replacement: null);
@@ -271,6 +291,10 @@ internal static class OpticFixes
         _propOtherRenderersRef = null;
         _propOtherMaterialsRef = null;
         _propCollimatorRendererRef = null;
+        _zoomAdjustableDataRef = null;
+        _lootLayer = -2;
+        _suppressingOnDisable = null;
+        _loggedRogueOpticBlock = false;
         _initialized = false;
         _log = null;
     }
@@ -302,14 +326,36 @@ internal static class OpticFixes
                 new[] { typeof(int) })
                 ?? throw new MissingMethodException(typeof(SSAA).FullName, nameof(SSAA.DisableCollimatorRenderer));
 
+            MethodInfo sightModInit = AccessTools.Method(
+                typeof(SightModVisualControllers),
+                nameof(SightModVisualControllers.Init),
+                Type.EmptyTypes)
+                ?? throw new MissingMethodException(typeof(SightModVisualControllers).FullName, nameof(SightModVisualControllers.Init));
+
+            MethodInfo opticSightOnEnable = AccessTools.Method(
+                typeof(OpticSight),
+                nameof(OpticSight.OnEnable),
+                Type.EmptyTypes)
+                ?? throw new MissingMethodException(typeof(OpticSight).FullName, nameof(OpticSight.OnEnable));
+
+            MethodInfo opticSightOnDisable = AccessTools.Method(
+                typeof(OpticSight),
+                nameof(OpticSight.OnDisable),
+                Type.EmptyTypes)
+                ?? throw new MissingMethodException(typeof(OpticSight).FullName, nameof(OpticSight.OnDisable));
+
             _ssaaObjectIdRef = BindField<SSAA, int>("_objectId");
             _ssaaCollimatorRendererRef = BindField<SSAA, Renderer?>("_collimatorRenderer");
             _ssaaPropRef ??= BindField<SSAA, SSAAPropagator?>("_prop");
+            _zoomAdjustableDataRef = BindField<ScopeZoomHandler, IAdjustableOpticData?>("_adjustableOpticData");
 
             PatchPrefix(harmony, pwaMethod1, nameof(PwaMethod1Prefix));
             PatchPrefix(harmony, cmCollimatorDisabled, nameof(CameraManagerCollimatorDisabledPrefix));
             PatchPrefix(harmony, ssaaDisableCollimator, nameof(SsaaDisableCollimatorRendererPrefix));
-            return 3;
+            PatchPostfix(harmony, sightModInit, nameof(SightModVisualControllersInitPostfix));
+            PatchPrefix(harmony, opticSightOnEnable, nameof(OpticSightOnEnablePrefix));
+            PatchPrefix(harmony, opticSightOnDisable, nameof(OpticSightOnDisablePrefix));
+            return 6;
         }
         catch (Exception ex)
         {
@@ -614,6 +660,180 @@ internal static class OpticFixes
         if (prop != null)
         {
             prop.SetLensCollimator(null);
+        }
+    }
+
+    // =========================================================================
+    // D4: Prevent broken scope prefabs (loose loot / unmounted / AI / uninit
+    //     adjustable optics) from hijacking BaseOpticCamera and spamming NREs
+    // =========================================================================
+
+    private static int GetLootLayer()
+    {
+        if (_lootLayer == -2)
+        {
+            _lootLayer = LayerMask.NameToLayer("Loot");
+        }
+        return _lootLayer;
+    }
+
+    private static bool IsRogueOpticSight(OpticSight opticSight)
+    {
+        GameObject? go = opticSight.gameObject;
+        if (go == null)
+            return false;
+
+        int lootLayer = GetLootLayer();
+        bool isLootLayer = lootLayer >= 0 && go.layer == lootLayer;
+        bool hasWeaponModPoolParent = go.GetComponentInParent<WeaponModPoolObject>() != null;
+        bool hasWeaponPrefabParent = go.GetComponentInParent<WeaponPrefab>() != null;
+
+        Player? ownerPlayer = go.GetComponentInParent<Player>();
+        bool isAiBotOwned = ownerPlayer != null && !ownerPlayer.IsYourPlayer && ownerPlayer.IsAI;
+
+        bool isAdjustableOptic = false;
+        bool hasInitializedZoomHandler = true;
+        if (opticSight.CameraData is ScopeSmoothCameraData smooth)
+        {
+            isAdjustableOptic = true;
+            ScopeZoomHandler? zoomHandler = smooth.ScopeZoomHandler;
+            hasInitializedZoomHandler = zoomHandler != null
+                && _zoomAdjustableDataRef != null
+                && _zoomAdjustableDataRef(zoomHandler) != null;
+        }
+
+        return OpticSightPolicy.ShouldBlockOpticSightEnable(
+            isLootLayer,
+            hasWeaponModPoolParent,
+            hasWeaponPrefabParent,
+            isAiBotOwned,
+            isAdjustableOptic,
+            hasInitializedZoomHandler);
+    }
+
+    private static void DisableOpticSightQuietly(OpticSight opticSight)
+    {
+        if (!opticSight.enabled)
+            return;
+
+        OpticSight? prev = _suppressingOnDisable;
+        _suppressingOnDisable = opticSight;
+        try
+        {
+            opticSight.enabled = false;
+        }
+        finally
+        {
+            _suppressingOnDisable = prev;
+        }
+    }
+
+    /// <summary>
+    /// Mirrors WeaponModPoolObject.ReturnToPool() during initial pool creation:
+    /// vanilla forgets to disable OpticSight components in OnCreatePoolObject, so prefabs
+    /// shipped with OpticSight.enabled == true (such as scope_30mm_march_f_shorty_1_8x24)
+    /// fire OpticSight.OnEnable() the instant a loose-loot or bot clone activates.
+    /// </summary>
+    private static void SightModVisualControllersInitPostfix(SightModVisualControllers __instance)
+    {
+        if (!_active || !RuntimeGate.GateFixOpticScopeRendering || __instance == null)
+            return;
+
+        try
+        {
+            GameObject? go = __instance.gameObject;
+            if (go == null)
+                return;
+
+            OpticSight[]? sights = go.GetComponentsInChildren<OpticSight>(includeInactive: true);
+            if (sights == null || sights.Length == 0)
+                return;
+
+            bool isInactiveInPool = !go.activeInHierarchy;
+            OpticSight? activeSight = null;
+            if (!isInactiveInPool && CameraManager.Exist)
+            {
+                activeSight = CameraManager.Instance?.OpticCameraManager?.CurrentOpticSight;
+            }
+
+            for (int i = 0; i < sights.Length; i++)
+            {
+                OpticSight? sight = sights[i];
+                if (sight == null || !sight.enabled)
+                    continue;
+
+                if (isInactiveInPool)
+                {
+                    // Inactive pool clone: safe to disable unconditionally without firing OnDisable.
+                    sight.enabled = false;
+                }
+                else if (sight != activeSight && IsRogueOpticSight(sight))
+                {
+                    DisableOpticSightQuietly(sight);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixOpticScopeRendering, ex, nameof(SightModVisualControllersInitPostfix));
+        }
+    }
+
+    private static bool OpticSightOnEnablePrefix(OpticSight __instance, bool __runOriginal)
+    {
+        if (!__runOriginal || !_active || !RuntimeGate.GateFixOpticScopeRendering || __instance == null)
+            return true;
+
+        try
+        {
+            if (!IsRogueOpticSight(__instance))
+                return true;
+
+            if (!_loggedRogueOpticBlock)
+            {
+                _loggedRogueOpticBlock = true;
+                string rootName = __instance.transform != null && __instance.transform.root != null
+                    ? __instance.transform.root.name
+                    : __instance.name;
+                _log?.LogInfo($"[OpticFixes] Blocked rogue OpticSight.OnEnable on '{rootName}' (layer={__instance.gameObject.layer}) from hijacking BaseOpticCamera.");
+            }
+
+            DisableOpticSightQuietly(__instance);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixOpticScopeRendering, ex, nameof(OpticSightOnEnablePrefix));
+            return true;
+        }
+    }
+
+    private static bool OpticSightOnDisablePrefix(OpticSight __instance)
+    {
+        // Suppress OpticSight.OnDisable side effects (OpticRetrice.Clear + OpticSightState broadcast)
+        // strictly while DisableOpticSightQuietly is turning off a blocked rogue OpticSight.
+        return _suppressingOnDisable == null || !ReferenceEquals(__instance, _suppressingOnDisable);
+    }
+
+    private static void ReleaseRogueActiveOpticSafe()
+    {
+        try
+        {
+            if (!CameraManager.Exist)
+                return;
+
+            OpticCameraManager? opticMgr = CameraManager.Instance?.OpticCameraManager;
+            OpticSight? current = opticMgr?.CurrentOpticSight;
+            if (opticMgr == null || current == null || !IsRogueOpticSight(current))
+                return;
+
+            opticMgr.OnOpticSightDisabled(current);
+            DisableOpticSightQuietly(current);
+            _log?.LogInfo($"[OpticFixes] Released hijacked BaseOpticCamera from rogue OpticSight '{current.transform?.root?.name ?? current.name}'.");
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[OpticFixes] ReleaseRogueActiveOptic failed: {ex.Message}");
         }
     }
 
@@ -1119,5 +1339,12 @@ internal static class OpticFixes
         MethodInfo prefix = AccessTools.Method(typeof(OpticFixes), prefixName)
             ?? throw new MissingMethodException(typeof(OpticFixes).FullName, prefixName);
         harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+    }
+
+    private static void PatchPostfix(Harmony harmony, MethodBase target, string postfixName)
+    {
+        MethodInfo postfix = AccessTools.Method(typeof(OpticFixes), postfixName)
+            ?? throw new MissingMethodException(typeof(OpticFixes).FullName, postfixName);
+        harmony.Patch(target, postfix: new HarmonyMethod(postfix));
     }
 }
