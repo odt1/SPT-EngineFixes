@@ -1037,7 +1037,7 @@ internal static class Settings
         // Permanent home: dissolve master switch after testing and promote individual settings.
         EnableBotPerfExperimental = BindStandard(config, SectionExperimental,
             "Enable experimental bot and core fixes", true,
-            "Master switch for the experimental 4-wave bot performance and core-engine optimization pass (physics leak guards, zero-allocation cover graph search, per-bot loop/allocation fixes, and bit-exact native animation/physics kernels).\n"
+            "Master switch for the experimental 5-wave bot performance, combat, and core-engine optimization pass (physics leak guards, zero-allocation cover graph search, per-bot loop/allocation fixes, bit-exact native animation/physics/scripting/Mono kernels, and dead-bot/audio/culling combat loop trims).\n"
             + "Impact: CPU + RAM + stability in bot-heavy raids (no bot animation throttling, no IK suppression, and zero AI behavior changes).\n"
             + "Safety: High (all sub-fixes are live-toggleable and obey Disable all fixes). Default: ON.",
             100);
@@ -1061,9 +1061,9 @@ internal static class Settings
         // Wave 1B+1C - Permanent home: Section 4 (Physics and Movement, alongside BTR & tripwire releases)
         FixPhysicsEntityLeaks = BindAdvanced(config, SectionExperimental,
             "Fix grenade, airdrop, prop, and corpse physics leaks", true,
-            "Fixes four vanilla physics-simulation leaks: guarantees exploded grenades still delete themselves if blast damage throws an error, unregisters airdrops as soon as they touch down (and sweeps already-landed crates), unregisters infinite-lifetime clutter props once they sleep, cleans up PKM ammo belts that fall into the void, and clears corpse interpolation once a ragdoll finishes settling.\n"
+            "Fixes five physics-simulation leaks: guarantees exploded grenades still delete themselves if blast damage throws an error, unregisters airdrops as soon as they touch down (and sweeps already-landed crates), unregisters infinite-lifetime clutter props once they sleep, cleans up PKM ammo belts that fall into the void, clears corpse interpolation once a ragdoll finishes settling, and releases settled DoorDash dislodged-door bodies once they sleep.\n"
             + "Impact: CPU (prevents Physics.Simulate from locking ON at 2-3 ms/frame for the rest of the raid).\n"
-            + "Safety: Lossless (falling airdrops, active grenades, moving props, and active ragdoll timers are untouched; active on Solo, FIKA, and Headless). Default: ON.",
+            + "Safety: Lossless (falling airdrops, active grenades, moving props, flying breached doors, and active ragdoll timers are untouched; active on Solo, FIKA, and Headless). Default: ON.",
             90);
 
         // Wave 1D - Permanent home: Section 4 (fold into SkipUnusedHitTriggers once verified)

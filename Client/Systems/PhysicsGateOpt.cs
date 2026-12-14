@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using BepInEx;
+using BepInEx.Bootstrap;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
@@ -27,10 +29,14 @@ namespace EngineFixes.Systems;
 /// </summary>
 internal static class PhysicsGateOpt
 {
+    public const string DoorDashGuid = "com.tarkin.doordash";
+
     private const int PosePruneFrames = 600;
     private const int InitialSlots = 64;
     private const int LeakSweepFrameInterval = 30;
     private const float BeltPartVoidTimeoutSec = 15f;
+    private const float DoorDashMinSettleSec = 1.5f;
+    private const float DoorDashVoidTimeoutSec = 15f;
 
     private struct TrackedSmallBody
     {
@@ -44,6 +50,13 @@ internal static class PhysicsGateOpt
         public BeltDetachablePart Part;
         public int InstanceId;
         public float SpawnTime;
+    }
+
+    private struct TrackedDoorDashBody
+    {
+        public Rigidbody Body;
+        public int InstanceId;
+        public float AddedTime;
     }
 
     // Everything the detector needs about one planted wire. Pooled BaseTripwire instances get a fresh Wire per Init.
@@ -94,6 +107,10 @@ internal static class PhysicsGateOpt
     private static readonly HashSet<int> TrackedSmallPhysicsBodyIds = new();
     private static readonly List<TrackedBeltPart> TrackedBeltParts = new(16);
     private static readonly HashSet<int> TrackedBeltPartIds = new();
+    private static readonly List<TrackedDoorDashBody> TrackedDoorDashBodies = new(8);
+    private static readonly HashSet<int> TrackedDoorDashBodyIds = new();
+    private static FieldInfo? _doorDashRbField;
+    public static long DoorDashBodiesReleased;
     private static Slot[] _slots = new Slot[InitialSlots];
     private static readonly Dictionary<int, Pose> Poses = new(InitialSlots);
     private static readonly List<int> PruneScratch = new(InitialSlots);
@@ -300,6 +317,7 @@ internal static class PhysicsGateOpt
         }
 
         ClearState();
+        _doorDashRbField = null;
         _simulationUpdatePatched = false;
         _initialized = false;
     }
@@ -331,6 +349,8 @@ internal static class PhysicsGateOpt
         TrackedSmallPhysicsBodyIds.Clear();
         TrackedBeltParts.Clear();
         TrackedBeltPartIds.Clear();
+        TrackedDoorDashBodies.Clear();
+        TrackedDoorDashBodyIds.Clear();
     }
 
     private static void PatchPrefix(Harmony harmony, MethodBase? target, string prefixName)
@@ -647,7 +667,9 @@ internal static class PhysicsGateOpt
     private static void SimulationUpdatePrefix()
     {
         bool hasWires = Wires.Count > 0;
-        bool hasLeakTracked = TrackedSmallPhysicsBodies.Count > 0 || TrackedBeltParts.Count > 0;
+        bool hasLeakTracked = TrackedSmallPhysicsBodies.Count > 0
+            || TrackedBeltParts.Count > 0
+            || TrackedDoorDashBodies.Count > 0;
         if (!hasWires && !hasLeakTracked)
             return;
 
@@ -1225,6 +1247,72 @@ internal static class PhysicsGateOpt
             harmony,
             AccessTools.Method(typeof(CorpseRagdoll), nameof(CorpseRagdoll.StopRigidbody), new[] { typeof(Rigidbody) }),
             nameof(CorpseRagdollStopRigidbodyPostfix));
+
+        // 1C-5: Optional compatibility guard for tarkin.doordash PhysicalDoor rigidbody leak.
+        InstallDoorDashLeakPatch(harmony);
+    }
+
+    private static void InstallDoorDashLeakPatch(Harmony harmony)
+    {
+        try
+        {
+            if (!Chainloader.PluginInfos.TryGetValue(DoorDashGuid, out PluginInfo? doorDashInfo)
+                || doorDashInfo?.Instance == null)
+            {
+                return;
+            }
+
+            Type? physicalDoorType = doorDashInfo.Instance.GetType().Assembly.GetType("tarkin.doordash.PhysicalDoor", throwOnError: false);
+            MethodInfo? startMethod = physicalDoorType != null ? AccessTools.Method(physicalDoorType, "Start", Type.EmptyTypes) : null;
+            FieldInfo? rbField = physicalDoorType != null ? AccessTools.Field(physicalDoorType, "rb") : null;
+            if (startMethod == null || rbField == null || rbField.FieldType != typeof(Rigidbody))
+            {
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo("[PhysicsGateOpt] tarkin.doordash detected but PhysicalDoor.Start/rb layout differs; skipping DoorDash leak guard.");
+                return;
+            }
+
+            _doorDashRbField = rbField;
+            PatchPostfix(harmony, startMethod, nameof(DoorDashPhysicalDoorStartPostfix));
+            if (Settings.DetailedPatchLogging.Value)
+                _log?.LogInfo("[PhysicsGateOpt] Installed tarkin.doordash PhysicalDoor sleeping-rigidbody leak guard.");
+        }
+        catch (Exception ex)
+        {
+            _doorDashRbField = null;
+            _log?.LogWarning($"[PhysicsGateOpt] Skipping tarkin.doordash leak guard: {ex.Message}");
+        }
+    }
+
+    private static void DoorDashPhysicalDoorStartPostfix(object __instance)
+    {
+        if (!RuntimeGate.GateFixPhysicsEntityLeaks || __instance == null || _doorDashRbField == null)
+            return;
+
+        try
+        {
+            if (_doorDashRbField.GetValue(__instance) is not Rigidbody rb
+                || rb == null
+                || !rb.gameObject.activeInHierarchy)
+            {
+                return;
+            }
+
+            int id = rb.GetInstanceID();
+            if (TrackedDoorDashBodyIds.Add(id))
+            {
+                TrackedDoorDashBodies.Add(new TrackedDoorDashBody
+                {
+                    Body = rb,
+                    InstanceId = id,
+                    AddedTime = Time.time,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixPhysicsEntityLeaks, ex, nameof(DoorDashPhysicalDoorStartPostfix));
+        }
     }
 
     /// <summary>
@@ -1588,6 +1676,51 @@ internal static class PhysicsGateOpt
 
                     UnityEngine.Object.Destroy(part.gameObject);
                     anyRegistryDirty = true;
+                }
+            }
+        }
+
+        if (TrackedDoorDashBodies.Count > 0)
+        {
+            float now = Time.time;
+            bool canSim = PhysicsExtensions.Simulation.CanRunSimulate;
+            for (int i = TrackedDoorDashBodies.Count - 1; i >= 0; i--)
+            {
+                TrackedDoorDashBody entry = TrackedDoorDashBodies[i];
+                Rigidbody rb = entry.Body;
+                if (rb == null)
+                {
+                    TrackedDoorDashBodies.RemoveAt(i);
+                    TrackedDoorDashBodyIds.Remove(entry.InstanceId);
+                    anyRegistryDirty = true;
+                    continue;
+                }
+
+                float age = now - entry.AddedTime;
+                if (!canSim && age >= DoorDashMinSettleSec)
+                {
+                    TrackedDoorDashBodies.RemoveAt(i);
+                    TrackedDoorDashBodyIds.Remove(entry.InstanceId);
+                    continue;
+                }
+
+                bool active = rb.gameObject.activeInHierarchy;
+                bool settled = !active || (canSim && age >= DoorDashMinSettleSec && (rb.IsSleeping() || age >= DoorDashVoidTimeoutSec));
+                if (settled)
+                {
+                    TrackedDoorDashBodies.RemoveAt(i);
+                    TrackedDoorDashBodyIds.Remove(entry.InstanceId);
+                    int removed = RemoveAllRegistryEntriesNoCheck(rb);
+                    if (removed > 0)
+                    {
+                        DoorDashBodiesReleased++;
+                        anyRegistryDirty = true;
+                        if (Settings.DetailedPatchLogging.Value)
+                        {
+                            _log?.LogInfo(
+                                $"[PhysicsGateOpt] Released settled DoorDash PhysicalDoor rigidbody (age={age:F1}s, active={active}, removed={removed}).");
+                        }
+                    }
                 }
             }
         }

@@ -29,6 +29,7 @@ namespace EngineFixes;
 [BepInDependency(FikaCoreGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(SptCustomGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(OpticFixes.DerpGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(PhysicsGateOpt.DoorDashGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string SmoothieGuid = "com.tominocz.smoothie";

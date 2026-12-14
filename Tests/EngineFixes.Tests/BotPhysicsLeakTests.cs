@@ -373,6 +373,8 @@ public static class BotPhysicsLeakTests
         {
             using var pe = new PeMetaHelper(doorDashDll);
             pe.RequireMethod("tarkin.doordash.PlayerDamager", "OnTriggerEnter", 1);
+            pe.RequireMethod("tarkin.doordash.PhysicalDoor", "Start", 0);
+            pe.RequireField("tarkin.doordash.PhysicalDoor", "rb");
 
 #if HAS_MONOMOD
             using Cecil.ModuleDefinition module = Cecil.ModuleDefinition.ReadModule(
