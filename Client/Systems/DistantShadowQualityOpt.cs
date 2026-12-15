@@ -43,6 +43,7 @@ internal static class DistantShadowQualityOpt
     private static readonly Dictionary<Material, Material> ClonedMaterials = new();
     private static readonly List<Material> DeadMaterials = new();
     private static readonly Dictionary<CommandBuffer, MaskRecording> Recordings = new();
+    private static readonly HashSet<CommandBuffer> CustomMaterialBuffers = new();
     private static readonly List<CommandBuffer> DeadBuffers = new();
     private static int _cleanupCounter;
 
@@ -83,7 +84,10 @@ internal static class DistantShadowQualityOpt
         _idDsTaps = Shader.PropertyToID("_FTFX_DSTaps");
 
         InstallResolutionPatch(harmony, log);
-        InstallSamplingPatch(harmony, log);
+        if (_resolutionPatched)
+            InstallSamplingPatch(harmony, log);
+        else
+            MarkSamplingUnavailable("disabled: resolution patch unavailable");
 
         if (Settings.DetailedPatchLogging.Value)
             log.LogInfo($"[DistantShadowQualityOpt] Initialized (Resolution={_resolutionPatched}, StratifiedPcf={_samplingPatched}).");
@@ -124,7 +128,10 @@ internal static class DistantShadowQualityOpt
             RestoreExternalResolutions();
             ReRecordNativeCommandBuffers();
             Recordings.Clear();
+            CustomMaterialBuffers.Clear();
             DestroyClonedMaterials();
+            Shader.DisableKeyword("HALF_DEPTH");
+            Shader.DisableKeyword("QUARTER_DEPTH");
         }
         finally
         {
@@ -142,7 +149,10 @@ internal static class DistantShadowQualityOpt
             RestoreExternalResolutions();
             ReRecordNativeCommandBuffers();
             Recordings.Clear();
+            CustomMaterialBuffers.Clear();
             DestroyClonedMaterials();
+            Shader.DisableKeyword("HALF_DEPTH");
+            Shader.DisableKeyword("QUARTER_DEPTH");
         }
         finally
         {
@@ -257,14 +267,8 @@ internal static class DistantShadowQualityOpt
         }
     }
 
-    private static void BeforeMaskRecordingPrefix(
-        bool __runOriginal,
-        CommandBuffer cmdBuf,
-        DistantShadow.ResolutionState resState)
+    private static void EmitKeywordDisables(CommandBuffer cmdBuf, DistantShadow.ResolutionState resState)
     {
-        if (!__runOriginal || !_initialized || cmdBuf == null)
-            return;
-
         // Vanilla SetupComputeShadowMaskCommandBuffer only enables QUARTER_DEPTH or HALF_DEPTH without
         // disabling the other, so live Quarter <-> Half <-> Full switches would otherwise leak both keywords.
         if (resState == DistantShadow.ResolutionState.QUARTER)
@@ -280,6 +284,21 @@ internal static class DistantShadowQualityOpt
             cmdBuf.DisableShaderKeyword("QUARTER_DEPTH");
             cmdBuf.DisableShaderKeyword("HALF_DEPTH");
         }
+    }
+
+    private static void BeforeMaskRecordingPrefix(
+        bool __runOriginal,
+        CommandBuffer cmdBuf,
+        DistantShadow.ResolutionState resState)
+    {
+        if (!__runOriginal || cmdBuf == null)
+            return;
+
+        CustomMaterialBuffers.Remove(cmdBuf);
+        if (!_initialized)
+            return;
+
+        EmitKeywordDisables(cmdBuf, resState);
     }
 
     private static void BeforeDistantShadowUpdate(DistantShadow __instance)
@@ -495,6 +514,7 @@ internal static class DistantShadowQualityOpt
                     material.CopyPropertiesFromMaterial(original);
                     cb!.SetGlobalInt(_idDsCount, count);
                     cb.SetGlobalVectorArray(_idDsTaps, _taps[count]);
+                    CustomMaterialBuffers.Add(cb);
                     return material;
                 }
                 catch (Exception ex)
@@ -536,9 +556,15 @@ internal static class DistantShadowQualityOpt
         RenderTexture hiResShadowMask,
         RenderTexture hiResShadowMaskBuf)
     {
-        // Skip recording when RenderPassOpt skipped an unscoped optic command buffer.
-        if (!__runOriginal || !_initialized || !_samplingPatched)
+        // Skip recording when RenderPassOpt skipped an unscoped optic command buffer or no custom material was bound.
+        if (!__runOriginal || !_initialized || !_samplingPatched || cmdBuf == null)
             return;
+
+        if (!CustomMaterialBuffers.Remove(cmdBuf))
+        {
+            Recordings.Remove(cmdBuf);
+            return;
+        }
 
         if (!IsMaskBuffer(__instance, cmdBuf))
             return;
@@ -599,8 +625,12 @@ internal static class DistantShadowQualityOpt
                 || owner.CameraParametersCache == null
                 || (uint)rec.Current >= (uint)owner._depthRTs.Length
                 || (uint)rec.Previous >= (uint)owner._depthRTs.Length
+                || owner._depthRTs[rec.Current] == null
+                || owner._depthRTs[rec.Previous] == null
                 || (uint)rec.Current >= (uint)owner.CameraParametersCache.Count
                 || (uint)rec.Previous >= (uint)owner.CameraParametersCache.Count
+                || owner.CameraParametersCache[rec.Current] == null
+                || owner.CameraParametersCache[rec.Previous] == null
                 || rec.Depth == null
                 || rec.Mask == null
                 || rec.Blur == null
@@ -614,6 +644,7 @@ internal static class DistantShadowQualityOpt
             try
             {
                 cb.Clear();
+                EmitKeywordDisables(cb, rec.Resolution);
                 _setupMaskMethod.Invoke(owner, rec.BuildArgs(cb));
             }
             catch (Exception ex)
@@ -621,6 +652,8 @@ internal static class DistantShadowQualityOpt
                 _log?.LogWarning($"[DistantShadowQualityOpt] Native command-buffer restoration warning: {ex.Message}");
             }
         }
+
+        Recordings.Clear();
     }
 
     private static void PruneDeadEntries()

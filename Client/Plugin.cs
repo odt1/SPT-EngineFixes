@@ -902,9 +902,30 @@ public sealed class Plugin : BaseUnityPlugin
                 "No mods or settings were disabled.");
             RuntimeGate.QueueWarning($"FuckTheseFX {verText} overlaps with EngineFixes - please upgrade FuckTheseFX to {MinCompatibleFtfxVersion}+.");
         }
-        else if (Settings.DetailedPatchLogging.Value)
+        else
         {
-            Logger.LogInfo($"[Plugin] Detected compatible FuckTheseFX {ftfxVer}; FTFX auto-yields folded vanilla optimizations to EngineFixes.");
+            bool yielded = true;
+            try
+            {
+                PropertyInfo? ownsProp = ftfxInfo.Instance?.GetType().GetProperty(
+                    "EngineFixesOwnsVanillaOptimizations",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (ownsProp != null && ownsProp.PropertyType == typeof(bool))
+                    yielded = Equals(ownsProp.GetValue(null, null), true);
+            }
+            catch { }
+
+            if (!yielded)
+            {
+                Logger.LogWarning(
+                    $"Detected FuckTheseFX {ftfxVer}, but it did not yield its folded vanilla optimizations to EngineFixes " +
+                    "(possible plugin load-order issue). No mods or settings were disabled.");
+                RuntimeGate.QueueWarning($"FuckTheseFX {ftfxVer} did not yield overlapping vanilla fixes to EngineFixes (check load order).");
+            }
+            else if (Settings.DetailedPatchLogging.Value)
+            {
+                Logger.LogInfo($"[Plugin] Detected compatible FuckTheseFX {ftfxVer}; FTFX auto-yields folded vanilla optimizations to EngineFixes.");
+            }
         }
     }
 

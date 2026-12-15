@@ -562,14 +562,17 @@ internal static class StreetsGlassCullingOpt
             var parts = new Dictionary<Transform, List<GlassCullingFamily>>();
             foreach (Renderer glass in pair.Value)
             {
-                if (assigned.Contains(glass))
+                if (!pair.Key)
+                    break;
+                if (!glass || assigned.Contains(glass))
                     continue;
 
                 GlassCullingFamily? match = GlassCullingResolver.SelectAdditional(
                     pair.Key, glass, familyMembers, assembly, owners, registered, controlledObjects, out string reason);
                 if (match == null)
                 {
-                    if (pair.Key.enabled
+                    if (pair.Key
+                        && pair.Key.enabled
                         && glass
                         && glass.transform.IsChildOf(pair.Key.transform)
                         && Array.IndexOf(familyMembers, glass) >= 0
@@ -593,8 +596,13 @@ internal static class StreetsGlassCullingOpt
                 yield return true;
             }
 
+            if (!pair.Key)
+                continue;
+
             foreach (List<GlassCullingFamily> part in parts.Values)
             {
+                if (!pair.Key)
+                    break;
                 GlassCullingFamily first = part[0];
                 var glassArr = new Renderer[part.Count];
                 for (int i = 0; i < part.Count; i++)
@@ -640,9 +648,13 @@ internal static class StreetsGlassCullingOpt
 
             foreach (KeyValuePair<LODGroup, Dictionary<GlassCullingParentScope, List<Renderer>>> lod in parentFamilies)
             {
+                if (!lod.Key)
+                    continue;
                 foreach (KeyValuePair<GlassCullingParentScope, List<Renderer>> pair in lod.Value)
                 {
                     GlassCullingParentScope parent = pair.Key;
+                    if (!lod.Key || !parent.Root)
+                        continue;
                     var family = new GlassCullingFamily(
                         lod.Key,
                         Array.Empty<Renderer>(),
@@ -820,7 +832,7 @@ internal static class StreetsGlassCullingOpt
 
         internal static bool IsGlass(Renderer? renderer)
         {
-            if (renderer is not MeshRenderer || renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
+            if (!renderer || renderer is not MeshRenderer || renderer!.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
                 return false;
 
             Material[] materials = renderer.sharedMaterials;
@@ -1244,6 +1256,9 @@ internal static class StreetsGlassCullingOpt
 
         internal void Add(Renderer renderer, HashSet<PerfectCullingBakeGroup>? owners)
         {
+            if (!renderer)
+                return;
+
             if (owners == null || owners.Count == 0)
             {
                 Guards.Add(renderer);
@@ -1447,7 +1462,7 @@ internal static class StreetsGlassCullingOpt
                         {
                             if (GlassCullingFamily.HasOpaqueMaterial(renderer))
                             {
-                                for (Transform? parent = node; parent; parent = parent!.parent)
+                                for (Transform? parent = node; parent && renderer; parent = parent!.parent)
                                 {
                                     if (scopes.TryGetValue(parent!, out GlassCullingParentScope? scope))
                                     {
