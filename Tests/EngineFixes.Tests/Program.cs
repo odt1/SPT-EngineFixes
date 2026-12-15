@@ -29,8 +29,33 @@ internal static class Program
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern ulong EngineFixesCalibrateTscPerUs();
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePatchOp
+    {
+        public IntPtr Target;
+        public IntPtr Bytes;
+        public UIntPtr Length;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryBasicInformation
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public uint PartitionIdAndPad;
+        public UIntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+        public uint AlignmentPad;
+    }
+
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe int EngineFixesPatchBytesSafe(void* target, byte* bytes, UIntPtr len);
+
+    [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe int EngineFixesPatchBytesBatchSafe(NativePatchOp* ops, UIntPtr opCount);
 
     [DllImport(NativeDll, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe void EngineFixesClassifyLodCells(
@@ -86,6 +111,12 @@ internal static class Program
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualProtect(IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern UIntPtr VirtualQuery(IntPtr lpAddress, out MemoryBasicInformation lpBuffer, UIntPtr dwLength);
 
     private static int _passed;
     private static int _failed;
@@ -144,6 +175,7 @@ internal static class Program
         Run("Native DXGI 1.4 QueryVramInfo adapter query", TestNativeDxgiVramQuery);
         Run("Native PatchBytesSafe multi-threaded stress (250 cycles)", TestNativePatchBytesSafeStress);
         Run("Native PatchBytesSafe concurrent patchers + thread churn", TestNativePatchBytesSafeConcurrentAndChurn);
+        Run("Native PatchBytesBatchSafe cross-page, RX restore, fail-closed & VM-churn stress", TestNativePatchBytesBatchSafe);
         Run("Native ClassifyLodCells & ClassifyOpticCells exact float32 parity", TestNativeLodCullParity);
         Run("Native CombineMipBatches AVX2 & SSE2 exact IEEE-754 parity", TestNativeMipCombineParity);
         Run("Native MonoTypeHash soundness, collision stress & live mono-2.0-bdwgc.dll prologues", TestNativeMonoTypeHashAndPrologues);
@@ -1905,6 +1937,284 @@ internal static class Program
         finally
         {
             VirtualFree(page, UIntPtr.Zero, 0x8000);
+        }
+    }
+
+    private static uint QueryPageProtect(IntPtr address)
+    {
+        UIntPtr res = VirtualQuery(address, out MemoryBasicInformation mbi, (UIntPtr)Marshal.SizeOf<MemoryBasicInformation>());
+        Assert(res != UIntPtr.Zero, $"VirtualQuery failed at 0x{address.ToInt64():X}");
+        return mbi.Protect;
+    }
+
+    private static unsafe void TestNativePatchBytesBatchSafe()
+    {
+        // Two contiguous 4 KB pages so we exercise:
+        //   - multiple ops on the same page (unique-page VirtualProtect deduplication)
+        //   - a single 6-byte op straddling the 4096-byte page boundary
+        //   - exact restoration of PAGE_EXECUTE_READ (0x20) after patching
+        //   - rollback of unprotected pages when another op in the batch targets an invalid address
+        //   - fail-closed rejection of null/zero/overlapping batches
+        //   - concurrent readers + VM-churn thread (VirtualAlloc/VirtualProtect/VirtualFree)
+        const uint PageExecuteRead = 0x20;
+        IntPtr pages = VirtualAlloc(IntPtr.Zero, (UIntPtr)8192, 0x3000, 0x40);
+        Assert(pages != IntPtr.Zero, "VirtualAlloc(8192) failed");
+        try
+        {
+            IntPtr page0 = pages;
+            IntPtr page1 = IntPtr.Add(pages, 4096);
+            IntPtr site0 = page0;                  // page 0
+            IntPtr site1 = IntPtr.Add(page0, 64);  // page 0 (shared page with site0)
+            IntPtr site2 = IntPtr.Add(page0, 4093); // straddles page 0 -> page 1 (3B + 3B)
+            IntPtr site3 = IntPtr.Add(page1, 64);  // page 1
+
+            byte[] a0 = { 0xB8, 0x10, 0x00, 0x00, 0x00, 0xC3 };
+            byte[] b0 = { 0xB8, 0x11, 0x00, 0x00, 0x00, 0xC3 };
+            byte[] a1 = { 0xB8, 0x20, 0x00, 0x00, 0x00, 0xC3 };
+            byte[] b1 = { 0xB8, 0x21, 0x00, 0x00, 0x00, 0xC3 };
+            byte[] a2 = { 0xB8, 0x30, 0x00, 0x00, 0x00, 0xC3 };
+            byte[] b2 = { 0xB8, 0x31, 0x00, 0x00, 0x00, 0xC3 };
+            byte[] a3 = { 0xB8, 0x40, 0x00, 0x00, 0x00, 0xC3 };
+            byte[] b3 = { 0xB8, 0x41, 0x00, 0x00, 0x00, 0xC3 };
+
+            Marshal.Copy(a0, 0, site0, a0.Length);
+            Marshal.Copy(a1, 0, site1, a1.Length);
+            Marshal.Copy(a2, 0, site2, a2.Length);
+            Marshal.Copy(a3, 0, site3, a3.Length);
+
+            // Switch both pages to strict RX (0x20) to verify pre-suspend RWX and post-resume RX restore.
+            Assert(VirtualProtect(pages, (UIntPtr)8192, PageExecuteRead, out _), "VirtualProtect(RX) failed");
+            Assert(QueryPageProtect(page0) == PageExecuteRead && QueryPageProtect(page1) == PageExecuteRead,
+                "expected initial PAGE_EXECUTE_READ on both pages");
+
+            var fn0 = Marshal.GetDelegateForFunctionPointer<ReturnIntDelegate>(site0);
+            var fn1 = Marshal.GetDelegateForFunctionPointer<ReturnIntDelegate>(site1);
+            var fn2 = Marshal.GetDelegateForFunctionPointer<ReturnIntDelegate>(site2);
+            var fn3 = Marshal.GetDelegateForFunctionPointer<ReturnIntDelegate>(site3);
+            Assert(fn0() == 0x10 && fn1() == 0x20 && fn2() == 0x30 && fn3() == 0x40, "initial batch site values");
+
+            // 1. Fail-closed input validation (null, zero, per-op invalid fields, wraparound, overlapping, invalid page rollback)
+            Assert(EngineFixesPatchBytesBatchSafe(null, UIntPtr.Zero) == 0, "null/zero batch must fail");
+            fixed (byte* pB0 = b0)
+            fixed (byte* pB1 = b1)
+            {
+                NativePatchOp* badOp = stackalloc NativePatchOp[1];
+                badOp[0] = new NativePatchOp { Target = IntPtr.Zero, Bytes = (IntPtr)pB0, Length = (UIntPtr)6 };
+                Assert(EngineFixesPatchBytesBatchSafe(badOp, (UIntPtr)1) == 0, "null Target must fail closed");
+                badOp[0] = new NativePatchOp { Target = site0, Bytes = IntPtr.Zero, Length = (UIntPtr)6 };
+                Assert(EngineFixesPatchBytesBatchSafe(badOp, (UIntPtr)1) == 0, "null Bytes must fail closed");
+                badOp[0] = new NativePatchOp { Target = site0, Bytes = (IntPtr)pB0, Length = UIntPtr.Zero };
+                Assert(EngineFixesPatchBytesBatchSafe(badOp, (UIntPtr)1) == 0, "zero Length must fail closed");
+                badOp[0] = new NativePatchOp { Target = new IntPtr(unchecked((long)ulong.MaxValue - 2)), Bytes = (IntPtr)pB0, Length = (UIntPtr)6 };
+                Assert(EngineFixesPatchBytesBatchSafe(badOp, (UIntPtr)1) == 0, "target+len wraparound must fail closed");
+
+                NativePatchOp* overlap = stackalloc NativePatchOp[2];
+                overlap[0] = new NativePatchOp { Target = site0, Bytes = (IntPtr)pB0, Length = (UIntPtr)b0.Length };
+                overlap[1] = new NativePatchOp { Target = IntPtr.Add(site0, 3), Bytes = (IntPtr)pB1, Length = (UIntPtr)b1.Length };
+                Assert(EngineFixesPatchBytesBatchSafe(overlap, (UIntPtr)2) == 0, "overlapping ops must fail closed");
+                Assert(fn0() == 0x10, "overlapping failure must write 0 bytes");
+                Assert(QueryPageProtect(page0) == PageExecuteRead, "overlapping failure must preserve RX");
+
+                NativePatchOp* badPage = stackalloc NativePatchOp[2];
+                badPage[0] = new NativePatchOp { Target = site0, Bytes = (IntPtr)pB0, Length = (UIntPtr)b0.Length };
+                badPage[1] = new NativePatchOp { Target = new IntPtr(0x1000), Bytes = (IntPtr)pB1, Length = (UIntPtr)b1.Length };
+                Assert(EngineFixesPatchBytesBatchSafe(badPage, (UIntPtr)2) == 0, "unmapped target op must fail closed");
+                Assert(fn0() == 0x10, "unmapped target failure must write 0 bytes to valid op");
+                Assert(QueryPageProtect(page0) == PageExecuteRead, "unmapped target failure must roll back page0 protection to RX");
+            }
+
+            // 2. Multi-threaded stress: 4 readers across all 4 sites + 1 VM/heap churn worker
+            int stop = 0;
+            int torn = 0;
+            long calls = 0;
+            long vmOps = 0;
+            using var ready = new CountdownEvent(5);
+            var workers = new Thread[5];
+
+            for (int w = 0; w < 4; w++)
+            {
+                workers[w] = new Thread(() =>
+                {
+                    ready.Signal();
+                    long local = 0;
+                    while (Volatile.Read(ref stop) == 0)
+                    {
+                        int v0 = fn0();
+                        int v1 = fn1();
+                        int v2 = fn2();
+                        int v3 = fn3();
+                        if ((v0 != 0x10 && v0 != 0x11)
+                            || (v1 != 0x20 && v1 != 0x21)
+                            || (v2 != 0x30 && v2 != 0x31)
+                            || (v3 != 0x40 && v3 != 0x41))
+                        {
+                            Interlocked.Increment(ref torn);
+                        }
+                        local += 4;
+                    }
+                    Interlocked.Add(ref calls, local);
+                });
+                workers[w].Start();
+            }
+
+            workers[4] = new Thread(() =>
+            {
+                ready.Signal();
+                long local = 0;
+                while (Volatile.Read(ref stop) == 0)
+                {
+                    IntPtr tmp = VirtualAlloc(IntPtr.Zero, (UIntPtr)4096, 0x3000, 0x04);
+                    if (tmp != IntPtr.Zero)
+                    {
+                        VirtualProtect(tmp, (UIntPtr)4096, PageExecuteRead, out _);
+                        VirtualFree(tmp, UIntPtr.Zero, 0x8000);
+                    }
+                    IntPtr hmem = Marshal.AllocHGlobal(128);
+                    Marshal.FreeHGlobal(hmem);
+                    local++;
+                }
+                Interlocked.Add(ref vmOps, local);
+            });
+            workers[4].Start();
+
+            Assert(ready.Wait(TimeSpan.FromSeconds(5)), "batch stress workers failed to start");
+
+            fixed (byte* pA0 = a0)
+            fixed (byte* pB0 = b0)
+            fixed (byte* pA1 = a1)
+            fixed (byte* pB1 = b1)
+            fixed (byte* pA2 = a2)
+            fixed (byte* pB2 = b2)
+            fixed (byte* pA3 = a3)
+            fixed (byte* pB3 = b3)
+            {
+                NativePatchOp* batchOps = stackalloc NativePatchOp[4];
+                for (int i = 0; i < 200; i++)
+                {
+                    bool toB = (i & 1) == 0;
+                    batchOps[0] = new NativePatchOp { Target = site0, Bytes = (IntPtr)(toB ? pB0 : pA0), Length = (UIntPtr)6 };
+                    batchOps[1] = new NativePatchOp { Target = site1, Bytes = (IntPtr)(toB ? pB1 : pA1), Length = (UIntPtr)6 };
+                    batchOps[2] = new NativePatchOp { Target = site2, Bytes = (IntPtr)(toB ? pB2 : pA2), Length = (UIntPtr)6 };
+                    batchOps[3] = new NativePatchOp { Target = site3, Bytes = (IntPtr)(toB ? pB3 : pA3), Length = (UIntPtr)6 };
+
+                    int ok = EngineFixesPatchBytesBatchSafe(batchOps, (UIntPtr)4);
+                    Assert(ok != 0, $"PatchBytesBatchSafe failed on cycle {i}");
+                }
+            }
+
+            Volatile.Write(ref stop, 1);
+            foreach (var t in workers)
+                Assert(t.Join(TimeSpan.FromSeconds(10)), "batch stress worker failed to exit");
+
+            Assert(fn0() == 0x10 && fn1() == 0x20 && fn2() == 0x30 && fn3() == 0x40, "final restored batch values");
+            Assert(QueryPageProtect(page0) == PageExecuteRead && QueryPageProtect(page1) == PageExecuteRead,
+                $"expected PAGE_EXECUTE_READ restored on both pages, got 0x{QueryPageProtect(page0):X} / 0x{QueryPageProtect(page1):X}");
+            Console.WriteLine($"       200 4-site cross-page batches across {calls:N0} calls + {vmOps:N0} VM/heap ops -> torn={torn}, RX restored");
+            Assert(calls > 0 && vmOps > 0, "expected reader and VM-churn activity");
+            Assert(torn == 0, $"detected {torn} torn reads in batch stress");
+
+            // 3. Concurrent dual-batcher threads on shared RX pages (verifies g_patch_lock protects oldProtect save/restore)
+            int dualFail = 0;
+            using var dualReady = new CountdownEvent(2);
+            var batcherA = new Thread(() =>
+            {
+                dualReady.Signal();
+                fixed (byte* pA0 = a0)
+                fixed (byte* pB0 = b0)
+                fixed (byte* pA2 = a2)
+                fixed (byte* pB2 = b2)
+                {
+                    NativePatchOp* opsA = stackalloc NativePatchOp[2];
+                    for (int i = 0; i < 60; i++)
+                    {
+                        bool toB = (i & 1) == 0;
+                        opsA[0] = new NativePatchOp { Target = site0, Bytes = (IntPtr)(toB ? pB0 : pA0), Length = (UIntPtr)6 };
+                        opsA[1] = new NativePatchOp { Target = site2, Bytes = (IntPtr)(toB ? pB2 : pA2), Length = (UIntPtr)6 };
+                        if (EngineFixesPatchBytesBatchSafe(opsA, (UIntPtr)2) == 0)
+                            Interlocked.Increment(ref dualFail);
+                    }
+                }
+            });
+            var batcherB = new Thread(() =>
+            {
+                dualReady.Signal();
+                fixed (byte* pA1 = a1)
+                fixed (byte* pB1 = b1)
+                fixed (byte* pA3 = a3)
+                fixed (byte* pB3 = b3)
+                {
+                    NativePatchOp* opsB = stackalloc NativePatchOp[2];
+                    for (int i = 0; i < 60; i++)
+                    {
+                        bool toB = (i & 1) == 0;
+                        opsB[0] = new NativePatchOp { Target = site1, Bytes = (IntPtr)(toB ? pB1 : pA1), Length = (UIntPtr)6 };
+                        opsB[1] = new NativePatchOp { Target = site3, Bytes = (IntPtr)(toB ? pB3 : pA3), Length = (UIntPtr)6 };
+                        if (EngineFixesPatchBytesBatchSafe(opsB, (UIntPtr)2) == 0)
+                            Interlocked.Increment(ref dualFail);
+                    }
+                }
+            });
+            batcherA.Start();
+            batcherB.Start();
+            Assert(dualReady.Wait(TimeSpan.FromSeconds(5)), "dual batchers failed to start");
+            Assert(batcherA.Join(TimeSpan.FromSeconds(15)) && batcherB.Join(TimeSpan.FromSeconds(15)), "dual batchers timed out");
+            Assert(dualFail == 0, $"dual RX batchers failed {dualFail} times");
+            Assert(QueryPageProtect(page0) == PageExecuteRead && QueryPageProtect(page1) == PageExecuteRead,
+                "dual RX batchers corrupted restored page protection");
+
+            // 4. >128 unique pages (140 pages) exercising HeapAlloc/HeapReAlloc/HeapFree page-table growth
+            //    and mixed initial protections (even pages RX, odd pages RWX) restored identically.
+            const int ManyPages = 140;
+            const uint PageExecuteReadWrite = 0x40;
+            IntPtr bigBlock = VirtualAlloc(IntPtr.Zero, (UIntPtr)(ManyPages * 4096), 0x3000, PageExecuteReadWrite);
+            Assert(bigBlock != IntPtr.Zero, "VirtualAlloc(140 pages) failed");
+            try
+            {
+                for (int p = 0; p < ManyPages; p++)
+                {
+                    IntPtr pg = IntPtr.Add(bigBlock, p * 4096);
+                    Marshal.WriteByte(pg, 0, 0x90);
+                    Marshal.WriteByte(pg, 1, 0xC3);
+                    if ((p & 1) == 0)
+                        Assert(VirtualProtect(pg, (UIntPtr)4096, PageExecuteRead, out _), $"VirtualProtect(RX) failed on page {p}");
+                }
+
+                byte[] patchTwo = { 0xCC, 0xC3 };
+                fixed (byte* pTwo = patchTwo)
+                {
+                    var opsMany = new NativePatchOp[ManyPages];
+                    for (int p = 0; p < ManyPages; p++)
+                    {
+                        opsMany[p] = new NativePatchOp
+                        {
+                            Target = IntPtr.Add(bigBlock, p * 4096),
+                            Bytes = (IntPtr)pTwo,
+                            Length = (UIntPtr)2,
+                        };
+                    }
+                    fixed (NativePatchOp* pMany = opsMany)
+                    {
+                        Assert(EngineFixesPatchBytesBatchSafe(pMany, (UIntPtr)ManyPages) != 0, "140-page batch failed");
+                    }
+                }
+
+                for (int p = 0; p < ManyPages; p++)
+                {
+                    IntPtr pg = IntPtr.Add(bigBlock, p * 4096);
+                    Assert(Marshal.ReadByte(pg, 0) == 0xCC && Marshal.ReadByte(pg, 1) == 0xC3, $"140-page byte mismatch at page {p}");
+                    uint expectedProt = (p & 1) == 0 ? PageExecuteRead : PageExecuteReadWrite;
+                    uint actualProt = QueryPageProtect(pg);
+                    Assert(actualProt == expectedProt, $"140-page protection mismatch on page {p}: expected 0x{expectedProt:X}, got 0x{actualProt:X}");
+                }
+            }
+            finally
+            {
+                VirtualFree(bigBlock, UIntPtr.Zero, 0x8000);
+            }
+        }
+        finally
+        {
+            VirtualFree(pages, UIntPtr.Zero, 0x8000);
         }
     }
 

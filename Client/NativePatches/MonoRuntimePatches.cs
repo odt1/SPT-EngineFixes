@@ -879,13 +879,21 @@ internal static unsafe class MonoRuntimePatches
             CoopGcSlots[i].Shutdown(log);
         for (int i = 0; i < WriteBarrierSlots.Length; i++)
             WriteBarrierSlots[i].Shutdown(log);
-        MarkPreloaderGcDirtyReverted();
         _ready = false;
         _typeHashReady = false;
         _typeHashLoggedState = -1;
         _writeBarriersLoggedCount = -1;
         _coopGcLoggedCount = -1;
         _concHtLoggedCount = -1;
+    }
+
+    /// <summary>
+    /// Called after the shutdown NativePatchEngine batch commits so preloader GC_dirty_inner
+    /// state is only marked reverted once the byte restore has actually landed in memory.
+    /// </summary>
+    internal static void FinalizePostBatchShutdown()
+    {
+        MarkPreloaderGcDirtyReverted();
     }
 
     private static bool IsPreloaderGcDirtyApplied()

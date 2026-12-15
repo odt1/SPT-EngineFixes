@@ -292,6 +292,32 @@ internal static class UnityLodLoopV2Patch
         }
     }
 
+    /// <summary>
+    /// Enforces the pairing invariant between Unity.LodLoopV3 and Unity.LodRemoveSync after a
+    /// batched native commit (in case a per-site fallback partially succeeded/failed).
+    /// </summary>
+    internal static void ReconcilePostBatch(ManualLogSource log)
+    {
+        bool loopOn = _patch != null && _patch.Applied;
+        bool removeOn = _removePatch != null && _removePatch.Applied;
+
+        if (loopOn && !removeOn)
+        {
+            log.LogWarning("[UnityLodLoopV2Patch] Unity.LodRemoveSync failed to commit; disabling Unity.LodLoopV3 to preserve bitset consistency.");
+            _patch!.SetEnabled(false, log);
+            _loggedOn = false;
+        }
+        else if (removeOn && !loopOn)
+        {
+            _removePatch!.SetEnabled(false, log);
+            _loggedOn = false;
+        }
+        else if (_loggedOn && !Applied)
+        {
+            _loggedOn = false;
+        }
+    }
+
     internal static void Shutdown(ManualLogSource log)
     {
         if (_patch != null && _patch.Applied)

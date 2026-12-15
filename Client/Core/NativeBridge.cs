@@ -34,8 +34,19 @@ internal static class NativeBridge
     private static MonoGcToggleDelegate? _monoGcDisable;
     private static MonoGcToggleDelegate? _monoGcEnable;
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePatchOp
+    {
+        public IntPtr Target;
+        public IntPtr Bytes;
+        public UIntPtr Length;
+    }
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe int EngineFixesPatchBytesSafe(void* target, byte* bytes, UIntPtr len);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe int EngineFixesPatchBytesBatchSafe(NativePatchOp* ops, UIntPtr opCount);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern uint EngineFixesCpuFeatures();
@@ -141,6 +152,7 @@ internal static class NativeBridge
     private delegate void FtjVoidDelegate();
 
     private static volatile bool _vramQueryUnsupported;
+    private static volatile bool _batchPatchUnsupported;
     private static uint _cachedGpuVendorId;
     private static uint _cachedGpuDeviceId;
     private static bool _gpuIdsResolved;
@@ -387,6 +399,76 @@ internal static class NativeBridge
         {
             if (gcPaused)
                 gcEnable!();
+        }
+    }
+
+    public static unsafe bool PatchBytesBatchSafe(System.Collections.Generic.IReadOnlyList<(IntPtr Target, byte[] Bytes)> ops)
+    {
+        if (!Available || _batchPatchUnsupported || ops == null || ops.Count == 0)
+            return false;
+
+        if (!RuntimeGate.IsMainThread)
+        {
+            _log?.LogError($"[NativeBridge] PatchBytesBatchSafe refused off main thread (count={ops.Count}).");
+            return false;
+        }
+
+        int count = ops.Count;
+        for (int i = 0; i < count; i++)
+        {
+            if (ops[i].Target == IntPtr.Zero || ops[i].Bytes == null || ops[i].Bytes.Length == 0)
+                return false;
+        }
+
+        GCHandle[] pins = new GCHandle[count];
+        NativePatchOp[] nativeOps = new NativePatchOp[count];
+        int pinnedCount = 0;
+        bool gcPaused = false;
+        MonoGcToggleDelegate? gcDisable = _monoGcDisable;
+        MonoGcToggleDelegate? gcEnable = _monoGcEnable;
+
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                byte[] buf = ops[i].Bytes;
+                GCHandle handle = GCHandle.Alloc(buf, GCHandleType.Pinned);
+                pins[pinnedCount++] = handle;
+                nativeOps[i] = new NativePatchOp
+                {
+                    Target = ops[i].Target,
+                    Bytes = handle.AddrOfPinnedObject(),
+                    Length = (UIntPtr)buf.Length,
+                };
+            }
+
+            if (gcDisable != null && gcEnable != null)
+            {
+                gcDisable();
+                gcPaused = true;
+            }
+
+            fixed (NativePatchOp* pOps = nativeOps)
+            {
+                return EngineFixesPatchBytesBatchSafe(pOps, (UIntPtr)count) != 0;
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _batchPatchUnsupported = true;
+            _log?.LogWarning($"[NativeBridge] EngineFixesPatchBytesBatchSafe export missing in {DllName}; falling back to per-site patching.");
+            return false;
+        }
+        finally
+        {
+            if (gcPaused)
+                gcEnable!();
+
+            for (int i = 0; i < pinnedCount; i++)
+            {
+                if (pins[i].IsAllocated)
+                    pins[i].Free();
+            }
         }
     }
 

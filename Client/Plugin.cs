@@ -158,7 +158,7 @@ public sealed class Plugin : BaseUnityPlugin
             // Lifecycle hooks for raid/hideout transitions
             PatchLifecycle(_harmony);
 
-            // Native runtime patches (all stop-the-world via EngineFixesPatchBytesSafe).
+            // Native runtime patches (all stop-the-world via EngineFixesPatchBytesBatchSafe / EngineFixesPatchBytesSafe).
             // Pure-GPU native patches (LOD loop, shaders, lights, mip streaming) stay dormant on Headless;
             // Mono, core non-GPU loops (Nav/SMB/NotifyInvisible), UI RectTransform, and JobWait remain active.
             MonoRuntimePatches.Init(Logger);
@@ -321,22 +321,27 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(() => _harmony?.UnpatchSelf());
         _harmony = null;
 
-        if (!RuntimeGate.IsHeadless)
-            SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
-        SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
-        SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
-        SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
-        SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
-        if (!RuntimeGate.IsHeadless)
+        using (NativePatchEngine.BatchScope nativeBatch = NativePatchEngine.BeginBatch(Logger))
         {
-            SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
-            SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
-            SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
-            SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
+            if (!RuntimeGate.IsHeadless)
+                SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+            SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
+            SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
+            SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
+            SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
+            if (!RuntimeGate.IsHeadless)
+            {
+                SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
+                SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
+                SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
+                SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
+            }
+            SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
+            SafeCleanup(() => MonoFastOpsPatches.Shutdown(Logger));
+            SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger));
+            nativeBatch.Commit();
         }
-        SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
-        SafeCleanup(() => MonoFastOpsPatches.Shutdown(Logger));
-        SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger));
+        SafeCleanup(MonoRuntimePatches.FinalizePostBatchShutdown);
 
         SafeCleanup(NativePatchEngine.ClearCaveRegistry);
         SafeCleanup(LodGroupNative.Reset);
@@ -713,23 +718,29 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.FlushPendingAnnotations();
         RuntimeGate.SyncVolatileGates();
 
-        MonoRuntimePatches.Apply(Logger);
-        MonoFastOpsPatches.Apply(Logger);
-        TypeByNameCacheOpt.Apply(Logger);
-        UnityLoopPatches.Apply(Logger);
-        if (!RuntimeGate.IsHeadless)
+        using (NativePatchEngine.BatchScope nativeBatch = NativePatchEngine.BeginBatch(Logger))
         {
-            UnityCullReorderPatches.Apply(Logger);
-            UnityLodLoopV2Patch.Apply(Logger);
-            UnityShaderPatches.Apply(Logger);
-            UnityLightPatches.Apply(Logger);
+            MonoRuntimePatches.Apply(Logger);
+            MonoFastOpsPatches.Apply(Logger);
+            TypeByNameCacheOpt.Apply(Logger);
+            UnityLoopPatches.Apply(Logger);
+            if (!RuntimeGate.IsHeadless)
+            {
+                UnityCullReorderPatches.Apply(Logger);
+                UnityLodLoopV2Patch.Apply(Logger);
+                UnityShaderPatches.Apply(Logger);
+                UnityLightPatches.Apply(Logger);
+            }
+            UnityUiPatches.Apply(Logger);
+            UnityJobWaitPatch.Apply(Logger);
+            UnityBotKernelPatches.Apply(Logger);
+            UnityIcallPatches.Apply(Logger);
+            if (!RuntimeGate.IsHeadless)
+                UnityMipStreamingPatch.Apply(Logger);
+            nativeBatch.Commit();
         }
-        UnityUiPatches.Apply(Logger);
-        UnityJobWaitPatch.Apply(Logger);
-        UnityBotKernelPatches.Apply(Logger);
-        UnityIcallPatches.Apply(Logger);
         if (!RuntimeGate.IsHeadless)
-            UnityMipStreamingPatch.Apply(Logger);
+            UnityLodLoopV2Patch.ReconcilePostBatch(Logger);
 
         if (!RuntimeGate.IsHeadless)
         {
@@ -1039,24 +1050,29 @@ public sealed class Plugin : BaseUnityPlugin
             }
             _harmony = null;
 
-            // 3. Restore every native patch stop-the-world; keep cave pages mapped until OS exit
-            //    so active worker threads returning from callees never UAF on VirtualFree.
-            if (!RuntimeGate.IsHeadless)
-                SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
-            SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
-            SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
-            SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
-            SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
-            if (!RuntimeGate.IsHeadless)
+            // 3. Restore every native patch stop-the-world in a single batch pass; keep cave pages
+            //    mapped until OS exit so active worker threads returning from callees never UAF on VirtualFree.
+            using (NativePatchEngine.BatchScope nativeBatch = NativePatchEngine.BeginBatch(Logger))
             {
-                SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
-                SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
-                SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
-                SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
+                if (!RuntimeGate.IsHeadless)
+                    SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+                SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
+                SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
+                SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
+                SafeCleanup(() => UnityUiPatches.Shutdown(Logger));
+                if (!RuntimeGate.IsHeadless)
+                {
+                    SafeCleanup(() => UnityLightPatches.Shutdown(Logger));
+                    SafeCleanup(() => UnityShaderPatches.Shutdown(Logger));
+                    SafeCleanup(() => UnityLodLoopV2Patch.Shutdown(Logger));
+                    SafeCleanup(() => UnityCullReorderPatches.Shutdown(Logger));
+                }
+                SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
+                SafeCleanup(() => MonoFastOpsPatches.Shutdown(Logger));
+                SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger, _applicationQuitting));
+                nativeBatch.Commit();
             }
-            SafeCleanup(() => UnityLoopPatches.Shutdown(Logger));
-            SafeCleanup(() => MonoFastOpsPatches.Shutdown(Logger));
-            SafeCleanup(() => MonoRuntimePatches.Shutdown(Logger, _applicationQuitting));
+            SafeCleanup(MonoRuntimePatches.FinalizePostBatchShutdown);
 
             SafeCleanup(NativePatchEngine.ClearCaveRegistry);
             SafeCleanup(LodGroupNative.Reset);

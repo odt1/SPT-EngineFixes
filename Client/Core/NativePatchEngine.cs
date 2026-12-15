@@ -8,7 +8,7 @@ namespace EngineFixes.Core;
 /// <summary>
 /// Manages executable code caves, byte-verified stop-the-world native code patches, and
 /// a public cave address registry discovered via reflection by ODT-Telemetry's JitResolver.
-/// Every native write/restore strictly uses NativeBridge.PatchBytesSafe.
+/// Every native write/restore strictly uses NativeBridge.PatchBytesBatchSafe / PatchBytesSafe.
 /// </summary>
 public static class NativePatchEngine
 {
@@ -87,14 +87,213 @@ public static class NativePatchEngine
         }
     }
 
+    private readonly struct PendingPatchOp
+    {
+        public readonly BytePatch Patch;
+        public readonly bool Enable;
+        public readonly ManualLogSource? Log;
+
+        public PendingPatchOp(BytePatch patch, bool enable, ManualLogSource? log)
+        {
+            Patch = patch;
+            Enable = enable;
+            Log = log;
+        }
+    }
+
+    internal sealed class BatchScope : IDisposable
+    {
+        private readonly int _startIndex;
+        private readonly ManualLogSource? _log;
+        private readonly bool _active;
+        private bool _closed;
+
+        internal BatchScope(int startIndex, ManualLogSource? log, bool active)
+        {
+            _startIndex = startIndex;
+            _log = log;
+            _active = active;
+        }
+
+        public void Commit()
+        {
+            if (!_active || _closed)
+                return;
+
+            _closed = true;
+            int depthBefore = BatchFrames.Count;
+            if (depthBefore > 0)
+                BatchFrames.Pop();
+
+            if (depthBefore == 1)
+                CommitBatchQueue(_log);
+        }
+
+        public void Dispose()
+        {
+            if (!_active || _closed)
+                return;
+
+            _closed = true;
+            if (BatchFrames.Count > 0)
+                BatchFrames.Pop();
+
+            DiscardBatchQueueFrom(_startIndex);
+        }
+    }
+
     private static readonly object Sync = new();
     private static readonly List<CaveBlock> AllocatedCaves = new();
     private static readonly List<NearSlab> NearSlabs = new();
+    private static readonly List<PendingPatchOp> BatchQueue = new();
+    private static readonly Stack<int> BatchFrames = new();
     private static ManualLogSource? _log;
 
     internal static void Init(ManualLogSource log)
     {
         _log = log;
+    }
+
+    /// <summary>
+    /// Opens a main-thread stop-the-world batch scope so all BytePatch.SetEnabled transitions
+    /// queued within the scope commit atomically in a single EngineFixesPatchBytesBatchSafe call.
+    /// Nested scopes coalesce into the outermost Commit(). Calling Commit() closes the scope
+    /// immediately; disposing without Commit() discards uncommitted entries from this scope and
+    /// reverts their optimistic Applied flags without touching memory.
+    /// </summary>
+    internal static BatchScope BeginBatch(ManualLogSource? log = null)
+    {
+        if (!RuntimeGate.IsMainThread)
+            return new BatchScope(0, log, active: false);
+
+        int startIndex = BatchQueue.Count;
+        BatchFrames.Push(startIndex);
+        return new BatchScope(startIndex, log ?? _log, active: true);
+    }
+
+    private static bool NeedsFlushBeforeBatchOp(BytePatch patch, out int sameFrameIndex)
+    {
+        sameFrameIndex = -1;
+        if (BatchFrames.Count == 0 || BatchQueue.Count == 0)
+            return false;
+
+        int frameStart = BatchFrames.Peek();
+        ulong newStart = unchecked((ulong)patch.Address.ToInt64());
+        ulong newEnd = newStart + (ulong)patch.Patched.Length;
+
+        for (int i = BatchQueue.Count - 1; i >= 0; i--)
+        {
+            BytePatch existing = BatchQueue[i].Patch;
+            if (ReferenceEquals(existing, patch))
+            {
+                if (i >= frameStart)
+                {
+                    sameFrameIndex = i;
+                    return false;
+                }
+                // Patch was queued by an outer scope: flush before mutating so nested rollback stays exact.
+                return true;
+            }
+
+            ulong exStart = unchecked((ulong)existing.Address.ToInt64());
+            ulong exEnd = exStart + (ulong)existing.Patched.Length;
+            if (newStart < exEnd && exStart < newEnd)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static void DiscardBatchQueueFrom(int startIndex)
+    {
+        for (int i = BatchQueue.Count - 1; i >= startIndex; i--)
+        {
+            PendingPatchOp op = BatchQueue[i];
+            BatchQueue.RemoveAt(i);
+            op.Patch.RevertPendingState(!op.Enable);
+        }
+    }
+
+    private static void CommitBatchQueue(ManualLogSource? batchLog)
+    {
+        if (BatchQueue.Count == 0)
+            return;
+
+        PendingPatchOp[] ops = BatchQueue.ToArray();
+        BatchQueue.Clear();
+
+        int committedUpTo = 0;
+        try
+        {
+            if (ops.Length == 1)
+            {
+                PendingPatchOp single = ops[0];
+                byte[] targetBytes = single.Enable ? single.Patch.Patched : single.Patch.Original;
+                if (NativeBridge.PatchBytesSafe(single.Patch.Address, targetBytes))
+                {
+                    committedUpTo = 1;
+                }
+                else
+                {
+                    committedUpTo = 1;
+                    single.Patch.RevertPendingState(!single.Enable);
+                    (single.Log ?? batchLog)?.LogError(
+                        $"[NativePatchEngine] PatchBytesSafe failed {(single.Enable ? "applying" : "restoring")} '{single.Patch.Name}' at 0x{single.Patch.Address.ToInt64():X}.");
+                }
+                return;
+            }
+
+            var nativeOps = new List<(IntPtr Target, byte[] Bytes)>(ops.Length);
+            for (int i = 0; i < ops.Length; i++)
+            {
+                PendingPatchOp op = ops[i];
+                nativeOps.Add((op.Patch.Address, op.Enable ? op.Patch.Patched : op.Patch.Original));
+            }
+
+            if (NativeBridge.PatchBytesBatchSafe(nativeOps))
+            {
+                committedUpTo = ops.Length;
+                if (Config.Settings.DetailedPatchLogging != null && Config.Settings.DetailedPatchLogging.Value)
+                    (batchLog ?? _log)?.LogInfo($"[NativePatchEngine] Committed {ops.Length} native patch transitions in 1 stop-the-world pass.");
+                return;
+            }
+
+            // Batch call is all-or-nothing (0 bytes written on failure); fall back per-site so an
+            // isolated failure never blocks unrelated patches and Applied flags stay exact.
+            (batchLog ?? _log)?.LogWarning(
+                $"[NativePatchEngine] Batch native patch ({ops.Length} ops) failed; falling back to per-site patching.");
+
+            for (int i = 0; i < ops.Length; i++)
+            {
+                PendingPatchOp op = ops[i];
+                byte[] expected = op.Enable ? op.Patch.Original : op.Patch.Patched;
+                byte[] replacement = op.Enable ? op.Patch.Patched : op.Patch.Original;
+                ManualLogSource? opLog = op.Log ?? batchLog;
+
+                if (!VerifyBytes(op.Patch.Address, expected))
+                {
+                    op.Patch.RevertPendingState(!op.Enable);
+                    committedUpTo = i + 1;
+                    opLog?.LogWarning(
+                        $"[NativePatchEngine] Byte mismatch during batch fallback for '{op.Patch.Name}' at 0x{op.Patch.Address.ToInt64():X}; skipping.");
+                    continue;
+                }
+
+                if (!NativeBridge.PatchBytesSafe(op.Patch.Address, replacement))
+                {
+                    op.Patch.RevertPendingState(!op.Enable);
+                    opLog?.LogError(
+                        $"[NativePatchEngine] PatchBytesSafe failed {(op.Enable ? "applying" : "restoring")} '{op.Patch.Name}' at 0x{op.Patch.Address.ToInt64():X}.");
+                }
+                committedUpTo = i + 1;
+            }
+        }
+        catch
+        {
+            for (int i = committedUpTo; i < ops.Length; i++)
+                ops[i].Patch.RevertPendingState(!ops[i].Enable);
+            throw;
+        }
     }
 
     /// <summary>
@@ -451,6 +650,14 @@ public static class NativePatchEngine
             _applied = initiallyApplied;
         }
 
+        internal void RevertPendingState(bool previousApplied)
+        {
+            lock (_sync)
+            {
+                _applied = previousApplied;
+            }
+        }
+
         public bool SetEnabled(bool enable, ManualLogSource? log = null)
         {
             if (!RuntimeGate.IsMainThread)
@@ -459,10 +666,40 @@ public static class NativePatchEngine
                 return false;
             }
 
+            // If inside a batch scope and this patch conflicts with an overlapping or outer-scope
+            // queued op, flush earlier ops BEFORE acquiring _sync or running VerifyBytes so
+            // overlapping handoffs see the committed bytes and lock order stays clean.
+            if (BatchFrames.Count > 0 && NeedsFlushBeforeBatchOp(this, out _))
+                CommitBatchQueue(log ?? _log);
+
             lock (_sync)
             {
                 if (enable == _applied)
                     return true;
+
+                if (BatchFrames.Count > 0)
+                {
+                    if (!NeedsFlushBeforeBatchOp(this, out int sameFrameIndex) && sameFrameIndex >= 0)
+                    {
+                        BatchQueue.RemoveAt(sameFrameIndex);
+                        _applied = enable;
+                        return true;
+                    }
+
+                    byte[] expected = enable ? Original : Patched;
+                    if (!VerifyBytes(Address, expected))
+                    {
+                        log?.LogWarning(
+                            $"[NativePatchEngine] Byte mismatch before {(enable ? "applying" : "restoring")} '{Name}' at 0x{Address.ToInt64():X}; {(enable ? "skipping" : "leaving untouched")}.");
+                        if (!enable)
+                            _applied = false;
+                        return false;
+                    }
+
+                    BatchQueue.Add(new PendingPatchOp(this, enable, log));
+                    _applied = enable;
+                    return true;
+                }
 
                 if (enable)
                 {
