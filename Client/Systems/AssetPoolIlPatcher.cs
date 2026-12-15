@@ -66,36 +66,78 @@ internal static class AssetPoolIlPatcher
     /// keeps <c>HandlerStart</c>, <c>HandlerEnd</c>, and the trailing <c>leave ret</c> untouched,
     /// while reading the token field before the compiler's catch cleanup nulls it out.
     /// </summary>
+    /// <remarks>
+    /// Under HarmonyX <c>ilmanipulator:</c>, <c>il.Method</c> is a static <c>DynamicMethodDefinition</c>
+    /// hosted in a synthetic <c>DMD&lt;...&gt;</c> owner (<c>HasThis == false</c>,
+    /// <c>DeclaringType == null</c> or fieldless, with <c>Parameters[0]</c> carrying the explicit
+    /// <c>this</c> reference). Therefore, the token field is resolved via explicit reflection
+    /// <paramref name="explicitTokenField"/> (imported into <paramref name="il"/>) or by scanning
+    /// existing <c>ldfld</c>/<c>stfld</c>/<c>ldflda</c> operands on the state machine's receiver type,
+    /// never via <c>il.Method.DeclaringType.Fields</c>.
+    /// </remarks>
     public static bool InjectAsyncCatchTokenRelease(
         ILContext? il,
         MethodInfo? releaseHelper,
+        FieldInfo? explicitTokenField = null,
         string? requiredTokenTypeFullName = null)
     {
-        if (il == null || releaseHelper == null || il.Method?.DeclaringType == null)
-            return false;
+        return InjectAsyncCatchTokenRelease(il, releaseHelper, explicitTokenField, requiredTokenTypeFullName, out _);
+    }
 
-        FieldDefinition? tokenField = null;
-        int tokenFieldCount = 0;
-        foreach (FieldDefinition field in il.Method.DeclaringType.Fields)
+    public static bool InjectAsyncCatchTokenRelease(
+        ILContext? il,
+        MethodInfo? releaseHelper,
+        FieldInfo? explicitTokenField,
+        string? requiredTokenTypeFullName,
+        out string? failureReason)
+    {
+        failureReason = null;
+        if (il == null || releaseHelper == null || il.Method == null || il.Body == null)
         {
-            if (field.IsStatic)
-                continue;
-
-            string fType = field.FieldType.FullName;
-            bool match = requiredTokenTypeFullName != null
-                ? string.Equals(fType, requiredTokenTypeFullName, StringComparison.Ordinal)
-                    || string.Equals(fType.Replace('/', '+'), requiredTokenTypeFullName, StringComparison.Ordinal)
-                : fType.StartsWith(DependencyGraphTokenPrefix, StringComparison.Ordinal);
-
-            if (match)
-            {
-                tokenField = field;
-                tokenFieldCount++;
-            }
+            failureReason = "null-context-or-helper";
+            return false;
         }
 
-        if (tokenFieldCount != 1 || tokenField == null)
+        string? stateMachineTypeName = GetStateMachineReceiverTypeName(il.Method);
+        if (string.IsNullOrEmpty(stateMachineTypeName))
+        {
+            failureReason = $"no-receiver-type(hasThis={il.Method.HasThis},params={il.Method.Parameters.Count})";
             return false;
+        }
+
+        FieldReference? tokenField;
+        if (explicitTokenField != null)
+        {
+            if (explicitTokenField.IsStatic || explicitTokenField.DeclaringType == null)
+            {
+                failureReason = "explicit-field-static-or-unowned";
+                return false;
+            }
+
+            string explicitDecl = explicitTokenField.DeclaringType.FullName ?? explicitTokenField.DeclaringType.Name;
+            if (!TypeNamesEqual(explicitDecl, stateMachineTypeName!))
+            {
+                failureReason = $"explicit-field-owner-mismatch({explicitDecl}!={stateMachineTypeName})";
+                return false;
+            }
+
+            if (!MatchesReflectionTokenFieldType(explicitTokenField.FieldType, requiredTokenTypeFullName))
+            {
+                failureReason = $"explicit-field-type-mismatch({explicitTokenField.FieldType.FullName})";
+                return false;
+            }
+
+            tokenField = il.Import(explicitTokenField);
+        }
+        else
+        {
+            tokenField = FindUniqueTokenFieldReference(il, stateMachineTypeName!, requiredTokenTypeFullName, out int foundCount);
+            if (tokenField == null)
+            {
+                failureReason = $"token-field-scan-count={foundCount}(receiver={stateMachineTypeName})";
+                return false;
+            }
+        }
 
         ExceptionHandler? catchHandler = null;
         int catchCount = 0;
@@ -109,11 +151,35 @@ internal static class AssetPoolIlPatcher
         }
 
         if (catchCount != 1 || catchHandler?.HandlerStart == null)
+        {
+            failureReason = $"catch-handler-count={catchCount}";
             return false;
+        }
 
         Instruction start = catchHandler.HandlerStart;
         if (!IsExceptionStoreOpcode(start.OpCode))
+        {
+            failureReason = $"unexpected-handler-start={start.OpCode}";
             return false;
+        }
+
+        // Fail closed on duplicate application.
+        if (start.Next != null
+            && start.Next.OpCode == OpCodes.Ldarg_0
+            && start.Next.Next != null
+            && start.Next.Next.OpCode == OpCodes.Ldfld
+            && start.Next.Next.Next != null
+            && start.Next.Next.Next.OpCode == OpCodes.Call
+            && start.Next.Next.Next.Operand is MethodReference existingCall
+            && releaseHelper.DeclaringType != null
+            && MatchesDeclaringAndName(
+                existingCall,
+                releaseHelper.DeclaringType.FullName ?? releaseHelper.DeclaringType.Name,
+                releaseHelper.Name))
+        {
+            failureReason = "already-patched";
+            return false;
+        }
 
         var cursor = new ILCursor(il);
         cursor.Goto(start, MoveType.After);
@@ -121,6 +187,89 @@ internal static class AssetPoolIlPatcher
         cursor.Emit(OpCodes.Ldfld, tokenField);
         cursor.Emit(OpCodes.Call, il.Import(releaseHelper));
         return true;
+    }
+
+    private static string? GetStateMachineReceiverTypeName(MethodDefinition method)
+    {
+        if (method.HasThis && method.DeclaringType != null)
+            return method.DeclaringType.FullName;
+
+        if (!method.HasThis && method.Parameters.Count > 0)
+        {
+            TypeReference p0 = method.Parameters[0].ParameterType;
+            if (p0 is ByReferenceType byRef)
+                p0 = byRef.ElementType;
+            return p0.FullName.TrimEnd('&');
+        }
+
+        return null;
+    }
+
+    private static FieldReference? FindUniqueTokenFieldReference(
+        ILContext il,
+        string stateMachineTypeName,
+        string? requiredTokenTypeFullName,
+        out int distinctCount)
+    {
+        FieldReference? match = null;
+        string? matchFullName = null;
+        distinctCount = 0;
+
+        foreach (Instruction ins in il.Instrs)
+        {
+            if (ins.OpCode != OpCodes.Ldfld && ins.OpCode != OpCodes.Stfld && ins.OpCode != OpCodes.Ldflda)
+                continue;
+            if (ins.Operand is not FieldReference fr || fr.DeclaringType == null)
+                continue;
+            if (!TypeNamesEqual(fr.DeclaringType.FullName, stateMachineTypeName))
+                continue;
+
+            string fType = fr.FieldType.FullName;
+            bool typeMatches = requiredTokenTypeFullName != null
+                ? TypeNamesEqual(fType, requiredTokenTypeFullName)
+                : fType.StartsWith(DependencyGraphTokenPrefix, StringComparison.Ordinal);
+
+            if (!typeMatches)
+                continue;
+
+            string frFull = fr.FullName;
+            if (match == null)
+            {
+                match = fr;
+                matchFullName = frFull;
+                distinctCount = 1;
+            }
+            else if (!string.Equals(matchFullName, frFull, StringComparison.Ordinal))
+            {
+                distinctCount++;
+                return null;
+            }
+        }
+
+        return match;
+    }
+
+    private static bool MatchesReflectionTokenFieldType(Type fieldType, string? requiredTokenTypeFullName)
+    {
+        if (requiredTokenTypeFullName != null)
+        {
+            string full = fieldType.FullName ?? fieldType.Name;
+            return TypeNamesEqual(full, requiredTokenTypeFullName);
+        }
+
+        if (!string.Equals(fieldType.Name, "Token", StringComparison.Ordinal) || fieldType.DeclaringType == null)
+            return false;
+
+        Type decl = fieldType.DeclaringType.IsGenericType
+            ? fieldType.DeclaringType.GetGenericTypeDefinition()
+            : fieldType.DeclaringType;
+        return string.Equals(decl.FullName, "Diz.DependencyManager.DependencyGraph`1", StringComparison.Ordinal);
+    }
+
+    private static bool TypeNamesEqual(string a, string b)
+    {
+        return string.Equals(a, b, StringComparison.Ordinal)
+            || string.Equals(a.Replace('/', '+'), b.Replace('/', '+'), StringComparison.Ordinal);
     }
 
     private static bool IsExceptionStoreOpcode(OpCode op)

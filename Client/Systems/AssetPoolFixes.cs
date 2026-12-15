@@ -62,6 +62,8 @@ internal static class AssetPoolFixes
 
     private static bool _weaponPreviewIlMatched;
     private static bool _iconRenderCatchIlMatched;
+    private static FieldInfo? _iconRenderTokenField;
+    private static string? _iconRenderCatchFailureReason;
 
     // Non-publicized Unity.Postprocessing.Runtime.dll field refs for DLSSWrapper.OnDestroy() cleanup.
     private static AccessTools.FieldRef<DLSSWrapper, RenderTexture?>? _dlssTextureBuffer;
@@ -107,6 +109,8 @@ internal static class AssetPoolFixes
         _releasedDlssResources = 0;
         _weaponPreviewIlMatched = false;
         _iconRenderCatchIlMatched = false;
+        _iconRenderTokenField = null;
+        _iconRenderCatchFailureReason = null;
         SlotViewTokens = new ConditionalWeakTable<PlayerBody.SlotView, OwnedTokenSlot<DependencyGraph<IEasyBundle>.Token>>();
         StashItemModelTokens = new ConditionalWeakTable<StashItemModel, OwnedTokenSlot<DependencyGraph<IEasyBundle>.Token>>();
 
@@ -159,6 +163,8 @@ internal static class AssetPoolFixes
         _dlssTextureBufferPtr = null;
         _weaponPreviewIlMatched = false;
         _iconRenderCatchIlMatched = false;
+        _iconRenderTokenField = null;
+        _iconRenderCatchFailureReason = null;
         _releasedDuplicateTokens = 0;
         _destroyedOrphanedPoolObjects = 0;
         _strippedPooledWeaponPhysics = 0;
@@ -398,8 +404,24 @@ internal static class AssetPoolFixes
                 new[] { typeof(Item), typeof(IconCreatorBase<Item, ItemIcon>.SpriteFactory) });
             Type? smType = mRenderModel?.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
             MethodInfo? moveNext = smType != null ? AccessTools.Method(smType, "MoveNext", Type.EmptyTypes) : null;
-            if (moveNext != null)
+            FieldInfo? tokenField = null;
+            int tokenFieldCount = 0;
+            if (smType != null)
             {
+                foreach (FieldInfo f in smType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (f.FieldType == typeof(DependencyGraph<IEasyBundle>.Token))
+                    {
+                        tokenField = f;
+                        tokenFieldCount++;
+                    }
+                }
+            }
+
+            if (moveNext != null && tokenField != null && tokenFieldCount == 1)
+            {
+                _iconRenderTokenField = tokenField;
+                _iconRenderCatchFailureReason = null;
                 bool ilOk = ManipulatorInstaller.Patch(
                     harmony,
                     moveNext,
@@ -407,11 +429,15 @@ internal static class AssetPoolFixes
                     nameof(ItemIconRenderModelCatchManipulator),
                     () => _iconRenderCatchIlMatched);
                 if (!ilOk)
-                    _log?.LogWarning("[AssetPoolFixes] ItemIconCreator.RenderModel MoveNext catch IL shape did not match; manipulator removed.");
+                {
+                    _log?.LogWarning(
+                        $"[AssetPoolFixes] ItemIconCreator.RenderModel MoveNext catch IL shape did not match ({_iconRenderCatchFailureReason ?? "unknown"}); manipulator removed.");
+                }
             }
             else
             {
-                _log?.LogWarning("[AssetPoolFixes] ItemIconCreator.RenderModel MoveNext not found; fault-path token leak fix skipped.");
+                _log?.LogWarning(
+                    $"[AssetPoolFixes] ItemIconCreator.RenderModel MoveNext/token field not resolved (moveNext={moveNext != null}, tokenFields={tokenFieldCount}); fault-path token leak fix skipped.");
             }
         }
         catch (Exception ex)
@@ -1658,7 +1684,12 @@ internal static class AssetPoolFixes
     {
         MethodInfo helper = AccessTools.DeclaredMethod(typeof(AssetPoolFixes), nameof(ReleaseFaultedIconRenderToken))
             ?? throw new MissingMethodException(nameof(AssetPoolFixes), nameof(ReleaseFaultedIconRenderToken));
-        _iconRenderCatchIlMatched = AssetPoolIlPatcher.InjectAsyncCatchTokenRelease(il, helper);
+        _iconRenderCatchIlMatched = AssetPoolIlPatcher.InjectAsyncCatchTokenRelease(
+            il,
+            helper,
+            _iconRenderTokenField,
+            requiredTokenTypeFullName: null,
+            out _iconRenderCatchFailureReason);
     }
 
     private static void ReleaseFaultedIconRenderToken(DependencyGraph<IEasyBundle>.Token? token)

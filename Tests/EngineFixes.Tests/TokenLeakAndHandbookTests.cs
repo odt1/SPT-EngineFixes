@@ -575,9 +575,15 @@ internal static class TokenLeakAndHandbookTests
         {
             bool injected = false;
             mnIl.Invoke(il => injected = AssetPoolIlPatcher.InjectAsyncCatchTokenRelease(il, dummyRelease));
-            Assert(injected, "InjectAsyncCatchTokenRelease must match live ItemIconCreator/CG_RenderModel.MoveNext");
+            Assert(injected, "InjectAsyncCatchTokenRelease must match live ItemIconCreator/CG_RenderModel.MoveNext (raw Cecil)");
             Assert(moveNext.Body.Instructions.Count == mnBefore + 3,
                 $"Expected +3 instructions in CG_RenderModel.MoveNext, got {moveNext.Body.Instructions.Count - mnBefore}");
+
+            // Duplicate application must fail closed with zero added instructions
+            bool dup = true;
+            mnIl.Invoke(il => dup = AssetPoolIlPatcher.InjectAsyncCatchTokenRelease(il, dummyRelease));
+            Assert(!dup && moveNext.Body.Instructions.Count == mnBefore + 3,
+                "InjectAsyncCatchTokenRelease must fail closed on already-patched MoveNext");
 
             // Compose MipStreamingIlPatcher on the exact same MoveNext to guarantee full composability!
             MethodInfo dummyInc = typeof(TokenLeakAndHandbookTests).GetMethod(nameof(DummyIncBudget), BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -592,6 +598,34 @@ internal static class TokenLeakAndHandbookTests
                 "RestoreMemoryBudget",
                 dummyRes));
             Assert(incCount == 1 && resCount == 1, $"MipStreamingIlPatcher composition failed: ({incCount}, {resCount})");
+        }
+
+        // Verify HarmonyX DynamicMethodDefinition (static DMD) shape:
+        // DeclaringType is a synthetic fieldless DMD owner, HasThis == false, Parameters[0] == CG_RenderModel& (ByReferenceType).
+        using (Cecil.AssemblyDefinition acsDmd = Cecil.AssemblyDefinition.ReadAssembly(acsPath))
+        {
+            Cecil.TypeDefinition dmdIic = acsDmd.MainModule.GetType("ItemIconCreator")!;
+            Cecil.TypeDefinition dmdSm = dmdIic.NestedTypes.Single(t => t.Name == "CG_RenderModel");
+            Cecil.MethodDefinition dmdMoveNext = dmdSm.Methods.Single(m => m.Name == "MoveNext");
+            dmdSm.Methods.Remove(dmdMoveNext);
+            var syntheticDmdOwner = new Cecil.TypeDefinition("", "DMD<ItemIconCreator+CG_RenderModel::MoveNext>", Cecil.TypeAttributes.NotPublic | Cecil.TypeAttributes.Abstract | Cecil.TypeAttributes.Sealed);
+            acsDmd.MainModule.Types.Add(syntheticDmdOwner);
+            syntheticDmdOwner.Methods.Add(dmdMoveNext);
+            dmdMoveNext.HasThis = false;
+            dmdMoveNext.Parameters.Insert(0, new Cecil.ParameterDefinition("this", Cecil.ParameterAttributes.None, new Cecil.ByReferenceType(dmdSm)));
+            int dmdBefore = dmdMoveNext.Body.Instructions.Count;
+            using ILContext dmdIl = new(dmdMoveNext);
+            bool dmdInjected = false;
+            string? dmdReason = null;
+            dmdIl.Invoke(il => dmdInjected = AssetPoolIlPatcher.InjectAsyncCatchTokenRelease(
+                il,
+                dummyRelease,
+                explicitTokenField: null,
+                requiredTokenTypeFullName: null,
+                out dmdReason));
+            Assert(dmdInjected, $"InjectAsyncCatchTokenRelease must match HarmonyX static-DMD shape (reason={dmdReason})");
+            Assert(dmdMoveNext.Body.Instructions.Count == dmdBefore + 3,
+                $"Expected +3 instructions in static-DMD CG_RenderModel.MoveNext, got {dmdMoveNext.Body.Instructions.Count - dmdBefore}");
         }
 
         // Verify exception handler bounds and trailing catch leave -> ret stayed intact
