@@ -607,26 +607,7 @@ public sealed class Plugin : BaseUnityPlugin
             }
             else
             {
-                if (wasInHideout && !RuntimeGate.IsHeadless)
-                    MipStreamingFix.OnWorldDispose();
-                // Always clear systems that can observe objects before OnGameStarted (pre-raid aborts)
-                // or inside Hideout (Shooting Range viewmodel smoothing, AmbientLight, AreaLights, RenderPassOpt)
-                // so no GameWorld or scene refs leak.
-                RaidFixes.OnRaidEnd();
-                PhysicsGateOpt.OnRaidEnd();
-                BotCoverSearchOpt.OnRaidEnd();
-                BotCoreOpt.OnRaidEnd();
-                CombatLoopOpt.OnRaidEnd();
-                FrameAllocOpt.OnRaidEnd();
-                if (!RuntimeGate.IsHeadless)
-                {
-                    AreaLightBatchOpt.OnRaidEnd();
-                    StreetsGlassCullingOpt.OnRaidEnd();
-                    DistantShadowQualityOpt.OnRaidEnd();
-                    RenderPassOpt.OnRaidEnd();
-                    ViewmodelInterpolation.OnRaidEnd();
-                    OpticFixes.OnRaidEnd();
-                }
+                NotifyNonRaidWorldDispose(wasInHideout);
             }
             RuntimeGate.RequestApplyFixes();
         }
@@ -665,47 +646,84 @@ public sealed class Plugin : BaseUnityPlugin
             RaidGcController.OnRaidStart();
     }
 
+    private static void SafeStaticStep(string stepName, Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            LogSource?.LogError($"[Plugin] {stepName} error: {ex}");
+        }
+    }
+
+    private static void NotifyNonRaidWorldDispose(bool wasInHideout)
+    {
+        if (wasInHideout && !RuntimeGate.IsHeadless)
+            SafeStaticStep("MipStreamingFix.OnWorldDispose", () => MipStreamingFix.OnWorldDispose());
+
+        // Always clear systems that can observe objects before OnGameStarted (pre-raid aborts)
+        // or inside Hideout (Shooting Range viewmodel smoothing, AmbientLight, AreaLights, RenderPassOpt)
+        // so no GameWorld or scene refs leak.
+        SafeStaticStep("RaidFixes.OnRaidEnd", RaidFixes.OnRaidEnd);
+        SafeStaticStep("PhysicsGateOpt.OnRaidEnd", () => PhysicsGateOpt.OnRaidEnd());
+        SafeStaticStep("BotCoverSearchOpt.OnRaidEnd", BotCoverSearchOpt.OnRaidEnd);
+        SafeStaticStep("BotCoreOpt.OnRaidEnd", BotCoreOpt.OnRaidEnd);
+        SafeStaticStep("CombatLoopOpt.OnRaidEnd", CombatLoopOpt.OnRaidEnd);
+        SafeStaticStep("FrameAllocOpt.OnRaidEnd", FrameAllocOpt.OnRaidEnd);
+        if (!RuntimeGate.IsHeadless)
+        {
+            SafeStaticStep("AreaLightBatchOpt.OnRaidEnd", AreaLightBatchOpt.OnRaidEnd);
+            SafeStaticStep("StreetsGlassCullingOpt.OnRaidEnd", StreetsGlassCullingOpt.OnRaidEnd);
+            SafeStaticStep("DistantShadowQualityOpt.OnRaidEnd", DistantShadowQualityOpt.OnRaidEnd);
+            SafeStaticStep("RenderPassOpt.OnRaidEnd", RenderPassOpt.OnRaidEnd);
+            SafeStaticStep("ViewmodelInterpolation.OnRaidEnd", ViewmodelInterpolation.OnRaidEnd);
+            SafeStaticStep("OpticFixes.OnRaidEnd", OpticFixes.OnRaidEnd);
+        }
+    }
+
     private static void NotifyRaidEnd(bool preserveActiveSceneConfig = false)
     {
         if (!RuntimeGate.IsHeadless)
         {
-            StaticLodCuller.OnRaidEnd();
-            LodGroupNative.ClearAllForcedBits();
-            CameraCullTracker.ResetGlobalSuspend();
+            SafeStaticStep("StaticLodCuller.OnRaidEnd", StaticLodCuller.OnRaidEnd);
+            SafeStaticStep("LodGroupNative.ClearAllForcedBits", LodGroupNative.ClearAllForcedBits);
+            SafeStaticStep("CameraCullTracker.ResetGlobalSuspend", CameraCullTracker.ResetGlobalSuspend);
         }
-        CullingManagerOpt.OnRaidEnd();
+        SafeStaticStep("CullingManagerOpt.OnRaidEnd", CullingManagerOpt.OnRaidEnd);
         if (!RuntimeGate.IsHeadless)
         {
-            LightSystemsOpt.OnRaidEnd();
-            AreaLightBatchOpt.OnRaidEnd();
-            ShadowCasterCuller.OnRaidEnd();
-            StreetsGlassCullingOpt.OnRaidEnd();
-            DistantShadowQualityOpt.OnRaidEnd();
-            CullerBuildCache.Clear();
+            SafeStaticStep("LightSystemsOpt.OnRaidEnd", LightSystemsOpt.OnRaidEnd);
+            SafeStaticStep("AreaLightBatchOpt.OnRaidEnd", AreaLightBatchOpt.OnRaidEnd);
+            SafeStaticStep("ShadowCasterCuller.OnRaidEnd", ShadowCasterCuller.OnRaidEnd);
+            SafeStaticStep("StreetsGlassCullingOpt.OnRaidEnd", StreetsGlassCullingOpt.OnRaidEnd);
+            SafeStaticStep("DistantShadowQualityOpt.OnRaidEnd", DistantShadowQualityOpt.OnRaidEnd);
+            SafeStaticStep("CullerBuildCache.Clear", CullerBuildCache.Clear);
         }
-        RaidFixes.OnRaidEnd();
+        SafeStaticStep("RaidFixes.OnRaidEnd", RaidFixes.OnRaidEnd);
         if (!RuntimeGate.IsHeadless)
         {
-            RenderPassOpt.OnRaidEnd();
-            OpticFixes.OnRaidEnd();
-            VolumetricLightOpt.OnRaidEnd();
-            MipStreamingFix.OnRaidEnd(preserveActiveSceneConfig);
-            StreamableBundles.OnRaidEnd();
+            SafeStaticStep("RenderPassOpt.OnRaidEnd", RenderPassOpt.OnRaidEnd);
+            SafeStaticStep("OpticFixes.OnRaidEnd", OpticFixes.OnRaidEnd);
+            SafeStaticStep("VolumetricLightOpt.OnRaidEnd", VolumetricLightOpt.OnRaidEnd);
+            SafeStaticStep("MipStreamingFix.OnRaidEnd", () => MipStreamingFix.OnRaidEnd(preserveActiveSceneConfig));
+            SafeStaticStep("StreamableBundles.OnRaidEnd", StreamableBundles.OnRaidEnd);
         }
-        PhysicsFixes.OnRaidEnd(preserveActiveSceneConfig);
-        VaultingPerfOpt.OnRaidEnd();
-        CombatPhysicsOpt.OnRaidEnd();
-        PhysicsGateOpt.OnRaidEnd(preserveActiveSceneConfig);
-        BotCoverSearchOpt.OnRaidEnd();
-        BotCoreOpt.OnRaidEnd();
-        CombatLoopOpt.OnRaidEnd();
+        SafeStaticStep("PhysicsFixes.OnRaidEnd", () => PhysicsFixes.OnRaidEnd(preserveActiveSceneConfig));
+        SafeStaticStep("VaultingPerfOpt.OnRaidEnd", VaultingPerfOpt.OnRaidEnd);
+        SafeStaticStep("CombatPhysicsOpt.OnRaidEnd", CombatPhysicsOpt.OnRaidEnd);
+        SafeStaticStep("PhysicsGateOpt.OnRaidEnd", () => PhysicsGateOpt.OnRaidEnd(preserveActiveSceneConfig));
+        SafeStaticStep("BotCoverSearchOpt.OnRaidEnd", BotCoverSearchOpt.OnRaidEnd);
+        SafeStaticStep("BotCoreOpt.OnRaidEnd", BotCoreOpt.OnRaidEnd);
+        SafeStaticStep("CombatLoopOpt.OnRaidEnd", CombatLoopOpt.OnRaidEnd);
         if (!RuntimeGate.IsHeadless)
-            ViewmodelInterpolation.OnRaidEnd();
+            SafeStaticStep("ViewmodelInterpolation.OnRaidEnd", ViewmodelInterpolation.OnRaidEnd);
         if (!RuntimeGate.IsHeadless)
-            RaidGcController.OnRaidEnd();
-        AssetPoolFixes.OnRaidEnd();
-        FrameAllocOpt.OnRaidEnd();
-        MenuUiOpt.OnRaidEnd();
+            SafeStaticStep("RaidGcController.OnRaidEnd", RaidGcController.OnRaidEnd);
+        SafeStaticStep("AssetPoolFixes.OnRaidEnd", AssetPoolFixes.OnRaidEnd);
+        SafeStaticStep("FrameAllocOpt.OnRaidEnd", FrameAllocOpt.OnRaidEnd);
+        SafeStaticStep("MenuUiOpt.OnRaidEnd", MenuUiOpt.OnRaidEnd);
     }
 
     private void OnConfigSettingChanged(object? sender, SettingChangedEventArgs e)
@@ -744,44 +762,44 @@ public sealed class Plugin : BaseUnityPlugin
 
         if (!RuntimeGate.IsHeadless)
         {
-            StaticLodCuller.Apply(RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull));
+            SafeStaticStep("StaticLodCuller.Apply", () => StaticLodCuller.Apply(RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.StaticLodCull)));
         }
-        CullingManagerOpt.Apply();
+        SafeStaticStep("CullingManagerOpt.Apply", CullingManagerOpt.Apply);
         if (!RuntimeGate.IsHeadless)
         {
-            LightSystemsOpt.Apply();
-            AreaLightBatchOpt.Apply();
-            ShadowCasterCuller.Apply();
-            StreetsGlassCullingOpt.Apply();
-            DistantShadowQualityOpt.Apply();
+            SafeStaticStep("LightSystemsOpt.Apply", LightSystemsOpt.Apply);
+            SafeStaticStep("AreaLightBatchOpt.Apply", AreaLightBatchOpt.Apply);
+            SafeStaticStep("ShadowCasterCuller.Apply", ShadowCasterCuller.Apply);
+            SafeStaticStep("StreetsGlassCullingOpt.Apply", StreetsGlassCullingOpt.Apply);
+            SafeStaticStep("DistantShadowQualityOpt.Apply", DistantShadowQualityOpt.Apply);
         }
-        RaidFixes.Apply();
+        SafeStaticStep("RaidFixes.Apply", RaidFixes.Apply);
         if (!RuntimeGate.IsHeadless)
         {
-            RenderPassOpt.Apply();
-            OpticFixes.Apply();
-            VolumetricLightOpt.Apply();
-            MipStreamingFix.Apply();
+            SafeStaticStep("RenderPassOpt.Apply", RenderPassOpt.Apply);
+            SafeStaticStep("OpticFixes.Apply", OpticFixes.Apply);
+            SafeStaticStep("VolumetricLightOpt.Apply", VolumetricLightOpt.Apply);
+            SafeStaticStep("MipStreamingFix.Apply", MipStreamingFix.Apply);
         }
-        PhysicsFixes.Apply();
-        PhysicsGateOpt.Apply();
-        BotCoverSearchOpt.Apply();
-        BotCoreOpt.Apply();
-        CombatLoopOpt.Apply();
+        SafeStaticStep("PhysicsFixes.Apply", PhysicsFixes.Apply);
+        SafeStaticStep("PhysicsGateOpt.Apply", PhysicsGateOpt.Apply);
+        SafeStaticStep("BotCoverSearchOpt.Apply", BotCoverSearchOpt.Apply);
+        SafeStaticStep("BotCoreOpt.Apply", BotCoreOpt.Apply);
+        SafeStaticStep("CombatLoopOpt.Apply", CombatLoopOpt.Apply);
         if (!RuntimeGate.IsHeadless)
-            ViewmodelInterpolation.Apply();
+            SafeStaticStep("ViewmodelInterpolation.Apply", ViewmodelInterpolation.Apply);
         if (!RuntimeGate.IsHeadless)
-            RaidGcController.Apply();
-        NLogTimerCoalesceOpt.Apply();
-        JitPrewarmOpt.Apply();
-        JsonPerfOpt.Apply();
-        LoadingFixes.Apply();
-        BundleLoadOpt.Apply();
-        BotSpawnOpt.Apply();
+            SafeStaticStep("RaidGcController.Apply", RaidGcController.Apply);
+        SafeStaticStep("NLogTimerCoalesceOpt.Apply", NLogTimerCoalesceOpt.Apply);
+        SafeStaticStep("JitPrewarmOpt.Apply", JitPrewarmOpt.Apply);
+        SafeStaticStep("JsonPerfOpt.Apply", JsonPerfOpt.Apply);
+        SafeStaticStep("LoadingFixes.Apply", LoadingFixes.Apply);
+        SafeStaticStep("BundleLoadOpt.Apply", BundleLoadOpt.Apply);
+        SafeStaticStep("BotSpawnOpt.Apply", BotSpawnOpt.Apply);
         if (!RuntimeGate.IsHeadless)
         {
-            AudioLoadingOpt.Apply();
-            JobBudgetOpt.Apply();
+            SafeStaticStep("AudioLoadingOpt.Apply", AudioLoadingOpt.Apply);
+            SafeStaticStep("JobBudgetOpt.Apply", JobBudgetOpt.Apply);
         }
     }
 
@@ -837,22 +855,7 @@ public sealed class Plugin : BaseUnityPlugin
             }
             else if (wasInHideout)
             {
-                RaidFixes.OnRaidEnd();
-                PhysicsGateOpt.OnRaidEnd();
-                BotCoverSearchOpt.OnRaidEnd();
-                BotCoreOpt.OnRaidEnd();
-                CombatLoopOpt.OnRaidEnd();
-                FrameAllocOpt.OnRaidEnd();
-                if (!RuntimeGate.IsHeadless)
-                {
-                    MipStreamingFix.OnWorldDispose();
-                    AreaLightBatchOpt.OnRaidEnd();
-                    StreetsGlassCullingOpt.OnRaidEnd();
-                    DistantShadowQualityOpt.OnRaidEnd();
-                    RenderPassOpt.OnRaidEnd();
-                    ViewmodelInterpolation.OnRaidEnd();
-                    OpticFixes.OnRaidEnd();
-                }
+                NotifyNonRaidWorldDispose(wasInHideout: true);
             }
             RuntimeGate.RequestApplyFixes();
         }

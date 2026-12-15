@@ -30,6 +30,7 @@ internal static class FtfxFoldedOptTests
         TestPostFxScaleMath();
         TestDistantShadowSampleMath();
         TestDistantShadowResolutionState();
+        TestDistantShadowDrainSnapshotAndRaidEndIsolation(repoRoot);
         TestFtfxUpgradeNoticeInvariants(repoRoot);
         TestEmbeddedResource(repoRoot);
 #if HAS_MONOMOD
@@ -115,6 +116,52 @@ internal static class FtfxFoldedOptTests
         // External mod writes Full (2) while EngineFixes owns Half (1) -> disabling respects external write.
         Assert(state.Select(0, 1) == 1, "re-apply Half");
         Assert(state.Select(2, -1) == 2, "external write preserved on disable");
+    }
+
+    private static void TestDistantShadowDrainSnapshotAndRaidEndIsolation(string repoRoot)
+    {
+        // Reproduces raid-exit / F12 disable re-entrancy: ReRecordNativeCommandBuffers iterates tracked
+        // buffers while SetupComputeShadowMaskCommandBuffer's Harmony postfix calls Recordings.Remove(cb).
+        var recordings = new Dictionary<string, int>
+        {
+            ["mainMaskBuf"] = 1,
+            ["opticMaskBuf"] = 2,
+        };
+        var snapshot = new List<KeyValuePair<string, int>>
+        {
+            new("stale", 99),
+        };
+
+        DistantShadowSampleMath.DrainSnapshot(recordings, snapshot);
+        Assert(recordings.Count == 0, "DrainSnapshot must clear source before iteration");
+        Assert(snapshot.Count == 2, $"DrainSnapshot must overwrite stale entries and hold 2 items, got {snapshot.Count}");
+
+        var visited = new HashSet<string>();
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            string key = snapshot[i].Key;
+            visited.Add(key);
+            // Simulate AfterMaskRecordingPostfix removing/mutating source mid-loop.
+            recordings.Remove(key);
+            recordings["reentrant_" + key] = snapshot[i].Value;
+        }
+        Assert(visited.SetEquals(new[] { "mainMaskBuf", "opticMaskBuf" }), "all snapshotted command buffers must be restored");
+
+        // Empty drain must still clear destination.
+        recordings.Clear();
+        DistantShadowSampleMath.DrainSnapshot(recordings, snapshot);
+        Assert(snapshot.Count == 0, "empty DrainSnapshot must clear destination");
+
+        string dsSrc = File.ReadAllText(Path.Combine(repoRoot, "Client", "Systems", "DistantShadowQualityOpt.cs"));
+        Assert(dsSrc.Contains("DistantShadowSampleMath.DrainSnapshot(Recordings, PendingRestores);", StringComparison.Ordinal),
+            "DistantShadowQualityOpt.ReRecordNativeCommandBuffers must drain Recordings into PendingRestores before invoking _setupMaskMethod");
+        Assert(!dsSrc.Contains("foreach (KeyValuePair<CommandBuffer, MaskRecording> pair in Recordings)\n        {\n            CommandBuffer cb", StringComparison.Ordinal)
+            && !dsSrc.Contains("foreach (KeyValuePair<CommandBuffer, MaskRecording> pair in Recordings)\r\n        {\r\n            CommandBuffer cb", StringComparison.Ordinal),
+            "ReRecordNativeCommandBuffers must not enumerate Recordings directly while invoking SetupComputeShadowMaskCommandBuffer");
+
+        string pluginSrc = File.ReadAllText(Path.Combine(repoRoot, "Client", "Plugin.cs"));
+        Assert(pluginSrc.Contains("SafeStaticStep(\"DistantShadowQualityOpt.OnRaidEnd\", DistantShadowQualityOpt.OnRaidEnd);", StringComparison.Ordinal),
+            "Plugin.NotifyRaidEnd must isolate DistantShadowQualityOpt.OnRaidEnd via SafeStaticStep");
     }
 
     private static void TestFtfxUpgradeNoticeInvariants(string repoRoot)

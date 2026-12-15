@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace EngineFixes.Systems;
 
@@ -53,6 +54,25 @@ internal static class DistantShadowSampleMath
         }
 
         return taps;
+    }
+
+    /// <summary>
+    /// Copies all entries from <paramref name="source"/> into <paramref name="destination"/> and clears
+    /// <paramref name="source"/> before callers iterate the snapshot, preventing
+    /// <see cref="InvalidOperationException"/> when re-entrant Harmony postfixes mutate <paramref name="source"/>.
+    /// </summary>
+    public static void DrainSnapshot<TKey, TValue>(
+        Dictionary<TKey, TValue> source,
+        List<KeyValuePair<TKey, TValue>> destination)
+        where TKey : notnull
+    {
+        destination.Clear();
+        if (source.Count == 0)
+            return;
+
+        foreach (KeyValuePair<TKey, TValue> pair in source)
+            destination.Add(pair);
+        source.Clear();
     }
 }
 

@@ -43,6 +43,7 @@ internal static class DistantShadowQualityOpt
     private static readonly Dictionary<Material, Material> ClonedMaterials = new();
     private static readonly List<Material> DeadMaterials = new();
     private static readonly Dictionary<CommandBuffer, MaskRecording> Recordings = new();
+    private static readonly List<KeyValuePair<CommandBuffer, MaskRecording>> PendingRestores = new();
     private static readonly HashSet<CommandBuffer> CustomMaterialBuffers = new();
     private static readonly List<CommandBuffer> DeadBuffers = new();
     private static int _cleanupCounter;
@@ -592,68 +593,78 @@ internal static class DistantShadowQualityOpt
         if (Recordings.Count == 0 || _setupMaskMethod == null)
             return;
 
-        foreach (KeyValuePair<CommandBuffer, MaskRecording> pair in Recordings)
+        // Snapshot and clear Recordings before invoking SetupComputeShadowMaskCommandBuffer:
+        // AfterMaskRecordingPostfix removes non-custom buffers from Recordings mid-invoke,
+        // which would throw InvalidOperationException if we enumerated Recordings directly.
+        DistantShadowSampleMath.DrainSnapshot(Recordings, PendingRestores);
+
+        try
         {
-            CommandBuffer cb = pair.Key;
-            MaskRecording rec = pair.Value;
-            DistantShadow? owner = rec.Owner;
-            if (owner == null || !IsMaskBuffer(owner, cb))
-                continue;
-
-            bool isOpticBuffer = ReferenceEquals(owner._computeMaskOpticCmdBuf, cb);
-
-            // Never re-populate buffers on disabled DistantShadow instances (DisableFeature clears buffers
-            // without detaching from MasterCamera) or on inactive/unscoped optic cameras.
-            if (!owner.isActiveAndEnabled
-                || !owner.PreComputeMask
-                || owner.MasterCamera == null
-                || !owner.MasterCamera.enabled
-                || (isOpticBuffer && (owner._opticCamera == null || !owner._opticCamera.isActiveAndEnabled || owner._opticCamera.targetTexture == null)))
+            for (int i = 0; i < PendingRestores.Count; i++)
             {
-                try { cb.Clear(); } catch { }
-                continue;
-            }
+                CommandBuffer cb = PendingRestores[i].Key;
+                MaskRecording rec = PendingRestores[i].Value;
+                DistantShadow? owner = rec.Owner;
+                if (owner == null || !IsMaskBuffer(owner, cb))
+                    continue;
 
-            if (owner.ComputeShadowMaskMaterial == null
-                || owner.DownscaleDepthMaterial == null
-                || owner.UpscaleShadowMaskMaterial == null
-                || owner.ShadowMaskBlurMaterial == null
-                || owner._haltonOffsetsBuffer == null
-                || !owner._haltonOffsetsBuffer.IsValid()
-                || owner.mesh == null
-                || owner._depthRTs == null
-                || owner.CameraParametersCache == null
-                || (uint)rec.Current >= (uint)owner._depthRTs.Length
-                || (uint)rec.Previous >= (uint)owner._depthRTs.Length
-                || owner._depthRTs[rec.Current] == null
-                || owner._depthRTs[rec.Previous] == null
-                || (uint)rec.Current >= (uint)owner.CameraParametersCache.Count
-                || (uint)rec.Previous >= (uint)owner.CameraParametersCache.Count
-                || owner.CameraParametersCache[rec.Current] == null
-                || owner.CameraParametersCache[rec.Previous] == null
-                || rec.Depth == null
-                || rec.Mask == null
-                || rec.Blur == null
-                || rec.HighMask == null
-                || rec.HighBuffer == null)
-            {
-                try { cb.Clear(); } catch { }
-                continue;
-            }
+                bool isOpticBuffer = ReferenceEquals(owner._computeMaskOpticCmdBuf, cb);
 
-            try
-            {
-                cb.Clear();
-                EmitKeywordDisables(cb, rec.Resolution);
-                _setupMaskMethod.Invoke(owner, rec.BuildArgs(cb));
-            }
-            catch (Exception ex)
-            {
-                _log?.LogWarning($"[DistantShadowQualityOpt] Native command-buffer restoration warning: {ex.Message}");
+                // Never re-populate buffers on disabled DistantShadow instances (DisableFeature clears buffers
+                // without detaching from MasterCamera) or on inactive/unscoped optic cameras.
+                if (!owner.isActiveAndEnabled
+                    || !owner.PreComputeMask
+                    || owner.MasterCamera == null
+                    || !owner.MasterCamera.enabled
+                    || (isOpticBuffer && (owner._opticCamera == null || !owner._opticCamera.isActiveAndEnabled || owner._opticCamera.targetTexture == null)))
+                {
+                    try { cb.Clear(); } catch { }
+                    continue;
+                }
+
+                if (owner.ComputeShadowMaskMaterial == null
+                    || owner.DownscaleDepthMaterial == null
+                    || owner.UpscaleShadowMaskMaterial == null
+                    || owner.ShadowMaskBlurMaterial == null
+                    || owner._haltonOffsetsBuffer == null
+                    || !owner._haltonOffsetsBuffer.IsValid()
+                    || owner.mesh == null
+                    || owner._depthRTs == null
+                    || owner.CameraParametersCache == null
+                    || (uint)rec.Current >= (uint)owner._depthRTs.Length
+                    || (uint)rec.Previous >= (uint)owner._depthRTs.Length
+                    || owner._depthRTs[rec.Current] == null
+                    || owner._depthRTs[rec.Previous] == null
+                    || (uint)rec.Current >= (uint)owner.CameraParametersCache.Count
+                    || (uint)rec.Previous >= (uint)owner.CameraParametersCache.Count
+                    || owner.CameraParametersCache[rec.Current] == null
+                    || owner.CameraParametersCache[rec.Previous] == null
+                    || rec.Depth == null
+                    || rec.Mask == null
+                    || rec.Blur == null
+                    || rec.HighMask == null
+                    || rec.HighBuffer == null)
+                {
+                    try { cb.Clear(); } catch { }
+                    continue;
+                }
+
+                try
+                {
+                    cb.Clear();
+                    EmitKeywordDisables(cb, rec.Resolution);
+                    _setupMaskMethod.Invoke(owner, rec.BuildArgs(cb));
+                }
+                catch (Exception ex)
+                {
+                    _log?.LogWarning($"[DistantShadowQualityOpt] Native command-buffer restoration warning: {ex.Message}");
+                }
             }
         }
-
-        Recordings.Clear();
+        finally
+        {
+            PendingRestores.Clear();
+        }
     }
 
     private static void PruneDeadEntries()
