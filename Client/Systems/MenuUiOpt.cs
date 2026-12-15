@@ -52,6 +52,10 @@ namespace EngineFixes.Systems;
 //    - BaseHandbook<HandbookNode>.IsChildOf(string, string): Mono gshared-safe prefix taking
 //      `object? __instance` and guarding `__instance is Handbook`. Avoids GetParents() iterator
 //      allocations and caches RootNode fallback lookups per AllNodes/RootNode snapshot.
+//    - Handbook.CreateNodeTree(HandbookData[], bool, bool): replaces vanilla's O(N^2) reverse
+//      `dictionary.ElementAt(num)` loop (~32M enumerator + write-barrier steps on modded installs),
+//      recursive LINQ `GetChildCount`, `Flatten().Any()`, and redundant `CacheParentsAndDepth()`
+//      walks with an O(N) exact-parity builder.
 //
 // 5. FastFilterPanel:
 //    - FilterPanel.FilterItemByType(Item, Type[]): direct loop backed by [ThreadStatic]
@@ -99,7 +103,7 @@ internal static class MenuUiOpt
     }
 
     internal static long MongoIdFastParses, HandbookEntitiesFastHits, ItemDeserFastCalls;
-    internal static long WishlistSubOps, HandbookLookupsFast, FilterPanelFastOps, TradingUiTrims;
+    internal static long WishlistSubOps, HandbookLookupsFast, HandbookTreesBuiltFast, FilterPanelFastOps, TradingUiTrims;
     internal static long CompoundExtraSizeFastCalls, UiBindableEventOps;
 
     private static volatile bool _initialized;
@@ -1325,6 +1329,21 @@ internal static class MenuUiOpt
             var mUpdateCompletable = AccessTools.Method(typeof(Handbook), nameof(Handbook.UpdateCompletableCount), Type.EmptyTypes);
             if (mUpdateCompletable != null)
                 harmony.Patch(mUpdateCompletable, postfix: invalidatePostfix);
+
+            var mCreateNodeTree = AccessTools.Method(
+                typeof(Handbook),
+                nameof(Handbook.CreateNodeTree),
+                new[] { typeof(HandbookData[]), typeof(bool), typeof(bool) });
+            if (mCreateNodeTree != null)
+            {
+                harmony.Patch(
+                    mCreateNodeTree,
+                    prefix: new HarmonyMethod(AccessTools.Method(typeof(MenuUiOpt), nameof(HandbookCreateNodeTreePrefix))));
+            }
+            else
+            {
+                _log?.LogWarning("[MenuUiOpt] Handbook.CreateNodeTree(HandbookData[], bool, bool) not found; O(N) tree builder skipped");
+            }
         }
         catch (Exception ex)
         {
@@ -1463,6 +1482,236 @@ internal static class MenuUiOpt
         finally
         {
             stack.Clear();
+        }
+    }
+
+    private static bool HandbookCreateNodeTreePrefix(
+        Handbook? __instance,
+        HandbookData[]? data,
+        bool onlyKnown,
+        bool setChildCount,
+        ref Dictionary<string, HandbookNode>? __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal)
+            return false;
+
+        if (!_initialized || !RuntimeGate.GateFastHandbookLookup || __instance == null || data == null)
+            return true;
+
+        int savedNewNodesCount = __instance._newNodesCount;
+        try
+        {
+            var dictionary = new Dictionary<string, HandbookNode>(data.Length);
+            var orderedKeys = new string[data.Length];
+            var orderedNodes = new HandbookNode[data.Length];
+            int count = 0;
+
+            for (int i = 0; i < data.Length; i++)
+            {
+                HandbookData cloned = data[i].Clone();
+                if (onlyKnown && !__instance.IsDataKnown(cloned))
+                    continue;
+
+                var node = new HandbookNode { Data = cloned };
+                string id = cloned.Id;
+                // Vanilla ToDictionary throws ArgumentException on duplicate keys; let caller data bugs
+                // fall through without permanently faulting FastHandbookLookup.
+                if (dictionary.ContainsKey(id))
+                    return true;
+                dictionary.Add(id, node);
+                orderedKeys[count] = id;
+                orderedNodes[count] = node;
+                count++;
+            }
+
+            HandbookTreeHelper.WireParentsReverse(
+                dictionary,
+                orderedKeys,
+                orderedNodes,
+                count,
+                static n => n.Data.ParentId,
+                static (parent, child) => parent.AddNodeInitial(child),
+                static missingId => Debug.LogError("Node " + missingId + " have no parent."));
+
+            Dictionary<MongoID, bool>? knownDict = __instance.dictionary_0;
+            List<MongoID>? questItems = __instance.list_0;
+            HashSet<MongoID>? questItemSet = null;
+            if (onlyKnown && questItems != null && questItems.Count > 16)
+            {
+                questItemSet = new HashSet<MongoID>(questItems);
+            }
+
+            Dictionary<HandbookNode, int>? childCountMemo = setChildCount && dictionary.Count > 0
+                ? new Dictionary<HandbookNode, int>(dictionary.Count)
+                : null;
+            bool anyNewItem = false;
+
+            foreach (HandbookNode value in dictionary.Values)
+            {
+                Item? item = value.Data.Item;
+                if (onlyKnown && value.Data.Type == ENodeType.Item)
+                {
+                    if (item != null && item.QuestItem)
+                    {
+                        bool hasQuestItem = questItemSet != null
+                            ? questItemSet.Contains(item.TemplateId)
+                            : questItems != null && questItems.Contains(item.TemplateId);
+                        if (!hasQuestItem)
+                            continue;
+                    }
+
+                    bool isNew;
+                    if (item != null && item.ExaminedByDefault)
+                    {
+                        isNew = false;
+                    }
+                    else
+                    {
+                        isNew = knownDict == null
+                            || !knownDict.TryGetValue(value.Data.Id, out bool viewed)
+                            || !viewed;
+                    }
+
+                    value.New = isNew;
+                    if (isNew)
+                    {
+                        anyNewItem = true;
+                        __instance.NewNodesCount++;
+                    }
+                }
+
+                if (setChildCount)
+                {
+                    value.Count = ComputeHandbookChildCount(value, childCountMemo!);
+                }
+            }
+
+            // Wire Parent references once across surviving dictionary entries (matching vanilla, where nodes
+            // removed in Pass 2 never invoke CacheParentsAndDepth() and thus leave their orphans with Parent == null).
+            foreach (HandbookNode node in dictionary.Values)
+            {
+                if (node.ChildrenDict.Count == 0)
+                    continue;
+
+                foreach (HandbookNode child in node.ChildrenDict.Values)
+                {
+                    child.Parent = node;
+                }
+            }
+
+            Dictionary<HandbookNode, byte>? newDescendantMemo = anyNewItem
+                ? new Dictionary<HandbookNode, byte>(dictionary.Count)
+                : null;
+
+            foreach (HandbookNode node in dictionary.Values)
+            {
+                if (node.Data.Type == ENodeType.Category)
+                {
+                    node.New = anyNewItem && HasAnyNewHandbookDescendant(node, newDescendantMemo!);
+                }
+            }
+
+            // Populate Category and Depth top-down from roots once per node instead of depth times.
+            var visited = new HashSet<HandbookNode>();
+            foreach (HandbookNode node in dictionary.Values)
+            {
+                if (node.Parent == null)
+                {
+                    PopulateHandbookCategoryAndDepth(node, Array.Empty<string>(), 0, visited);
+                }
+            }
+
+            // Cycle safety: if malformed data created a parent cycle with no root, fall back cleanly.
+            if (visited.Count < dictionary.Count)
+            {
+                foreach (HandbookNode node in dictionary.Values)
+                {
+                    if (!visited.Contains(node))
+                    {
+                        node.Category = Array.Empty<string>();
+                        node.Depth = 0;
+                    }
+                }
+            }
+
+            __result = dictionary;
+            Interlocked.Increment(ref HandbookTreesBuiltFast);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            __instance._newNodesCount = savedNewNodesCount;
+            RuntimeGate.Fail(Settings.FastHandbookLookup, ex, "Handbook.CreateNodeTree");
+            return true;
+        }
+    }
+
+    private static int ComputeHandbookChildCount(HandbookNode node, Dictionary<HandbookNode, int> memo)
+    {
+        if (node.ChildrenDict.Count == 0)
+            return 0;
+
+        if (memo.TryGetValue(node, out int cached))
+            return cached >= 0 ? cached : 0;
+
+        memo[node] = -1; // Cycle guard
+        int total = 0;
+        foreach (HandbookNode child in node.ChildrenDict.Values)
+        {
+            if (child.ChildrenDict.Count > 0)
+                total += ComputeHandbookChildCount(child, memo);
+            else if (child.Data.Type == ENodeType.Item)
+                total++;
+        }
+
+        memo[node] = total;
+        return total;
+    }
+
+    private static bool HasAnyNewHandbookDescendant(HandbookNode node, Dictionary<HandbookNode, byte> memo)
+    {
+        if (node.ChildrenDict.Count == 0)
+            return false;
+
+        if (memo.TryGetValue(node, out byte state))
+            return state == 2;
+
+        memo[node] = 0; // Visiting (cycle guard)
+        bool found = false;
+        foreach (HandbookNode child in node.ChildrenDict.Values)
+        {
+            if (child.New || HasAnyNewHandbookDescendant(child, memo))
+            {
+                found = true;
+                break;
+            }
+        }
+
+        memo[node] = found ? (byte)2 : (byte)1;
+        return found;
+    }
+
+    private static void PopulateHandbookCategoryAndDepth(
+        HandbookNode node,
+        string[] category,
+        int depth,
+        HashSet<HandbookNode> visited)
+    {
+        if (!visited.Add(node))
+            return;
+
+        node.Category = category;
+        node.Depth = category.Length;
+
+        if (node.ChildrenDict.Count == 0 || depth >= HandbookTreeHelper.MaxTreeDepth)
+            return;
+
+        string? nodeName = node.Data.Name;
+        foreach (HandbookNode child in node.ChildrenDict.Values)
+        {
+            string[] childCategory = HandbookTreeHelper.BuildChildCategory(category, nodeName);
+            PopulateHandbookCategoryAndDepth(child, childCategory, depth + 1, visited);
         }
     }
 

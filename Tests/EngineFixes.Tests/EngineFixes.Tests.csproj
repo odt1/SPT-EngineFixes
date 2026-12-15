@@ -62,6 +62,7 @@
     <Compile Include="..\..\Client\Systems\BotAudioIlPatcher.cs" Link="Shared\BotAudioIlPatcher.cs" />
     <Compile Include="..\..\Client\Systems\SceneProbeIlPatcher.cs" Link="Shared\SceneProbeIlPatcher.cs" />
     <Compile Include="..\..\Client\Systems\JobBudgetIlPatcher.cs" Link="Shared\JobBudgetIlPatcher.cs" />
+    <Compile Include="..\..\Client\Systems\AssetPoolIlPatcher.cs" Link="Shared\AssetPoolIlPatcher.cs" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(SptRoot)' != ''">

@@ -163,4 +163,104 @@ internal static class AssetPoolPolicy
 
         return ReturnToPoolAction.CleanupAndDestroy;
     }
+
+    /// <summary>
+    /// Decides whether a child token inside <c>DependencyGraph&lt;T&gt;.TokenContainer.ReleaseInternal()</c>
+    /// should be released. Vanilla EFT checks <c>x.Active</c> (<c>!Finished &amp;&amp; !_released</c>),
+    /// which skips and leaks every already-loaded (<c>Finished == true</c>) child token whenever a
+    /// container (such as <c>ObjectsFactory.LoadBundlesAndCreatePools</c>'s <c>RetainSeparateTask</c>)
+    /// is released or canceled mid-load.
+    /// </summary>
+    public static bool ShouldReleaseTokenContainerChild(bool childPresent, bool childReleased)
+    {
+        return childPresent && !childReleased;
+    }
+}
+
+/// <summary>
+/// Pure C# lifecycle owner for a single active bundle token bound to a view or spawned model
+/// (such as <c>PlayerBody.SlotView</c> or Hideout <c>StashItemModel</c>).
+/// Supports overlap-safe swaps where a newly retained token keeps shared bundles pinned across
+/// <c>DestroyCurrentModel()</c> / <c>CreateAndParent()</c> before the previous token is released.
+/// Thread-safe and zero-Unity so it can be verified directly in offline unit tests.
+/// </summary>
+internal sealed class OwnedTokenSlot<TToken> where TToken : class
+{
+    private readonly object _sync = new();
+    private TToken? _active;
+
+    public bool HasActive
+    {
+        get
+        {
+            lock (_sync)
+                return _active != null;
+        }
+    }
+
+    /// <summary>
+    /// Detaches and returns the currently active token prior to swapping models.
+    /// Leaving the slot empty during <c>DestroyCurrentModel()</c> ensures teardown postfixes do not
+    /// prematurely release either the previous token (held by the caller until swap finishes) or
+    /// the incoming token (not yet committed).
+    /// </summary>
+    public TToken? BeginSwapDetach()
+    {
+        lock (_sync)
+        {
+            TToken? prev = _active;
+            _active = null;
+            return prev;
+        }
+    }
+
+    /// <summary>
+    /// Commits <paramref name="newToken"/> as the active token and returns any unexpectedly
+    /// displaced token (for example, if a re-entrant call populated the slot mid-swap) so the
+    /// caller can release it without ever leaking a reference.
+    /// </summary>
+    public TToken? CommitActive(TToken? newToken)
+    {
+        lock (_sync)
+        {
+            TToken? displaced = _active;
+            if (ReferenceEquals(displaced, newToken))
+                return null;
+            _active = newToken;
+            return displaced;
+        }
+    }
+
+    /// <summary>
+    /// Unconditionally detaches and returns any currently active token for teardown release
+    /// (<c>DestroyCurrentModel</c>, <c>Dispose</c>, <c>OnDestroy</c>), regardless of feature toggles.
+    /// </summary>
+    public TToken? DetachActive()
+    {
+        lock (_sync)
+        {
+            TToken? active = _active;
+            _active = null;
+            return active;
+        }
+    }
+
+    /// <summary>
+    /// Atomically detaches the active token only if it is still reference-equal to <paramref name="expected"/>.
+    /// Used on exception rollback after committing a token before <c>CreateAndParent</c>: if a re-entrant
+    /// callback already replaced or detached the token, this leaves the newer state untouched and returns false.
+    /// </summary>
+    public bool TryDetachIfSame(TToken? expected)
+    {
+        if (expected == null)
+            return false;
+
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_active, expected))
+                return false;
+            _active = null;
+            return true;
+        }
+    }
 }

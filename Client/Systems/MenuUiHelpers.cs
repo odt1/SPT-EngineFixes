@@ -519,3 +519,77 @@ internal sealed class FastDelegateList<TDelegate> where TDelegate : Delegate
         }
     }
 }
+
+/// <summary>
+/// Pure C# (zero-Unity/EFT) helpers for <c>EFT.HandBook.Handbook.CreateNodeTree</c>,
+/// compiled into both ODT-EngineFixes and EngineFixes.Tests for exact differential parity testing.
+/// </summary>
+internal static class HandbookTreeHelper
+{
+    internal const int MaxTreeDepth = 1024;
+
+    /// <summary>
+    /// Computes the exact <c>HandbookNode.Category</c> array that vanilla
+    /// <c>HandbookExtensions.GetCategory(node, str = "")</c> produces for a child whose parent has
+    /// <paramref name="parentCategory"/> and <paramref name="parentName"/>.
+    /// Always allocates a distinct non-empty array per node (matching vanilla's <c>list.ToArray()</c>)
+    /// so callers mutating one node's array cannot alias siblings.
+    /// </summary>
+    internal static string[] BuildChildCategory(string[]? parentCategory, string? parentName)
+    {
+        int parentLen = parentCategory?.Length ?? 0;
+        bool appendName = !string.IsNullOrEmpty(parentName);
+        int totalLen = parentLen + (appendName ? 1 : 0);
+        if (totalLen == 0)
+            return Array.Empty<string>();
+
+        string[] result = new string[totalLen];
+        if (parentLen > 0)
+            Array.Copy(parentCategory!, 0, result, 0, parentLen);
+        if (appendName)
+            result[parentLen] = parentName!;
+        return result;
+    }
+
+    /// <summary>
+    /// Wires parent-child links in exact reverse insertion order (<c>count - 1</c> down to <c>0</c>),
+    /// replacing vanilla's <c>O(N^2)</c> <c>dictionary.ElementAt(num)</c> reverse loop with <c>O(N)</c>
+    /// array indexing while preserving identical orphan logging, cascading reverse removal, and
+    /// exception-removal semantics.
+    /// </summary>
+    internal static void WireParentsReverse<TNode>(
+        Dictionary<string, TNode> dictionary,
+        string[] orderedKeys,
+        TNode[] orderedNodes,
+        int count,
+        Func<TNode, string?> getParentId,
+        Action<TNode, TNode> addChildInitial,
+        Action<string>? logMissingParent)
+    {
+        for (int i = count - 1; i >= 0; i--)
+        {
+            string id = orderedKeys[i];
+            TNode node = orderedNodes[i];
+            string? parentId = getParentId(node);
+            if (string.IsNullOrEmpty(parentId))
+                continue;
+
+            try
+            {
+                if (dictionary.TryGetValue(parentId!, out TNode? parent) && parent != null)
+                {
+                    addChildInitial(parent, node);
+                }
+                else
+                {
+                    logMissingParent?.Invoke(id);
+                    dictionary.Remove(id);
+                }
+            }
+            catch (Exception)
+            {
+                dictionary.Remove(id);
+            }
+        }
+    }
+}
