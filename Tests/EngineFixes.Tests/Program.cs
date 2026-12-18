@@ -195,6 +195,11 @@ internal static class Program
 #if HAS_MONOMOD
         Run("BotAudioIlPatcher manipulators fail closed on foreign shapes & match live game IL", BotAndAudioTests.TestBotAudioIlManipulators);
 #endif
+        Run("ItemDatabasePolicy fingerprint is length + SHA-1 and rejects error-sized bodies", ItemDatabaseTests.TestFingerprint);
+        Run("ItemDatabasePolicy keeps the database only on two equal, known fingerprints", ItemDatabaseTests.TestReuseDecision);
+#if HAS_MONOMOD
+        Run("ItemDatabaseOpt item factory creation task flow matches live game IL", ItemDatabaseTests.TestItemFactoryCreationShapeLiveGame);
+#endif
         Run("MipFixes camera, GPU-driven & decal biases keep the texture quality term in every mode", MipFixesTests.TestStreamingBiasKeepsQualityTerm);
         Run("MipFixes GPU-driven floor never clears because of the mipmap limit", MipFixesTests.TestGpuDrivenFloorIgnoresMipmapLimitForClearing);
         Run("MipFixes decal resync expiry, copy compatibility & quad tree clamp", MipFixesTests.TestDecalResyncExpiryAndCopyRules);
@@ -2647,6 +2652,7 @@ internal static class Program
 
         using var asmCSharp = new PeMetaIndex(Path.Combine(managedDir, "Assembly-CSharp.dll"));
         using var sptCustom = new PeMetaIndex(Path.Combine(sptPluginsDir, "spt-custom.dll"));
+        using var sptCommon = new PeMetaIndex(Path.Combine(sptPluginsDir, "spt-common.dll"));
         using var unityCore = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.CoreModule.dll"));
         using var unityAudio = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.AudioModule.dll"));
         using var unityImgui = new PeMetaIndex(Path.Combine(managedDir, "UnityEngine.IMGUIModule.dll"));
@@ -3252,6 +3258,15 @@ internal static class Program
         CheckF(asmCSharp, "EFT.AssetsManager.BundlesManager", "_bundles");
         CheckF(asmCSharp, "EFT.AssetsManager.BundlesManager", "_loadBundleOperations");
         CheckF(sptCustom, "SPT.Custom.Utils.BundleManager", "Bundles");
+
+        // ItemDatabaseOpt
+        CheckM(asmCSharp, "EFT.ItemFactoryCreateOperation", "PrepareItemTemplatesForItemFactory", 2, new[] { "backendSession", "itemFactory" });
+        CheckM(asmCSharp, "EFT.ItemFactoryCreateOperation", "GetItemFactoryCreationTask", 2);
+        CheckM(asmCSharp, "EFT.ItemFactoryCreateOperation", "CreateItemFactory", 2);
+        CheckF(asmCSharp, "EFT.ItemFactoryCreateOperation", "_itemFactoryCreationTask");
+        CheckF(asmCSharp, "EFT.ItemFactory", "ItemTemplates");
+        CheckF(sptCommon, "SPT.Common.Http.RequestHandler", "HttpClient");
+        CheckM(sptCommon, "SPT.Common.Http.Client", "PostAsync", 3);
 
         Console.WriteLine($"       Verified {checkedCount} critical EFT/Unity/SPT PE metadata targets against live DLLs");
     }

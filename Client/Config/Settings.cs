@@ -185,6 +185,7 @@ internal static class Settings
     public static ConfigEntry<int> ExtraSceneLoadsInFlight = null!;
     public static ConfigEntry<bool> ParallelSceneLoading = null!;
     public static ConfigEntry<bool> SkipRedundantLoadingWork = null!;
+    public static ConfigEntry<bool> ReuseUnchangedItemDatabase = null!;
     public static ConfigEntry<bool> RemoveBotSpawnWaits = null!;
     public static ConfigEntry<int> AudioLoadingBatchSize = null!;
     public static ConfigEntry<SoundClipLoadingMode> SoundClipLoading = null!;
@@ -1085,6 +1086,15 @@ internal static class Settings
             + "Impact: Startup + loading time + CPU.\n"
             + "Safety: Lossless (identical scenes, bundles, shaders, spawn points, and real memory cleanups). Default: ON. Recommended: Keep ON.",
             70);
+
+        ReuseUnchangedItemDatabase = BindAdvanced(config, SectionLoading,
+            "Keep item database after raids when unchanged", true,
+            "After every raid the game downloads the complete item database from the SPT server again and rebuilds it, even though it almost never changes while the game is running (several seconds each time, more with large item mods).\n"
+            + "What it changes: Compares a fingerprint of the server item list with the one already loaded and keeps the loaded item database when they match.\n"
+            + "Impact: Loading time (shorter return to the menu after a raid).\n"
+            + "What to know: Any change to the list, or a failed or slow check, loads it the normal way. Left to SPT Speedups when that mod is installed.\n"
+            + "Safety: High. Default: ON. Recommended: Keep ON.",
+            68);
 
         RemoveBotSpawnWaits = BindAdvanced(config, SectionLoading,
             "Remove bot spawn waits and disk checks", true,
