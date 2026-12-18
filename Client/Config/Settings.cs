@@ -186,6 +186,7 @@ internal static class Settings
     public static ConfigEntry<bool> ParallelSceneLoading = null!;
     public static ConfigEntry<bool> SkipRedundantLoadingWork = null!;
     public static ConfigEntry<bool> ReuseUnchangedItemDatabase = null!;
+    public static ConfigEntry<bool> SinglePassMemoryCleanup = null!;
     public static ConfigEntry<bool> RemoveBotSpawnWaits = null!;
     public static ConfigEntry<int> AudioLoadingBatchSize = null!;
     public static ConfigEntry<SoundClipLoadingMode> SoundClipLoading = null!;
@@ -1095,6 +1096,15 @@ internal static class Settings
             + "What to know: Any change to the list, or a failed or slow check, loads it the normal way. Left to SPT Speedups when that mod is installed.\n"
             + "Safety: High. Default: ON. Recommended: Keep ON.",
             68);
+
+        SinglePassMemoryCleanup = BindAdvanced(config, SectionLoading,
+            "Skip repeated second pass in memory cleanups", true,
+            "Each time the game cleans up memory on a loading screen (while a raid loads and several times on the way back to the menu), it runs a full cleanup and then immediately a second full one. On a large modded heap every full cleanup freezes the game for a second or more.\n"
+            + "What it changes: Runs the first full cleanup only.\n"
+            + "Impact: Loading time (shorter raid loading and return to the menu).\n"
+            + "What to know: Memory that only becomes free once finalizers have run is released by the next cleanup instead.\n"
+            + "Safety: High. Default: ON. Recommended: Keep ON.",
+            67);
 
         RemoveBotSpawnWaits = BindAdvanced(config, SectionLoading,
             "Remove bot spawn waits and disk checks", true,

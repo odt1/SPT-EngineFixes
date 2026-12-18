@@ -3196,6 +3196,8 @@ internal static class Program
         CheckM(asmCSharp, "InGameMemoryManagement", "Collect", 5);
         CheckM(asmCSharp, "InGameMemoryManagement", "CollectAsync", 0);
         CheckM(asmCSharp, "InGameMemoryManagement", "GetTotalAllocatedMemoryGB", 0);
+        CheckM(asmCSharp, "InGameMemoryManagement", "get_Settings", 0);
+        CheckF(asmCSharp, "InGameMemoryManagement+MemoryManagementSettings", "AggressiveGC");
         CheckM(asmCSharp, "Diz.Resources.EasyBundle", "LoadingCoroutine", 0);
         CheckM(asmCSharp, "Diz.Jobs.JobScheduler", "Yield", 2);
         CheckM(asmCSharp, "ShadersFinder", "InitShadersDictionary", 0);
