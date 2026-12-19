@@ -28,6 +28,10 @@ namespace EngineFixes.Systems;
 /// two <c>GetTotalAllocatedMemoryGB</c> calls in <c>InGameMemoryManagement.Collect(5)</c> and
 /// <c>InGameMemoryManagement.CollectAsync()</c> (which force a full stop-the-world collection solely to log before/after
 /// heap size) become <c>GC.GetTotalMemory(false)</c> across cold boot, raid loads, and menu cleanups. EFT's units (MiB) are kept.</description></item>
+/// <item><description><b>Single-pass memory cleanup</b> (<see cref="Settings.SinglePassMemoryCleanup"/>), ported from SPT
+/// Speedups: the one <c>InGameMemoryManagement.Settings</c> read in <c>Collect(5)</c> only decides whether the "aggressive"
+/// second pass (<c>WaitForPendingFinalizers</c> plus another full blocking collection) follows <c>GC.Collect()</c>. It gets a
+/// copy with <c>AggressiveGC</c> cleared, so each cleanup collects once; the game's own settings are not changed.</description></item>
 /// <item><description><b>Bot profile preload delay</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): the single
 /// <c>Task.Delay(500)</c> in <c>BotProfileClient.LoadBots</c> becomes 1 ms while a raid loads.</description></item>
 /// <item><description><b>Missing <c>DebugBotData.txt</c> cache</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): a skipping
@@ -89,6 +93,7 @@ internal static class BotSpawnOpt
     private static volatile bool _markerMatched;
     private static bool _memoryMatched;
     private static bool _memoryAsyncMatched;
+    private static bool _cleanupPassMatched;
     private static bool _delayMatched;
 
     private static ManualLogSource? _log;
@@ -98,12 +103,14 @@ internal static class BotSpawnOpt
     private static bool _zonesPatched;
     private static bool _memoryPatched;
     private static bool _memoryAsyncPatched;
+    private static bool _cleanupPassPatched;
     private static bool _delayPatched;
     private static bool _debugCachePatched;
 
     // Live gates, recomputed by Apply() and cleared by a failing handler.
     private static volatile bool _zonesOn;
     private static volatile bool _memoryOn;
+    private static volatile bool _cleanupPassOn;
     private static volatile bool _delayOn;
     private static volatile bool _debugCacheOn;
 
@@ -122,24 +129,28 @@ internal static class BotSpawnOpt
         _markerMatched = false;
         _memoryMatched = false;
         _memoryAsyncMatched = false;
+        _cleanupPassMatched = false;
         _delayMatched = false;
 
         _zonesPatched = !YieldsSpawnZones() && TryInstall(nameof(InstallSpawnZones), InstallSpawnZones, harmony) && _markerMatched;
         _memoryPatched = TryInstall(nameof(InstallMemoryMeasurement), InstallMemoryMeasurement, harmony) && _memoryMatched;
         _memoryAsyncPatched = TryInstall(nameof(InstallAsyncMemoryMeasurement), InstallAsyncMemoryMeasurement, harmony) && _memoryAsyncMatched;
+        _cleanupPassPatched = TryInstall(nameof(InstallSinglePassCleanup), InstallSinglePassCleanup, harmony) && _cleanupPassMatched;
         _delayPatched = TryInstall(nameof(InstallProfileDelay), InstallProfileDelay, harmony) && _delayMatched;
         _debugCachePatched = TryInstall(nameof(InstallDebugDataCache), InstallDebugDataCache, harmony);
 
         // Both parts of RemoveBotSpawnWaits are ours; with neither left the setting does nothing.
         if (!_delayPatched && !_debugCachePatched)
             RuntimeGate.MarkUnavailable(Settings.RemoveBotSpawnWaits, "disabled: bot spawn wait targets not found");
+        if (!_cleanupPassPatched)
+            RuntimeGate.MarkUnavailable(Settings.SinglePassMemoryCleanup, "disabled: memory cleanup target not found");
 
         Apply();
 
         if (Settings.DetailedPatchLogging.Value)
         {
             log.LogInfo($"[BotSpawnOpt] Installed spawn zones={_zonesPatched}, memory measurement={_memoryPatched} (async={_memoryAsyncPatched}), "
-                + $"profile delay={_delayPatched}, debug data cache={_debugCachePatched}.");
+                + $"single-pass cleanup={_cleanupPassPatched}, profile delay={_delayPatched}, debug data cache={_debugCachePatched}.");
         }
     }
 
@@ -150,6 +161,7 @@ internal static class BotSpawnOpt
 
         _zonesOn = _zonesPatched && skipRedundant;
         _memoryOn = (_memoryPatched || _memoryAsyncPatched) && skipRedundant;
+        _cleanupPassOn = _cleanupPassPatched && FeatureOn(Settings.SinglePassMemoryCleanup);
         _delayOn = _delayPatched && removeWaits;
         _debugCacheOn = _debugCachePatched && removeWaits;
 
@@ -162,6 +174,7 @@ internal static class BotSpawnOpt
     {
         _zonesOn = false;
         _memoryOn = false;
+        _cleanupPassOn = false;
         _delayOn = false;
         _debugCacheOn = false;
         _debugFile = DebugBotDataFile.Unknown;
@@ -170,6 +183,7 @@ internal static class BotSpawnOpt
         _markerMatched = false;
         _memoryMatched = false;
         _memoryAsyncMatched = false;
+        _cleanupPassMatched = false;
         _delayMatched = false;
         _initialized = false;
     }
@@ -276,6 +290,17 @@ internal static class BotSpawnOpt
             ?? throw new MissingMethodException("InGameMemoryManagement.Collect(int, GCCollectionMode, bool, bool, bool)");
 
         ManipulatorInstaller.Patch(harmony, collect, typeof(BotSpawnOpt), nameof(CollectManipulator), () => _memoryMatched);
+    }
+
+    private static void InstallSinglePassCleanup(Harmony harmony)
+    {
+        MethodInfo collect = AccessTools.Method(
+                typeof(InGameMemoryManagement),
+                nameof(InGameMemoryManagement.Collect),
+                new[] { typeof(int), typeof(GCCollectionMode), typeof(bool), typeof(bool), typeof(bool) })
+            ?? throw new MissingMethodException("InGameMemoryManagement.Collect(int, GCCollectionMode, bool, bool, bool)");
+
+        ManipulatorInstaller.Patch(harmony, collect, typeof(BotSpawnOpt), nameof(CollectSettingsManipulator), () => _cleanupPassMatched);
     }
 
     private static void InstallAsyncMemoryMeasurement(Harmony harmony)
@@ -479,6 +504,34 @@ internal static class BotSpawnOpt
             il, typeof(InGameMemoryManagement).FullName!, nameof(InGameMemoryManagement.GetTotalAllocatedMemoryGB), 0, null, replacement, expected: 2) == 2;
         if (!_memoryAsyncMatched)
             _log?.LogWarning("[BotSpawnOpt] Non-collecting async memory measurement unavailable: expected two GetTotalAllocatedMemoryGB calls.");
+    }
+
+    // -------------------------------------------------------------------------
+    // Single-pass memory cleanup
+    // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Replacement for the <c>InGameMemoryManagement.Settings</c> read inside <c>Collect</c>. With <c>AggressiveGC</c> set
+    /// (the game's default) every cleanup runs <c>GC.Collect()</c>, waits for finalizers and then runs a second full
+    /// blocking collection. Boehm is not generational, so the second pass walks the whole heap again to free only what the
+    /// finalizers of the first pass released. The returned struct is a copy; <c>GCEnabled</c> and every other reader keep
+    /// seeing the game's own settings.
+    /// </summary>
+    private static InGameMemoryManagement.MemoryManagementSettings CleanupSettings()
+    {
+        InGameMemoryManagement.MemoryManagementSettings settings = InGameMemoryManagement.Settings;
+        if (_cleanupPassOn)
+            settings.AggressiveGC = false;
+        return settings;
+    }
+
+    private static void CollectSettingsManipulator(ILContext il)
+    {
+        MethodInfo replacement = AccessTools.Method(typeof(BotSpawnOpt), nameof(CleanupSettings));
+        _cleanupPassMatched = BotAudioIlPatcher.ReplaceCalls(
+            il, typeof(InGameMemoryManagement).FullName!, "get_" + nameof(InGameMemoryManagement.Settings), 0, null, replacement, expected: 1) == 1;
+        if (!_cleanupPassMatched)
+            _log?.LogWarning("[BotSpawnOpt] Single-pass memory cleanup unavailable: expected one InGameMemoryManagement.Settings read.");
     }
 
     // -------------------------------------------------------------------------

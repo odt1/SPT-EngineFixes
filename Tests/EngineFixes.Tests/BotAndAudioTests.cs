@@ -304,6 +304,20 @@ internal static class BotAndAudioTests
         Check(Apply(collect, il => BotAudioIlPatcher.ReplaceCalls(il, memory.FullName, "GetTotalAllocatedMemoryGB", 0, null, floatHook, 2)) == 2,
             "InGameMemoryManagement.Collect must contain exactly two GetTotalAllocatedMemoryGB calls");
 
+        // The single Settings read in Collect must only gate the aggressive second pass, or clearing AggressiveGC on the
+        // copy it gets would change more than that.
+        Instruction settingsRead = One(
+            collect.Body.Instructions.Where(i => i.Operand is MethodReference mr && mr.DeclaringType.FullName == memory.FullName && mr.Name == "get_Settings"),
+            "InGameMemoryManagement.Settings read in Collect");
+        Check(settingsRead.Next.OpCode == OpCodes.Ldfld && settingsRead.Next.Operand is FieldReference { Name: "AggressiveGC" }
+                && (settingsRead.Next.Next.OpCode == OpCodes.Brfalse || settingsRead.Next.Next.OpCode == OpCodes.Brfalse_S),
+            "the Settings read in InGameMemoryManagement.Collect must feed only the AggressiveGC branch");
+        Check(collect.Body.Instructions.Count(i => i.Operand is MethodReference mr && mr.DeclaringType.FullName == "System.GC" && mr.Name == "Collect") == 2,
+            "InGameMemoryManagement.Collect must contain the plain and the aggressive GC.Collect");
+        MethodInfo settingsHook = typeof(BotAndAudioTests).GetMethod(nameof(SampleHookSettings), BindingFlags.Static | BindingFlags.NonPublic)!;
+        Check(Apply(collect, il => BotAudioIlPatcher.ReplaceCalls(il, memory.FullName, "get_Settings", 0, null, settingsHook, 1)) == 1,
+            "InGameMemoryManagement.Collect must read InGameMemoryManagement.Settings exactly once");
+
         MethodDefinition collectAsync = One(
             One(memory.NestedTypes.Where(t => t.Name == "CG_CollectAsync"), "CollectAsync state machine")
                 .Methods.Where(m => m.Name == "MoveNext"),
@@ -341,6 +355,8 @@ internal static class BotAndAudioTests
     }
 
     private static float SampleHookFloat() => 0f;
+
+    private static object? SampleHookSettings() => null;
 
     private static object? SampleHookYield(int priority, object yield) => null;
 #endif
