@@ -218,6 +218,34 @@ internal static class ItemDatabaseTests
         }
     }
 
+    internal static void TestSourceInvariants()
+    {
+        string? dir = AppContext.BaseDirectory;
+        string? repoRoot = null;
+        for (int i = 0; i < 8 && dir != null; i++)
+        {
+            if (File.Exists(Path.Combine(dir, "Client", "Systems", "ItemDatabaseOpt.cs")))
+            {
+                repoRoot = dir;
+                break;
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        Check(repoRoot != null, "Could not locate Client/Systems/ItemDatabaseOpt.cs");
+
+        string itemDbSrc = File.ReadAllText(Path.Combine(repoRoot!, "Client", "Systems", "ItemDatabaseOpt.cs"));
+        Check(itemDbSrc.Contains("_activeCheckCts", StringComparison.Ordinal)
+            && itemDbSrc.Contains("CancelActiveCheck()", StringComparison.Ordinal)
+            && itemDbSrc.Contains("ct.Register(", StringComparison.Ordinal)
+            && itemDbSrc.Contains("ClearObservationIfGen(", StringComparison.Ordinal)
+            && itemDbSrc.Contains("_missedVanillaObservation", StringComparison.Ordinal),
+            "ItemDatabaseOpt must cancel in-flight checks with response disposal on Mono DeflateStream, guard observation clears by opGen, and support missed-observation streaming fallback");
+
+        string jsonSrc = File.ReadAllText(Path.Combine(repoRoot!, "Client", "Systems", "JsonPerfOpt.cs"));
+        Check(jsonSrc.Contains("EndsWith(\"/client/items\", StringComparison.Ordinal)", StringComparison.Ordinal),
+            "JsonPerfOpt must match /client/items by suffix for reverse-proxied WAN FIKA backends");
+    }
+
 #if HAS_MONOMOD
     /// <summary>
     /// ItemDatabaseOpt replaces <c>PrepareItemTemplatesForItemFactory</c> with "store a task that ends in the loaded factory

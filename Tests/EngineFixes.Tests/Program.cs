@@ -198,6 +198,7 @@ internal static class Program
         Run("ItemDatabasePolicy fingerprint is length + SHA-1 and rejects error-sized bodies", ItemDatabaseTests.TestFingerprint);
         Run("ItemDatabasePolicy streaming HTTP/zlib & UTF-8 string hashers match byte[] parity", ItemDatabaseTests.TestStreamingAndUtf8Fingerprints);
         Run("ItemDatabasePolicy keeps the database only on two equal, known fingerprints", ItemDatabaseTests.TestReuseDecision);
+        Run("ItemDatabaseOpt cancellation, generation, and proxy-path invariants", ItemDatabaseTests.TestSourceInvariants);
 #if HAS_MONOMOD
         Run("ItemDatabaseOpt item factory creation task flow matches live game IL", ItemDatabaseTests.TestItemFactoryCreationShapeLiveGame);
 #endif
@@ -4170,19 +4171,19 @@ internal static class Program
         Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: true),
             "D5 must never disable SSR on MainCamera with FTFX active");
         // Verify D4 rogue optic classification truth table directly:
-        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: true, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: true, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isNonLocalPlayerOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
             "D4 must block loose-loot OpticSight on Loot layer");
-        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: false, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: false, isNonLocalPlayerOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
             "D4 must block unmounted WeaponModPoolObject OpticSight without WeaponPrefab parent");
-        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: true, isAdjustableOptic: false, hasInitializedZoomHandler: true),
-            "D4 must block AI-bot-owned OpticSight");
-        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: false, isAdjustableOptic: true, hasInitializedZoomHandler: false),
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isNonLocalPlayerOwned: true, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+            "D4 must block non-local player (AI bot or FIKA ObservedPlayer) OpticSight");
+        Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isNonLocalPlayerOwned: false, isAdjustableOptic: true, hasInitializedZoomHandler: false),
             "D4 must block uninitialized adjustable ScopeZoomHandler OpticSight");
-        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: false, isAdjustableOptic: true, hasInitializedZoomHandler: true),
+        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isNonLocalPlayerOwned: false, isAdjustableOptic: true, hasInitializedZoomHandler: true),
             "D4 must allow initialized local-player adjustable OpticSight (e.g. March Shorty 1-8x24)");
-        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
-            "D4 must allow standard local-player / FIKA Spectator mounted OpticSight");
-        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: true, hasWeaponPrefabParent: true, isNonLocalPlayerOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
+            "D4 must allow standard local-player mounted OpticSight");
+        Assert(!OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: false, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isNonLocalPlayerOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
             "D4 must not block standalone custom non-loot non-pool OpticSight mods");
         string opticWithoutGuid = opticSrc.Replace("com.Shibatsu.DynamicExternalResolution", string.Empty, StringComparison.Ordinal);
         Assert(!opticWithoutGuid.Contains("Shibatsui", StringComparison.OrdinalIgnoreCase)
@@ -4205,11 +4206,14 @@ internal static class Program
             && raidSrc.Contains("IsPlayerTrulyDead", StringComparison.Ordinal),
             "RaidFixes must track true death via PlayerOnDeadPrefix / IsPlayerTrulyDead so FIKA Revive downed players are not soft-locked");
         Assert(raidSrc.Contains("ClientAirDropReturnToPoolPrefix", StringComparison.Ordinal)
+            && raidSrc.Contains("HasDestroyedRenderer", StringComparison.Ordinal)
             && raidSrc.Contains("PruneDestroyedTriggerChildren", StringComparison.Ordinal)
+            && raidSrc.Contains("onStack", StringComparison.Ordinal)
+            && !raidSrc.Contains("PruneVisitedTriggerGroupIds", StringComparison.Ordinal)
             && raidSrc.Contains("EnvironmentManagerTryFindTriggerFinalizer", StringComparison.Ordinal)
             && !raidSrc.Contains("IndoorTriggerCheckPrefix", StringComparison.Ordinal)
             && !raidSrc.Contains("TriggerGroupCheckPrefix", StringComparison.Ordinal),
-            "RaidFixes must guard ClientAirDrop.ReturnToPool and use root pruning/finalizers without per-node Check hooks");
+            "RaidFixes must guard ClientAirDrop.ReturnToPool (including destroyed renderers) and use local DAG/cycle-safe root pruning/finalizers without per-node Check hooks");
 
         // 5. Same-frame WeaponPrefab LIFO pool safety: DestroyImmediate for Joint/Rigidbody prevents handing a dying
         //    Rigidbody to LootItem.CreateLootWithRigidbody when discarding a corpse's weapon.
@@ -4315,8 +4319,21 @@ internal static class Program
             && decalSrc.Contains("PasteProjectorPrefix", StringComparison.Ordinal)
             && decalSrc.Contains("DestroyDynamicDecalsPrefix", StringComparison.Ordinal)
             && decalSrc.Contains("FallbackVanillaClones", StringComparison.Ordinal)
-            && decalSrc.Contains("ReclaimFallbackVanillaClones", StringComparison.Ordinal),
-            "DynamicDecalOpt must keep GetDynamicDecal postfix-only (FumsCustoms transpiler safe), honor __runOriginal at Priority.Last (DERP safe), use MaterialPropertyBlock with fallback clone reclamation, isolate per-renderer UV cleanup, and coalesce PasteProjectorIntoMiddle");
+            && decalSrc.Contains("ReclaimFallbackVanillaClones", StringComparison.Ordinal)
+            && decalSrc.Contains("_lastGate", StringComparison.Ordinal)
+            && decalSrc.Contains("ClearAllCameraDynamicBuffersAndDirty", StringComparison.Ordinal)
+            && decalSrc.Contains("LastAllowHdr", StringComparison.Ordinal)
+            && decalSrc.Contains("!ReferenceEquals(d, null)", StringComparison.Ordinal),
+            "DynamicDecalOpt must keep GetDynamicDecal postfix-only (FumsCustoms transpiler safe), honor __runOriginal at Priority.Last (DERP safe), gate Apply transitions with _lastGate, clear camera CommandBuffers before reclaiming clones, track allowHDR changes, clean destroyed decal IDs via ReferenceEquals, and coalesce PasteProjectorIntoMiddle");
+
+        string dsqSrc = File.ReadAllText(Path.Combine(systemsDir, "DistantShadowQualityOpt.cs"));
+        Assert(dsqSrc.Contains("ReferenceEqualityComparer<DistantShadow>", StringComparison.Ordinal)
+            && dsqSrc.Contains("ReferenceEqualityComparer<Material>", StringComparison.Ordinal),
+            "DistantShadowQualityOpt must key Unity Object dictionaries with ReferenceEqualityComparer (fake-null safe)");
+
+        string combatSrc = File.ReadAllText(Path.Combine(systemsDir, "CombatLoopOpt.cs"));
+        Assert(Regex.Matches(combatSrc, @"bool __runOriginal").Count >= 6,
+            "CombatLoopOpt hot prefixes must accept and honor bool __runOriginal");
         Assert(!Regex.IsMatch(decalCode, @"CullingGroupSphereIndex\s*=\s*(i|slotIdx)\b"),
             "DynamicDecalOpt must NEVER write slot indices > 0 into CullingGroupSphereIndex (vanilla SetMaxDynamicDecals never resizes _dynamicDecalsBoundingSpheres)");
 

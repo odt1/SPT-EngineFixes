@@ -10,7 +10,7 @@ using Mono.Cecil;
 namespace EngineFixes.Tests;
 
 /// <summary>
-/// Offline unit tests and live Assembly-CSharp.dll / Meta.XR.Audio.dll PE verification for Wave 5C
+/// Offline unit tests and live Assembly-CSharp.dll PE verification for Wave 5C
 /// (<see cref="CombatLoopPolicy"/> and <see cref="CombatLoopOpt"/>).
 /// </summary>
 internal static class CombatLoopTests

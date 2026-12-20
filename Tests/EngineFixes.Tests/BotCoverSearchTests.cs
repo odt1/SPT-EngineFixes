@@ -1419,6 +1419,7 @@ internal static class BotCoverSearchTests
         pe.RequireField("BotVoxelesPersonalData", "_data");
         pe.RequireMethod("BotVoxelesPersonalData", "Activate", 1, new[] { "data" });
         pe.RequireField("AICoversData", "Voxels");
+        pe.RequireField("AIVoxelesData", "VoxelesArray");
         pe.RequireMethod("EFT.BotOwner", "get_BotState", 0);
         pe.RequireMethod("EFT.BotOwner", "get_VoxelesPersonalData", 0);
         pe.RequireMethod("EFT.BotOwner", "get_StartCorePoint", 0);
@@ -1426,6 +1427,8 @@ internal static class BotCoverSearchTests
         pe.RequireMethod("EFT.BotOwner", "get_Profile", 0);
         pe.RequireField("EFT.BotOwner", "Memory");
         pe.RequireField("EFT.BotMemory", "BotCurrentCoverInfo");
+        pe.RequireMethod("EFT.Player", "get_PlayerBones", 0);
+        pe.RequireField("PlayerBones", "BodyTransform");
 
         // 2B: AICoreController dead-bot leak fix
         pe.RequireMethod("AICoreController", "Update", 0);
@@ -1456,11 +1459,14 @@ internal static class BotCoverSearchTests
             && src.Contains("owner.BotState != EBotState.Active", StringComparison.Ordinal)
             && src.Contains("owner.VoxelesPersonalData._data", StringComparison.Ordinal)
             && src.Contains("coversData.Voxels != null", StringComparison.Ordinal)
+            && src.Contains("coversData.Voxels.VoxelesArray != null", StringComparison.Ordinal)
+            && src.Contains("owner.GetPlayer.PlayerBones == null", StringComparison.Ordinal)
+            && src.Contains("owner.GetPlayer.PlayerBones.BodyTransform == null", StringComparison.Ordinal)
             && src.Contains("owner.Memory.BotCurrentCoverInfo == null", StringComparison.Ordinal)
             && src.Contains("owner.StartCorePoint == null", StringComparison.Ordinal),
-            "BotCoverSearchOpt must guard BotState == Active, VoxelesPersonalData._data.Voxels, Memory.BotCurrentCoverInfo, and StartCorePoint before entering the fast path");
+            "BotCoverSearchOpt must guard BotState == Active, VoxelesPersonalData._data.Voxels.VoxelesArray, PlayerBones.BodyTransform, Memory.BotCurrentCoverInfo, and StartCorePoint before entering the fast path");
 
-        // Verify vanilla GetStartPoint runs BEFORE the RuntimeGate.Fail try block in both prefixes.
+        // Verify vanilla GetStartPoint runs BEFORE the RuntimeGate.Fail try block in both prefixes (including pass 1).
         int getCoverIdx = src.IndexOf("private static bool GetCoverPrefix(", StringComparison.Ordinal);
         int getCoverStartIdx = src.IndexOf("CoverFindGraphFunc.GetStartPoint(botInfo, data.CenterPos", getCoverIdx, StringComparison.Ordinal);
         int getCoverTryIdx = src.IndexOf("\n        try\r\n", getCoverIdx, StringComparison.Ordinal);
@@ -1469,10 +1475,15 @@ internal static class BotCoverSearchTests
             "GetCoverPrefix must call vanilla GetStartPoint before entering its RuntimeGate.Fail try/catch block");
 
         int getClosestIdx = src.IndexOf("private static bool GetClosestPointPrefix(", StringComparison.Ordinal);
-        int getClosestStartIdx = src.IndexOf("CoverFindGraphFunc.GetStartPoint(bot.CoverSearchInfo, pos", getClosestIdx, StringComparison.Ordinal);
-        int getClosestTryIdx = src.IndexOf("\n        try\r\n", getClosestIdx, StringComparison.Ordinal);
-        if (getClosestTryIdx < 0) getClosestTryIdx = src.IndexOf("\n        try\n", getClosestIdx, StringComparison.Ordinal);
-        Assert(getClosestIdx >= 0 && getClosestStartIdx > getClosestIdx && getClosestTryIdx > getClosestStartIdx,
-            "GetClosestPointPrefix must call vanilla GetStartPoint before entering its RuntimeGate.Fail try/catch block");
+        int runClosestPassIdx = src.IndexOf("private static CustomNavigationPoint? RunClosestPointPass(", getClosestIdx, StringComparison.Ordinal);
+        int getClosestStartIdx = src.IndexOf("CoverFindGraphFunc.GetStartPoint(searchInfo, pos", getClosestIdx, StringComparison.Ordinal);
+        int getClosestTryIdx = src.IndexOf("\n            try\r\n", getClosestIdx, StringComparison.Ordinal);
+        if (getClosestTryIdx < 0) getClosestTryIdx = src.IndexOf("\n            try\n", getClosestIdx, StringComparison.Ordinal);
+        Assert(getClosestIdx >= 0 && runClosestPassIdx > getClosestIdx && getClosestStartIdx > getClosestIdx && getClosestTryIdx > getClosestStartIdx && getClosestTryIdx < runClosestPassIdx,
+            "GetClosestPointPrefix must call vanilla GetStartPoint outside RuntimeGate.Fail try/catch for both pass 0 and pass 1");
+        int nextSectionIdx = src.IndexOf("private static bool CanIHidePrefix(", runClosestPassIdx, StringComparison.Ordinal);
+        Assert(nextSectionIdx > runClosestPassIdx
+            && !src.Substring(runClosestPassIdx, nextSectionIdx - runClosestPassIdx).Contains("GetStartPoint(", StringComparison.Ordinal),
+            "RunClosestPointPass must not invoke vanilla GetStartPoint inside RuntimeGate.Fail try/catch");
     }
 }

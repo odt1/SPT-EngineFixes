@@ -71,6 +71,11 @@ internal static class ItemDatabaseOpt
     private static int _awaitingObservedGen;
     private static int _observedGen;
     private static string? _observedFingerprint;
+    private static bool _missedVanillaObservation;
+
+    // Active cancellation token for an in-flight post-raid fingerprint check so toggle-OFF, supersede,
+    // or Shutdown cancels immediately instead of waiting up to FingerprintTimeoutMs.
+    private static CancellationTokenSource? _activeCheckCts;
 
     // Fingerprint of the list behind the factory the game holds. Compared and replaced on the main thread only; a load
     // started anywhere else or while disabled clears it.
@@ -197,9 +202,10 @@ internal static class ItemDatabaseOpt
 
         if (!on)
         {
-            // Cancel any in-flight check, but keep _loadedFingerprint/_observedFingerprint so mid-raid A/B toggles
-            // ("Disable all fixes" ON -> OFF) do not force a slow reload when no item database load happened while OFF.
+            // Cancel any in-flight check immediately, but keep _loadedFingerprint/_observedFingerprint so mid-raid A/B
+            // toggles ("Disable all fixes" ON -> OFF) do not force a slow reload when no item database load happened while OFF.
             Interlocked.Increment(ref _disableEpoch);
+            CancelActiveCheck();
         }
         else if (!_wasOn)
         {
@@ -221,7 +227,9 @@ internal static class ItemDatabaseOpt
         _fetchFingerprint = null;
         _opGeneration++;
         Interlocked.Increment(ref _disableEpoch);
+        CancelActiveCheck();
         ForgetAll();
+        _log = null;
         _initialized = false;
     }
 
@@ -264,14 +272,25 @@ internal static class ItemDatabaseOpt
         _on = false;
         _wasOn = false;
         Interlocked.Increment(ref _disableEpoch);
+        CancelActiveCheck();
         ForgetAll();
         RuntimeGate.MarkUnavailable(Settings.ReuseUnchangedItemDatabase, reason);
+    }
+
+    private static void CancelActiveCheck()
+    {
+        CancellationTokenSource? active = Interlocked.Exchange(ref _activeCheckCts, null);
+        if (active != null)
+        {
+            try { active.Cancel(); } catch { }
+        }
     }
 
     private static void ForgetAll()
     {
         _loadedFingerprint = null;
         _checkStopped = false;
+        _missedVanillaObservation = false;
         ClearObservation();
     }
 
@@ -282,6 +301,20 @@ internal static class ItemDatabaseOpt
         {
             _observedGen = 0;
             _observedFingerprint = null;
+        }
+    }
+
+    private static void ClearObservationIfGen(int expectedGen)
+    {
+        lock (ObserveLock)
+        {
+            if (Volatile.Read(ref _awaitingObservedGen) == expectedGen)
+                Volatile.Write(ref _awaitingObservedGen, 0);
+            if (_observedGen == expectedGen)
+            {
+                _observedGen = 0;
+                _observedFingerprint = null;
+            }
         }
     }
 
@@ -429,6 +462,14 @@ internal static class ItemDatabaseOpt
                     throw new HttpRequestException($"HTTP {(int)response.StatusCode} {response.StatusCode}");
 
                 using Stream stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                // Mono's DeflateStream.ReadAsync falls back to blocking native ReadZStream and ignores ct;
+                // disposing the response on cancellation closes the underlying socket stream immediately.
+                using CancellationTokenRegistration cancelReg = ct.Register(
+                    static s =>
+                    {
+                        try { ((IDisposable)s!).Dispose(); } catch { }
+                    },
+                    response);
                 return await ItemDatabasePolicy.FingerprintHttpStreamAsync(stream, ct).ConfigureAwait(false);
             };
         }
@@ -452,6 +493,7 @@ internal static class ItemDatabaseOpt
 
         int prevGen = _opGeneration;
         int opGen = ++_opGeneration;
+        CancelActiveCheck();
 
         if (!_on || _checkStopped)
         {
@@ -482,11 +524,17 @@ internal static class ItemDatabaseOpt
             Task<string?>? loadedFingerprint = ResolveLoadedFingerprint(prevGen);
             if (loaded?.ItemTemplates == null || loadedFingerprint == null)
             {
+                // If we armed vanilla observation on the previous load and EFT successfully produced a loaded
+                // factory without ParseResponseToText firing for /client/items (e.g. non-standard proxy or cache),
+                // fall back to a bounded streaming fetch so subsequent post-raid checks still reuse cleanly.
+                if (loaded?.ItemTemplates != null && prevGen > 0 && Volatile.Read(ref _awaitingObservedGen) == prevGen)
+                    _missedVanillaObservation = true;
+
                 // Nothing to compare with yet (cold boot or first load after toggling ON): let vanilla load the list.
                 // When ParseResponseToText is hooked, observe EFT's own /client/items response directly (zero extra HTTP);
                 // otherwise fall back to a bounded streaming fetch alongside vanilla.
                 _loadedFingerprint = null;
-                if (JsonPerfOpt.ParseResponseHooked)
+                if (JsonPerfOpt.ParseResponseHooked && !_missedVanillaObservation)
                 {
                     ArmVanillaObservation(opGen);
                 }
@@ -529,6 +577,12 @@ internal static class ItemDatabaseOpt
 
         Func<CancellationToken, Task<string?>> fetch = _fetchFingerprint!;
         using var cts = new CancellationTokenSource(ItemDatabasePolicy.FingerprintTimeoutMs);
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _activeCheckCts, cts);
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch { }
+        }
+
         Task<string?> serverTask = Task.Run(() => fetch(cts.Token));
         Observe(serverTask);
 
@@ -559,6 +613,10 @@ internal static class ItemDatabaseOpt
         {
             failure = ex.GetBaseException().Message;
         }
+        finally
+        {
+            Interlocked.CompareExchange(ref _activeCheckCts, null, cts);
+        }
 
         // Back on the main thread: the awaits above captured Unity's synchronization context.
         // If a newer PrepareItemTemplatesForItemFactory call superseded us while awaiting, bail without touching state
@@ -587,7 +645,7 @@ internal static class ItemDatabaseOpt
                     // Clear before awaiting so a failed CreateItemFactory never leaves _loadedFingerprint or an
                     // observed response claiming the new list.
                     _loadedFingerprint = null;
-                    if (JsonPerfOpt.ParseResponseHooked)
+                    if (JsonPerfOpt.ParseResponseHooked && !_missedVanillaObservation)
                         ArmVanillaObservation(opGen);
                     _log?.LogInfo($"{LogTag} Server item list changed; loading the item database again.");
                     ItemFactory reloaded;
@@ -597,7 +655,7 @@ internal static class ItemDatabaseOpt
                     }
                     catch
                     {
-                        ClearObservation();
+                        ClearObservationIfGen(opGen);
                         throw;
                     }
                     if (reloaded != null
@@ -612,7 +670,7 @@ internal static class ItemDatabaseOpt
                     }
                     else
                     {
-                        ClearObservation();
+                        ClearObservationIfGen(opGen);
                     }
                     return reloaded!;
 

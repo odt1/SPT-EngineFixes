@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using BepInEx.Logging;
 using EngineFixes.Config;
 using EngineFixes.Core;
@@ -53,9 +54,18 @@ internal static class DistantShadowQualityOpt
     private static Vector4[][]? _uniformTaps;
     private static Vector4[][]? _gaussTaps;
 
-    private static readonly Dictionary<DistantShadow, DistantShadowResolutionState> ResStates = new();
+    // UnityEngine.Object overrides Equals() so any two destroyed ("fake-null") objects compare equal,
+    // which can conflate distinct destroyed keys in Dictionary<T, V>. Reference equality is immune.
+    private sealed class ReferenceEqualityComparer<T> : IEqualityComparer<T> where T : class
+    {
+        public static readonly ReferenceEqualityComparer<T> Instance = new();
+        public bool Equals(T? x, T? y) => ReferenceEquals(x, y);
+        public int GetHashCode(T obj) => RuntimeHelpers.GetHashCode(obj);
+    }
+
+    private static readonly Dictionary<DistantShadow, DistantShadowResolutionState> ResStates = new(ReferenceEqualityComparer<DistantShadow>.Instance);
     private static readonly List<DistantShadow> DeadShadows = new();
-    private static readonly Dictionary<Material, Material> ClonedMaterials = new();
+    private static readonly Dictionary<Material, Material> ClonedMaterials = new(ReferenceEqualityComparer<Material>.Instance);
     private static readonly List<Material> DeadMaterials = new();
     private static readonly Dictionary<CommandBuffer, MaskRecording> Recordings = new();
     private static readonly List<KeyValuePair<CommandBuffer, MaskRecording>> PendingRestores = new();

@@ -325,13 +325,17 @@ internal static class BotCoverSearchOpt
             || owner.Memory.BotCurrentCoverInfo == null
             || owner.VoxelesPersonalData == null
             || owner.GetPlayer == null
+            || owner.GetPlayer.PlayerBones == null
+            || owner.GetPlayer.PlayerBones.BodyTransform == null
             || owner.Profile?.Info?.Settings == null)
         {
             return false;
         }
 
         AICoversData? coversData = owner.VoxelesPersonalData._data;
-        return coversData != null && coversData.Voxels != null;
+        return coversData != null
+            && coversData.Voxels != null
+            && coversData.Voxels.VoxelesArray != null;
     }
 
     // =========================================================================
@@ -1004,176 +1008,177 @@ internal static class BotCoverSearchOpt
             return true;
         }
 
-        // Run unmodified vanilla GetStartPoint outside EngineFixes' RuntimeGate.Fail boundary
-        // so any vanilla voxel/graph exception (e.g. out-of-bounds null voxelSafe) propagates
-        // directly to the caller's catch block identically to vanilla.
-        _ = bot.StartCorePoint.ConnectionGroupId;
-        GroupPoint? initialStartPoint = CoverFindGraphFunc.GetStartPoint(bot.CoverSearchInfo, pos, out _);
-
-        try
-        {
-            _inClosestSearch = true;
-            try
-            {
-                __result = RunClosestPointFast(__instance, bot, pos, noRestrictions, goodFunc, maxIterations, initialStartPoint);
-                ClosestSearchesFast++;
-                return false;
-            }
-            finally
-            {
-                _inClosestSearch = false;
-                _closestHeap.Clear();
-            }
-        }
-        catch (Exception ex)
-        {
-            RuntimeGate.Fail(Settings.OptimizeBotCoverSearch, ex, "CoverFindGraphFunc.GetClosestPoint");
-            return true;
-        }
-    }
-
-    private static CustomNavigationPoint? RunClosestPointFast(
-        CoverFindGraphFunc finder,
-        BotOwner bot,
-        Vector3 pos,
-        bool noRestrictions,
-        Func<GroupPoint, bool>? goodFunc,
-        int maxIterations,
-        GroupPoint? initialStartPoint)
-    {
-        int botId = bot.Id;
-        BotCoverSearchInfo searchInfo = bot.CoverSearchInfo;
-        finder._doFullLogs = false;
-
         // Pass 0: caller's requested parameters.
         // Pass 1 (only if pass 0 failed and !curNoRestrictions): exact equivalent of CoverFindGraphFunc.cs:134
         // recursive call GetClosestPoint(bot, pos, noRestrictions: true, null, printErrorLogsIfFail: false, maxIterations: 1000).
+        // Run unmodified vanilla GetStartPoint outside EngineFixes' RuntimeGate.Fail boundary on BOTH passes
+        // so any vanilla voxel/graph exception (e.g. out-of-bounds null voxelSafe) propagates directly to
+        // the caller's catch block identically to vanilla.
+        _ = bot.StartCorePoint.ConnectionGroupId;
+        BotCoverSearchInfo searchInfo = bot.CoverSearchInfo;
+        bool curNoRestrictions = noRestrictions || goodFunc == null;
+        Func<GroupPoint, bool>? curGoodFunc = goodFunc;
+        int curMaxIterations = maxIterations;
+
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            bool curNoRestrictions = attempt == 0 ? noRestrictions : true;
-            Func<GroupPoint, bool>? curGoodFunc = attempt == 0 ? goodFunc : null;
-            int curMaxIterations = attempt == 0 ? maxIterations : BotCoverSearchMath.ClosestPointHardIterationCap;
+            GroupPoint? startPoint = CoverFindGraphFunc.GetStartPoint(searchInfo, pos, out _);
 
-            if (curGoodFunc == null)
+            try
             {
-                curNoRestrictions = true;
-            }
-
-            GroupPoint? startPoint = attempt == 0
-                ? initialStartPoint
-                : CoverFindGraphFunc.GetStartPoint(searchInfo, pos, out _);
-            GroupPoint? safeCover = null;
-            float lastPower = float.MaxValue;
-            int iteration = 0;
-
-            if (startPoint != null)
-            {
-                if (startPoint.IsFreeById(botId)
-                    && !startPoint.IsSpotted
-                    && (curNoRestrictions || curGoodFunc!(startPoint)))
+                _inClosestSearch = true;
+                try
                 {
-                    finder._iteration = 0;
-                    finder._safeCover = null;
-                    finder._lastPower = float.MaxValue;
-                    return startPoint.GetById(botId);
+                    CustomNavigationPoint? found = RunClosestPointPass(
+                        __instance,
+                        bot,
+                        pos,
+                        curNoRestrictions,
+                        curGoodFunc,
+                        curMaxIterations,
+                        startPoint);
+                    if (found != null || curNoRestrictions)
+                    {
+                        __result = found;
+                        ClosestSearchesFast++;
+                        return false;
+                    }
                 }
-
-                // Exact iterative equivalent of CoverFindGraphFunc.CheckPointAndAddMore(..., noRestrictions: false, ...):
-                // - Uses _closestChecked ONLY (no _atCheckList), so duplicate heap entries are pushed on
-                //   neighbor expansion AND on entry via TryAdd(curUsingPoint, pos).
-                // - Duplicate pops from _closestHeap increment iteration just like vanilla.
-                // - Stops when iteration > min(curMaxIterations, 1000).
-                _closestChecked.Reset();
-                _closestHeap.Clear();
-
-                int limit = BotCoverSearchMath.GetClosestPointIterationLimit(curMaxIterations);
-                GroupPoint curUsingPoint = startPoint;
-
-                while (true)
+                finally
                 {
-                    iteration++;
-                    if (iteration > limit)
-                    {
-                        break;
-                    }
-
-                    int curId = curUsingPoint.Id;
-                    if (_closestChecked.Contains(curId))
-                    {
-                        if (_closestHeap.Count > 0)
-                        {
-                            curUsingPoint = _closestHeap.PopPoint();
-                            continue;
-                        }
-                        break;
-                    }
-
-                    // Vanilla line 215 calls TryAdd(curUsingPoint, pos), pushing curUsingPoint onto the list.
-                    float curPower = 1f / (curUsingPoint._position - pos).sqrMagnitude;
-                    _closestHeap.Push(curUsingPoint, curPower);
-
-                    // Vanilla line 119 always passes noRestrictions: false to CheckPointAndAddMore,
-                    // so IsFreeById(botId) is always required inside the search loop.
-                    if (curGoodFunc == null || curGoodFunc(curUsingPoint))
-                    {
-                        if (curUsingPoint.IsFreeById(botId))
-                        {
-                            finder._iteration = iteration;
-                            finder._safeCover = null;
-                            finder._lastPower = lastPower;
-                            return curUsingPoint.GetById(botId);
-                        }
-                    }
-
-                    if (!curUsingPoint.IsSpotted && curUsingPoint.IsFreeById(botId))
-                    {
-                        float num = Mathf.Abs(BestSafeCoverSqrDist - (curUsingPoint._position - pos).sqrMagnitude);
-                        if (num < lastPower)
-                        {
-                            lastPower = num;
-                            safeCover = curUsingPoint;
-                        }
-                    }
-
-                    _closestChecked.TryAdd(curId);
-
-                    List<GroupPointWay> ways = curUsingPoint.NeighbourhoodsWays;
-                    int wayCount = ways.Count;
-                    for (int i = 0; i < wayCount; i++)
-                    {
-                        GroupPoint target = ways[i].Target;
-                        if (!_closestChecked.Contains(target.Id))
-                        {
-                            float p = 1f / (target._position - pos).sqrMagnitude;
-                            _closestHeap.Push(target, p);
-                        }
-                    }
-
-                    if (_closestHeap.Count == 0)
-                    {
-                        break;
-                    }
-
-                    curUsingPoint = _closestHeap.PopPoint();
+                    _inClosestSearch = false;
+                    _closestHeap.Clear();
                 }
             }
-
-            finder._iteration = iteration;
-            finder._safeCover = null;
-            finder._lastPower = lastPower;
-
-            if (safeCover != null)
+            catch (Exception ex)
             {
-                return safeCover.GetById(botId);
+                RuntimeGate.Fail(Settings.OptimizeBotCoverSearch, ex, "CoverFindGraphFunc.GetClosestPoint");
+                return true;
             }
 
-            if (curNoRestrictions)
+            curNoRestrictions = true;
+            curGoodFunc = null;
+            curMaxIterations = BotCoverSearchMath.ClosestPointHardIterationCap;
+        }
+
+        __result = null;
+        ClosestSearchesFast++;
+        return false;
+    }
+
+    private static CustomNavigationPoint? RunClosestPointPass(
+        CoverFindGraphFunc finder,
+        BotOwner bot,
+        Vector3 pos,
+        bool curNoRestrictions,
+        Func<GroupPoint, bool>? curGoodFunc,
+        int curMaxIterations,
+        GroupPoint? startPoint)
+    {
+        int botId = bot.Id;
+        finder._doFullLogs = false;
+
+        GroupPoint? safeCover = null;
+        float lastPower = float.MaxValue;
+        int iteration = 0;
+
+        if (startPoint != null)
+        {
+            if (startPoint.IsFreeById(botId)
+                && !startPoint.IsSpotted
+                && (curNoRestrictions || curGoodFunc!(startPoint)))
             {
-                return null;
+                finder._iteration = 0;
+                finder._safeCover = null;
+                finder._lastPower = float.MaxValue;
+                return startPoint.GetById(botId);
+            }
+
+            // Exact iterative equivalent of CoverFindGraphFunc.CheckPointAndAddMore(..., noRestrictions: false, ...):
+            // - Uses _closestChecked ONLY (no _atCheckList), so duplicate heap entries are pushed on
+            //   neighbor expansion AND on entry via TryAdd(curUsingPoint, pos).
+            // - Duplicate pops from _closestHeap increment iteration just like vanilla.
+            // - Stops when iteration > min(curMaxIterations, 1000).
+            _closestChecked.Reset();
+            _closestHeap.Clear();
+
+            int limit = BotCoverSearchMath.GetClosestPointIterationLimit(curMaxIterations);
+            GroupPoint curUsingPoint = startPoint;
+
+            while (true)
+            {
+                iteration++;
+                if (iteration > limit)
+                {
+                    break;
+                }
+
+                int curId = curUsingPoint.Id;
+                if (_closestChecked.Contains(curId))
+                {
+                    if (_closestHeap.Count > 0)
+                    {
+                        curUsingPoint = _closestHeap.PopPoint();
+                        continue;
+                    }
+                    break;
+                }
+
+                // Vanilla line 215 calls TryAdd(curUsingPoint, pos), pushing curUsingPoint onto the list.
+                float curPower = 1f / (curUsingPoint._position - pos).sqrMagnitude;
+                _closestHeap.Push(curUsingPoint, curPower);
+
+                // Vanilla line 119 always passes noRestrictions: false to CheckPointAndAddMore,
+                // so IsFreeById(botId) is always required inside the search loop.
+                if (curGoodFunc == null || curGoodFunc(curUsingPoint))
+                {
+                    if (curUsingPoint.IsFreeById(botId))
+                    {
+                        finder._iteration = iteration;
+                        finder._safeCover = null;
+                        finder._lastPower = lastPower;
+                        return curUsingPoint.GetById(botId);
+                    }
+                }
+
+                if (!curUsingPoint.IsSpotted && curUsingPoint.IsFreeById(botId))
+                {
+                    float num = Mathf.Abs(BestSafeCoverSqrDist - (curUsingPoint._position - pos).sqrMagnitude);
+                    if (num < lastPower)
+                    {
+                        lastPower = num;
+                        safeCover = curUsingPoint;
+                    }
+                }
+
+                _closestChecked.TryAdd(curId);
+
+                List<GroupPointWay> ways = curUsingPoint.NeighbourhoodsWays;
+                int wayCount = ways.Count;
+                for (int i = 0; i < wayCount; i++)
+                {
+                    GroupPoint target = ways[i].Target;
+                    if (!_closestChecked.Contains(target.Id))
+                    {
+                        float p = 1f / (target._position - pos).sqrMagnitude;
+                        _closestHeap.Push(target, p);
+                    }
+                }
+
+                if (_closestHeap.Count == 0)
+                {
+                    break;
+                }
+
+                curUsingPoint = _closestHeap.PopPoint();
             }
         }
 
-        return null;
+        finder._iteration = iteration;
+        finder._safeCover = null;
+        finder._lastPower = lastPower;
+
+        return safeCover != null ? safeCover.GetById(botId) : null;
     }
 
     // =========================================================================

@@ -81,6 +81,7 @@ internal static class DynamicDecalOpt
         public Vector3 LastCamUp;
         public float LastCamFov;
         public float LastCamAspect;
+        public bool LastAllowHdr;
         public int LastDecalsGen = -1;
         public int LastVisibleCount = -1;
         public int[]? LastVisibleIndices;
@@ -151,6 +152,7 @@ internal static class DynamicDecalOpt
     private static int _uvStartEndId;
     private static ManualLogSource? _log;
     private static bool _initialized;
+    private static bool _lastGate;
 
     // Telemetry / diagnostic counters (inspectable via ODT-Telemetry)
     public static long DynamicDecalsCulledTotal;
@@ -264,6 +266,7 @@ internal static class DynamicDecalOpt
                 harmony.Patch(mMeshDispose, prefix: new HarmonyMethod(typeof(DynamicDecalOpt), nameof(ManagedMeshDisposePrefix)));
 
             _initialized = true;
+            _lastGate = RuntimeGate.GateOptimizeDeferredDecals;
 
             if (Settings.DetailedPatchLogging.Value)
                 log.LogInfo("[DynamicDecalOpt] Initialized DeferredDecalRenderer frustum/distance culling, MaterialPropertyBlock leak fix, and static mesh upload coalescing.");
@@ -279,15 +282,21 @@ internal static class DynamicDecalOpt
         if (!_initialized || RuntimeGate.IsHeadless)
             return;
 
-        if (!RuntimeGate.GateOptimizeDeferredDecals)
+        bool nowGate = RuntimeGate.GateOptimizeDeferredDecals;
+        if (nowGate == _lastGate)
+            return;
+        _lastGate = nowGate;
+
+        if (!nowGate)
         {
             FlushDirtyStaticMeshesSafe();
             MarkAllCamerasDirtyForVanillaRestore(materializeTiledClones: true);
         }
         else
         {
-            // Reclaim any temporary fallback clones created during a previous live toggle OFF,
-            // then force a fresh culled rebuild on the next frame.
+            // Clear attached camera DynamicDecalsBuffers before reclaiming temporary fallback clones
+            // so no active CommandBuffer references a destroyed Material, then force a fresh culled rebuild.
+            ClearAllCameraDynamicBuffersAndDirty();
             ReclaimFallbackVanillaClones(restoreBaseMaterial: true);
             InvalidateAllCameraStates();
         }
@@ -299,6 +308,7 @@ internal static class DynamicDecalOpt
             return;
 
         FlushDirtyStaticMeshesSafe();
+        ClearAllCameraDynamicBuffersAndDirty();
         ReclaimFallbackVanillaClones(restoreBaseMaterial: true);
         DirtyStaticMeshes.Clear();
         DirtyStaticFlushScratch.Clear();
@@ -314,7 +324,9 @@ internal static class DynamicDecalOpt
             return;
 
         _initialized = false;
+        _lastGate = false;
         FlushDirtyStaticMeshesSafe();
+        ClearAllCameraDynamicBuffersAndDirty();
         MarkAllCamerasDirtyForVanillaRestore(materializeTiledClones: false);
         ReclaimFallbackVanillaClones(restoreBaseMaterial: true);
 
@@ -365,6 +377,40 @@ internal static class DynamicDecalOpt
         }
     }
 
+    private static void ClearAllCameraDynamicBuffersAndDirty()
+    {
+        for (int i = TrackedRenderers.Count - 1; i >= 0; i--)
+        {
+            if (!TrackedRenderers[i].TryGetTarget(out DeferredDecalRenderer? r) || !IsUnityAlive(r))
+            {
+                TrackedRenderers.RemoveAt(i);
+                continue;
+            }
+
+            try
+            {
+                Dictionary<Camera, DeferredDecalRenderer.CameraData>? cams = r!._cameras;
+                if (cams == null)
+                    continue;
+
+                foreach (KeyValuePair<Camera, DeferredDecalRenderer.CameraData> kv in cams)
+                {
+                    DeferredDecalRenderer.CameraData? camData = kv.Value;
+                    if (camData == null)
+                        continue;
+
+                    if (IsCmdBufAlive(camData.DynamicDecalsBuffer) && camData.DynamicDecalsBuffer.sizeInBytes > 0)
+                        camData.DynamicDecalsBuffer.Clear();
+                    camData.IsDynamicBufferDirty = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.LogWarning($"[DynamicDecalOpt] Error clearing camera dynamic decal buffers: {ex.Message}");
+            }
+        }
+    }
+
     private static void ReclaimFallbackVanillaClones(bool restoreBaseMaterial)
     {
         if (FallbackVanillaClones.Count == 0)
@@ -384,7 +430,13 @@ internal static class DynamicDecalOpt
 
             if (IsUnityAlive(rec.ClonedMaterial))
             {
-                try { UnityEngine.Object.DestroyImmediate(rec.ClonedMaterial); }
+                try
+                {
+                    if (Application.isPlaying)
+                        UnityEngine.Object.Destroy(rec.ClonedMaterial);
+                    else
+                        UnityEngine.Object.DestroyImmediate(rec.ClonedMaterial);
+                }
                 catch { }
             }
         }
@@ -395,7 +447,10 @@ internal static class DynamicDecalOpt
     private static void MarkAllCamerasDirtyForVanillaRestore(bool materializeTiledClones)
     {
         if (materializeTiledClones)
+        {
+            ClearAllCameraDynamicBuffersAndDirty();
             ReclaimFallbackVanillaClones(restoreBaseMaterial: true);
+        }
 
         for (int i = TrackedRenderers.Count - 1; i >= 0; i--)
         {
@@ -407,27 +462,26 @@ internal static class DynamicDecalOpt
 
             if (_states.TryGetValue(r!, out RendererState? state))
             {
-                if (materializeTiledClones && r!._dynamicDecals != null)
+                if (materializeTiledClones && r!._dynamicDecals != null && TiledUvByDecalId.Count > 0)
                 {
                     // Vanilla DrawDynamicDecals draws without MaterialPropertyBlock, so materialize
-                    // tracked temporary clones for active tiled slots to preserve cropped tile UVs
-                    // during live toggle OFF, and reclaim them cleanly on toggle back ON or teardown.
+                    // tracked temporary clones for active tiled decals (using authoritative TiledUvByDecalId)
+                    // to preserve cropped tile UVs during live toggle OFF, and reclaim cleanly on toggle back ON or teardown.
                     List<DynamicDeferredDecalRenderer> decals = r._dynamicDecals;
-                    int limit = Math.Min(state.ActiveHighWater, Math.Min(state.Slots.Length, decals.Count));
-                    for (int s = 0; s < limit; s++)
+                    for (int s = 0; s < decals.Count; s++)
                     {
-                        if (!state.Slots[s].Active || !state.Slots[s].HasUvOverride)
-                            continue;
-
                         DynamicDeferredDecalRenderer? decal = decals[s];
                         if (!IsUnityAlive(decal) || !decal!.enabled || !IsUnityAlive(decal.DecalMaterial))
+                            continue;
+
+                        if (!TiledUvByDecalId.TryGetValue(decal.GetInstanceID(), out Vector4 uv))
                             continue;
 
                         try
                         {
                             Material baseMat = decal.DecalMaterial;
                             Material clone = new Material(baseMat);
-                            clone.SetVector(_uvStartEndId, state.Slots[s].UvStartEnd);
+                            clone.SetVector(_uvStartEndId, uv);
                             decal.DecalMaterial = clone;
                             FallbackVanillaClones.Add(new FallbackCloneRecord(decal, baseMat, clone));
                         }
@@ -438,6 +492,8 @@ internal static class DynamicDecalOpt
                     }
                 }
 
+                state.Slots = Array.Empty<DecalSlot>();
+                state.ActiveHighWater = 0;
                 state.CamStates.Clear();
                 state.SlotsSynced = false;
             }
@@ -644,8 +700,8 @@ internal static class DynamicDecalOpt
         for (int i = 0; i < decals.Count; i++)
         {
             DynamicDeferredDecalRenderer? d = decals[i];
-            if (IsUnityAlive(d))
-                TiledUvByDecalId.Remove(d!.GetInstanceID());
+            if (!ReferenceEquals(d, null))
+                TiledUvByDecalId.Remove(d.GetInstanceID());
         }
     }
 
@@ -942,7 +998,10 @@ internal static class DynamicDecalOpt
             Vector3 camUp = camTr.up;
             float camFov = currentCamera.fieldOfView;
             float camAspect = currentCamera.aspect;
-            bool forceDirty = camData.IsDynamicBufferDirty || __instance._updateBuffersInNewCamera;
+            bool allowHdr = currentCamera.allowHDR;
+            bool forceDirty = camData.IsDynamicBufferDirty
+                || __instance._updateBuffersInNewCamera
+                || (camState.BufferPopulated && camState.LastAllowHdr != allowHdr);
             bool bufferValid = camState.BufferPopulated && (camState.LastVisibleCount == 0 || dynBuf.sizeInBytes > 0);
 
             if (DynamicDecalMath.ShouldSkipCameraScan(
@@ -1015,6 +1074,7 @@ internal static class DynamicDecalOpt
             camState.LastCamUp = camUp;
             camState.LastCamFov = camFov;
             camState.LastCamAspect = camAspect;
+            camState.LastAllowHdr = allowHdr;
             camData.IsDynamicBufferDirty = false;
 
             // Zero visible decals -> keep buffer empty, skip fullscreen GBuffer2 normal copy!
@@ -1053,7 +1113,7 @@ internal static class DynamicDecalOpt
             dynBuf.Clear();
             dynBuf.GetTemporaryRT(normalsId, -1, -1);
             dynBuf.Blit(BuiltinRenderTextureType.GBuffer2, normalsId);
-            dynBuf.SetRenderTarget(currentCamera.allowHDR ? Mrt4Hdr : Mrt4Ldr, BuiltinRenderTextureType.CameraTarget);
+            dynBuf.SetRenderTarget(allowHdr ? Mrt4Hdr : Mrt4Ldr, BuiltinRenderTextureType.CameraTarget);
 
             int drawn = 0;
             for (int k = 0; k < visCount; k++)
@@ -1063,6 +1123,7 @@ internal static class DynamicDecalOpt
                 if (!IsUnityAlive(decal) || !decal!.enabled)
                 {
                     slots[idx].Active = false;
+                    state.DecalsGeneration++;
                     continue;
                 }
 
@@ -1079,7 +1140,7 @@ internal static class DynamicDecalOpt
                 {
                     dynBuf.DrawMesh(cube, slots[idx].ModelMatrix, mat);
                 }
-                drawn++;
+                _visibleScratch[drawn++] = idx;
             }
 
             if (drawn == 0)
@@ -1091,7 +1152,7 @@ internal static class DynamicDecalOpt
             else
             {
                 dynBuf.ReleaseTemporaryRT(normalsId);
-                camState.CopyVisibleIndices(_visibleScratch, visCount);
+                camState.CopyVisibleIndices(_visibleScratch, drawn);
             }
 
             camState.LastDecalsGen = state.DecalsGeneration;

@@ -26,7 +26,7 @@ internal static class CombatLoopPolicy
     public const uint DeadAiCorpseSettleFrames = 2u;
 
     /// <summary>
-    /// Decides whether a dead AI player's <c>LateUpdate</c>, <c>ComplexLateUpdate</c>, <c>FixedUpdate</c>,
+    /// Decides whether a dead AI player's <c>LateUpdate</c>, <c>ComplexLateUpdate</c>,
     /// or <c>LateFixedUpdateRoutine</c> tick can be safely skipped.
     /// </summary>
     /// <remarks>

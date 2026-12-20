@@ -476,8 +476,9 @@ internal static class LoadingFixes
 
     /// <summary>
     /// The loading scope hooks are unusable: every setting that only acts inside a loading scope is unavailable.
-    /// <see cref="Settings.RemoveBotSpawnWaits"/> is decided in <see cref="BotSpawnOpt.Init"/> (it stays available on
-    /// SPT 4.1.6 where our DebugBotData.txt cache is active, and is marked unavailable on SPT 4.1.7+ if scope hooks fail).
+    /// <see cref="Settings.RemoveBotSpawnWaits"/> is decided in <see cref="BotSpawnOpt.Init"/> (its zone reuse and
+    /// single-pass memory cleanup stay available even if scope hooks fail; only the initial load-delay trim relies
+    /// on <see cref="IsLoading"/>).
     /// </summary>
     private static void MarkScopeUnavailable(string detail)
     {

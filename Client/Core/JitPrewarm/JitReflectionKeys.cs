@@ -78,10 +78,10 @@ internal sealed class JitReflectionKeys
             // with heavy side effects (e.g. SPT.Custom.Patches.CustomAiPatch issuing synchronous backend HTTP
             // requests, or Fika.Core's NatDiscoverer starting a permanent 2s UPnP Timer / LZ4 AllocHGlobal).
             // Never trigger their .cctor prematurely during a Main Menu prewarm slice.
-            string? asmName = declaring.Assembly.GetName().Name;
-            if (asmName != null
-                && (asmName.StartsWith("spt-", StringComparison.OrdinalIgnoreCase)
-                    || asmName.StartsWith("Fika.", StringComparison.OrdinalIgnoreCase)))
+            string? asmFullName = declaring.Assembly.FullName;
+            if (asmFullName != null
+                && (asmFullName.StartsWith("spt-", StringComparison.OrdinalIgnoreCase)
+                    || asmFullName.StartsWith("Fika.", StringComparison.OrdinalIgnoreCase)))
             {
                 return false;
             }

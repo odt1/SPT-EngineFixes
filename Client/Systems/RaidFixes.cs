@@ -758,10 +758,7 @@ internal static class RaidFixes
             AirdropSynchronizableObject? syncObj = __instance._syncObject;
             if (syncObj == null || (!syncObj.IsActive && !syncObj.IsInited && !syncObj.IsStatic))
             {
-                if (syncObj == null)
-                {
-                    try { __instance.ReleaseSoundSource(); } catch { }
-                }
+                try { __instance.ReleaseSoundSource(); } catch { }
                 if (__instance.offlineMode && __instance.OfflineServerLogic != null)
                     __instance.OfflineServerLogic._offlineSyncPacket = default;
                 return false;
@@ -775,8 +772,8 @@ internal static class RaidFixes
                 || __instance._airdropFlare.GetComponentInChildren<ParticleSystem>() == null
                 || __instance._parachute == null
                 || __instance._parachute.GetComponent<Animator>() == null
-                || __instance._airdropMeshRenderers == null
-                || __instance._airdropSkinnedMeshRenderers == null;
+                || HasDestroyedRenderer(__instance._airdropMeshRenderers)
+                || HasDestroyedRenderer(__instance._airdropSkinnedMeshRenderers);
 
             if (!needsSafeTeardown)
                 return true;
@@ -841,6 +838,20 @@ internal static class RaidFixes
             RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(ClientAirDropReturnToPoolPrefix));
             return true;
         }
+    }
+
+    private static bool HasDestroyedRenderer<T>(T[]? renderers) where T : UnityEngine.Object
+    {
+        if (renderers == null)
+            return true;
+
+        for (int i = 0; i < renderers.Length; i++)
+        {
+            if (renderers[i] == null)
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1587,74 +1598,81 @@ internal static class RaidFixes
         }
     }
 
-    private static readonly HashSet<int> PruneVisitedTriggerGroupIds = new();
-
     private static int PruneDestroyedTriggerChildren(TriggerGroup? group)
     {
         if (group == null)
             return 0;
 
-        PruneVisitedTriggerGroupIds.Clear();
+        var visited = new HashSet<int>();
+        var onStack = new HashSet<int>();
+        int pruned = PruneDestroyedTriggerChildrenCore(group, 0, visited, onStack);
+        if (pruned > 0 && Settings.DetailedPatchLogging.Value)
+            _log?.LogInfo($"[RaidFixes] Pruned {pruned} destroyed/cyclic indoor trigger node(s) from '{group.name}'.");
+        return pruned;
+    }
+
+    private static int PruneDestroyedTriggerChildrenCore(
+        TriggerGroup group,
+        int depth,
+        HashSet<int> visited,
+        HashSet<int> onStack)
+    {
+        int id = group.GetInstanceID();
+        if (depth >= 32 || !onStack.Add(id))
+            return 0;
+
         try
         {
-            int pruned = PruneDestroyedTriggerChildrenCore(group, 0);
-            if (pruned > 0 && Settings.DetailedPatchLogging.Value)
-                _log?.LogInfo($"[RaidFixes] Pruned {pruned} destroyed/cyclic indoor trigger node(s) from '{group.name}'.");
+            if (!visited.Add(id))
+                return 0;
+
+            int pruned = 0;
+
+            List<TriggerGroup>? childGroups = group._childrenGroups;
+            if (childGroups == null)
+            {
+                group._childrenGroups = new List<TriggerGroup>();
+            }
+            else
+            {
+                for (int i = childGroups.Count - 1; i >= 0; i--)
+                {
+                    TriggerGroup? child = childGroups[i];
+                    if (child == null || onStack.Contains(child.GetInstanceID()))
+                    {
+                        childGroups.RemoveAt(i);
+                        pruned++;
+                    }
+                    else
+                    {
+                        pruned += PruneDestroyedTriggerChildrenCore(child, depth + 1, visited, onStack);
+                    }
+                }
+            }
+
+            List<IndoorTrigger>? childTriggers = group._childrenTriggers;
+            if (childTriggers == null)
+            {
+                group._childrenTriggers = new List<IndoorTrigger>();
+            }
+            else
+            {
+                for (int i = childTriggers.Count - 1; i >= 0; i--)
+                {
+                    if (childTriggers[i] == null)
+                    {
+                        childTriggers.RemoveAt(i);
+                        pruned++;
+                    }
+                }
+            }
+
             return pruned;
         }
         finally
         {
-            PruneVisitedTriggerGroupIds.Clear();
+            onStack.Remove(id);
         }
-    }
-
-    private static int PruneDestroyedTriggerChildrenCore(TriggerGroup group, int depth)
-    {
-        if (depth >= 32 || !PruneVisitedTriggerGroupIds.Add(group.GetInstanceID()))
-            return 0;
-
-        int pruned = 0;
-
-        List<TriggerGroup>? childGroups = group._childrenGroups;
-        if (childGroups == null)
-        {
-            group._childrenGroups = new List<TriggerGroup>();
-        }
-        else
-        {
-            for (int i = childGroups.Count - 1; i >= 0; i--)
-            {
-                TriggerGroup? child = childGroups[i];
-                if (child == null || PruneVisitedTriggerGroupIds.Contains(child.GetInstanceID()))
-                {
-                    childGroups.RemoveAt(i);
-                    pruned++;
-                }
-                else
-                {
-                    pruned += PruneDestroyedTriggerChildrenCore(child, depth + 1);
-                }
-            }
-        }
-
-        List<IndoorTrigger>? childTriggers = group._childrenTriggers;
-        if (childTriggers == null)
-        {
-            group._childrenTriggers = new List<IndoorTrigger>();
-        }
-        else
-        {
-            for (int i = childTriggers.Count - 1; i >= 0; i--)
-            {
-                if (childTriggers[i] == null)
-                {
-                    childTriggers.RemoveAt(i);
-                    pruned++;
-                }
-            }
-        }
-
-        return pruned;
     }
 
     private static readonly FieldInfo? EnvChangedBackingField =

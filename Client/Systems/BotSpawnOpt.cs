@@ -247,10 +247,15 @@ internal static class BotSpawnOpt
         _memoryMatched = false;
         _memoryAsyncMatched = false;
         _cleanupPassMatched = false;
+        _zonesPatched = false;
+        _memoryPatched = false;
+        _memoryAsyncPatched = false;
         _cleanupPassPatched = false;
         _cleanupPassYielded = false;
         _delayMatched = false;
+        _delayPatched = false;
         _harmony = null;
+        _log = null;
         _initialized = false;
     }
 

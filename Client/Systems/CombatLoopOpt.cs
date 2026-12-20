@@ -367,8 +367,10 @@ internal static class CombatLoopOpt
         }
     }
 
-    private static bool PlayerLateUpdatePrefix(Player __instance)
+    private static bool PlayerLateUpdatePrefix(Player __instance, bool __runOriginal)
     {
+        if (!__runOriginal)
+            return false;
         if (!_initialized || !RuntimeGate.GateOptimizeCombatLoops || __instance is null)
             return true;
 
@@ -388,8 +390,10 @@ internal static class CombatLoopOpt
         return true;
     }
 
-    private static bool PlayerComplexLateUpdatePrefix(Player __instance)
+    private static bool PlayerComplexLateUpdatePrefix(Player __instance, bool __runOriginal)
     {
+        if (!__runOriginal)
+            return false;
         if (_suppressComplexLateCheck || !_initialized || !RuntimeGate.GateOptimizeCombatLoops || __instance is null)
             return true;
 
@@ -409,8 +413,10 @@ internal static class CombatLoopOpt
         return true;
     }
 
-    private static bool PlayerLateFixedUpdateRoutinePrefix(Player __instance, ref IEnumerator __result)
+    private static bool PlayerLateFixedUpdateRoutinePrefix(Player __instance, ref IEnumerator __result, bool __runOriginal)
     {
+        if (!__runOriginal)
+            return false;
         if (!_initialized || !RuntimeGate.GateOptimizeCombatLoops || __instance is null)
             return true;
 
@@ -464,8 +470,10 @@ internal static class CombatLoopOpt
         }
     }
 
-    private static bool PlayerFakeCallbackCoroutinePrefix(Player __instance, ref IEnumerator __result)
+    private static bool PlayerFakeCallbackCoroutinePrefix(Player __instance, ref IEnumerator __result, bool __runOriginal)
     {
+        if (!__runOriginal)
+            return false;
         if (!_initialized || !RuntimeGate.GateOptimizeCombatLoops || __instance is null)
             return true;
 
@@ -513,8 +521,10 @@ internal static class CombatLoopOpt
         }
     }
 
-    private static bool CullingManualUpdatePrefix(BasePlayerCulling.CullingStateToggle __instance)
+    private static bool CullingManualUpdatePrefix(BasePlayerCulling.CullingStateToggle __instance, bool __runOriginal)
     {
+        if (!__runOriginal)
+            return false;
         if (!_initialized || !RuntimeGate.GateOptimizeCombatLoops || __instance == null)
             return true;
 
@@ -546,8 +556,11 @@ internal static class CombatLoopOpt
     private static bool CullingCheckBallisticPrefix(
         BasePlayerCulling.CullingStateToggle __instance,
         IBallisticsCalculator? ballisticsCalculator,
-        ref bool __result)
+        ref bool __result,
+        bool __runOriginal)
     {
+        if (!__runOriginal)
+            return false;
         if (!_initialized || !RuntimeGate.GateOptimizeCombatLoops || __instance == null || ballisticsCalculator == null)
             return true;
 

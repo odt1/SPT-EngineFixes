@@ -275,7 +275,8 @@ internal static class OpticFixes
             _lastDisableOpticSsrGate = nowDisableOpticSsr;
             if (nowDisableOpticSsr)
             {
-                ReleaseOpticSsrResourcesSafe();
+                if (!IsFtfxOpticSsrActive())
+                    ReleaseOpticSsrResourcesSafe();
             }
             else
             {
@@ -324,11 +325,16 @@ internal static class OpticFixes
             _depthMaterial = null;
         }
 
+        if (_opticSsrSuppressedOnCam)
+        {
+            _opticSsrSuppressedOnCam = false;
+            ResetOpticSsrHistorySafe();
+        }
+
         TrackedPropagators.Clear();
         _lastFixOpticGate = false;
         _lastFastPrepassGate = false;
         _lastDisableOpticSsrGate = false;
-        _opticSsrSuppressedOnCam = false;
         _resolvedShaderName = null;
         _loggedShaderName = null;
         _usingFallbackMaterial = false;
@@ -1037,7 +1043,7 @@ internal static class OpticFixes
         bool hasWeaponPrefabParent = go.GetComponentInParent<WeaponPrefab>() != null;
 
         Player? ownerPlayer = go.GetComponentInParent<Player>();
-        bool isAiBotOwned = ownerPlayer != null && !ownerPlayer.IsYourPlayer && ownerPlayer.IsAI;
+        bool isNonLocalPlayerOwned = ownerPlayer != null && !ownerPlayer.IsYourPlayer;
 
         bool isAdjustableOptic = false;
         bool hasInitializedZoomHandler = true;
@@ -1054,7 +1060,7 @@ internal static class OpticFixes
             isLootLayer,
             hasWeaponModPoolParent,
             hasWeaponPrefabParent,
-            isAiBotOwned,
+            isNonLocalPlayerOwned,
             isAdjustableOptic,
             hasInitializedZoomHandler);
     }
@@ -1177,7 +1183,9 @@ internal static class OpticFixes
 
             opticMgr.OnOpticSightDisabled(current);
             DisableOpticSightQuietly(current);
-            _log?.LogInfo($"[OpticFixes] Released hijacked BaseOpticCamera from rogue OpticSight '{current.transform?.root?.name ?? current.name}'.");
+            Transform? curTr = current.transform;
+            string curRootName = curTr != null && curTr.root != null ? curTr.root.name : current.name;
+            _log?.LogInfo($"[OpticFixes] Released hijacked BaseOpticCamera from rogue OpticSight '{curRootName}'.");
         }
         catch (Exception ex)
         {

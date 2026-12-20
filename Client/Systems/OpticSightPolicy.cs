@@ -14,7 +14,7 @@ internal static class OpticSightPolicy
         bool isLootLayer,
         bool hasWeaponModPoolParent,
         bool hasWeaponPrefabParent,
-        bool isAiBotOwned,
+        bool isNonLocalPlayerOwned,
         bool isAdjustableOptic,
         bool hasInitializedZoomHandler)
     {
@@ -24,7 +24,7 @@ internal static class OpticSightPolicy
         if (hasWeaponModPoolParent && !hasWeaponPrefabParent)
             return true;
 
-        if (isAiBotOwned)
+        if (isNonLocalPlayerOwned)
             return true;
 
         if (isAdjustableOptic && !hasInitializedZoomHandler)

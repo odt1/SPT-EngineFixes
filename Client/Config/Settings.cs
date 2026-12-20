@@ -1013,7 +1013,7 @@ internal static class Settings
         RaidJobSchedulerBudgetMs = BindStandard(config, SectionLoading,
             "Raid job scheduler budget (ms per frame, 0 for vanilla)", 1.0f,
             "While a bot spawns, the game's internal job scheduler re-runs its queue several times per frame for up to half a frame (4 ms at 120 FPS), mostly re-checking whether the bot's files have finished loading.\n"
-            + "What it changes: Stops those repeat passes during the raid (not while loading) once this many milliseconds of the frame have passed. The first pass and the game's own frame-time rules are unchanged; work left over waits for the next frames first pass. Values between 0 and 0.25 use 0.25.\n"
+            + "What it changes: Stops those repeat passes during the raid (not while loading) once this many milliseconds of the frame have passed. The first pass and the game's own frame-time rules are unchanged; work left over waits for the next frame's first pass. Values between 0 and 0.25 use 0.25.\n"
             + "Impact: CPU (shorter scheduler spin while bots spawn; not measured yet).\n"
             + "Safety: High (live-switchable; not used on Fika Headless). Default: 1.0 ms. Recommended: 1.0 ms (0 restores vanilla).",
             95, new AcceptableValueRange<float>(0f, 4f));

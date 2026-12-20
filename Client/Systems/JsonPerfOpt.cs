@@ -533,7 +533,7 @@ internal static class JsonPerfOpt
         if (string.IsNullOrEmpty(__result))
             return;
 
-        if (__0 != null && string.Equals(__0.BackendMethod, "/client/items", StringComparison.Ordinal))
+        if (__0 != null && __0.BackendMethod != null && __0.BackendMethod.EndsWith("/client/items", StringComparison.Ordinal))
             ItemDatabaseOpt.ObserveVanillaItemsResponse(__result);
 
         if (!_envelopeOn || __result!.Length < 32)
