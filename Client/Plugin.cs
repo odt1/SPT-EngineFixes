@@ -183,7 +183,10 @@ public sealed class Plugin : BaseUnityPlugin
             UnityBotKernelPatches.Init(Logger);
             UnityIcallPatches.Init(Logger);
             if (!isHeadless)
+            {
                 UnityMipStreamingPatch.Init(Logger);
+                MetaXrAudioPatches.Init(Logger);
+            }
 
             // Managed systems (pure-GPU/rendering and GC controllers stay dormant on FIKA Headless)
             if (!isHeadless)
@@ -247,6 +250,7 @@ public sealed class Plugin : BaseUnityPlugin
                 $"{ModInfo.Author}-{ModInfo.Name} {ModInfo.DisplayVersion} initialized " +
                 $"(Native={NativeBridge.Available}, AVX2={NativeBridge.HasAvx2}, Caves={caves.Count}, " +
                 $"UnityMatch={BuildVerifier.UnityPlayerMatched}, MonoMatch={BuildVerifier.MonoBdwgcMatched}, " +
+                $"MetaXrMatch={BuildVerifier.MetaXrAudioMatched}, " +
                 $"Fika={RuntimeGate.IsFikaInstalled}, Headless={RuntimeGate.IsHeadless}).");
 
             if (Settings.DetailedPatchLogging.Value)
@@ -328,7 +332,10 @@ public sealed class Plugin : BaseUnityPlugin
         using (NativePatchEngine.BatchScope nativeBatch = NativePatchEngine.BeginBatch(Logger))
         {
             if (!RuntimeGate.IsHeadless)
+            {
+                SafeCleanup(() => MetaXrAudioPatches.Shutdown(Logger));
                 SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+            }
             SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
             SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
             SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));
@@ -388,6 +395,7 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityUiPass, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityJobWait, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+            RuntimeGate.MarkUnavailable(Settings.FixMetaXrAudioBuzz, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityPlayableTraversal, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityPhysxShapeChange, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityStackAllocator, reason);
@@ -429,6 +437,14 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         }
+
+        if (!RuntimeGate.IsHeadless && !BuildVerifier.MetaXrAudioMatched)
+        {
+            string reason = BuildVerifier.MetaXrAudioBase == IntPtr.Zero
+                ? "disabled: MetaXRAudioUnity.dll not loaded"
+                : "disabled: MetaXRAudioUnity build mismatch";
+            RuntimeGate.MarkUnavailable(Settings.FixMetaXrAudioBuzz, reason);
+        }
     }
 
     private static void MarkHeadlessSkippedConfigs()
@@ -441,6 +457,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.FastUnityShaderProps, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
+        RuntimeGate.MarkUnavailable(Settings.FixMetaXrAudioBuzz, reason);
         RuntimeGate.MarkUnavailable(Settings.CullerWarmupMode, reason);
         RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
@@ -768,11 +785,17 @@ public sealed class Plugin : BaseUnityPlugin
             UnityBotKernelPatches.Apply(Logger);
             UnityIcallPatches.Apply(Logger);
             if (!RuntimeGate.IsHeadless)
+            {
                 UnityMipStreamingPatch.Apply(Logger);
+                MetaXrAudioPatches.Apply(Logger);
+            }
             nativeBatch.Commit();
         }
         if (!RuntimeGate.IsHeadless)
+        {
             UnityLodLoopV2Patch.ReconcilePostBatch(Logger);
+            MetaXrAudioPatches.ReconcilePostBatch(Logger);
+        }
 
         if (!RuntimeGate.IsHeadless)
         {
@@ -1097,7 +1120,10 @@ public sealed class Plugin : BaseUnityPlugin
             using (NativePatchEngine.BatchScope nativeBatch = NativePatchEngine.BeginBatch(Logger))
             {
                 if (!RuntimeGate.IsHeadless)
+                {
+                    SafeCleanup(() => MetaXrAudioPatches.Shutdown(Logger));
                     SafeCleanup(() => UnityMipStreamingPatch.Shutdown(Logger));
+                }
                 SafeCleanup(() => UnityIcallPatches.Shutdown(Logger));
                 SafeCleanup(() => UnityBotKernelPatches.Shutdown(Logger));
                 SafeCleanup(() => UnityJobWaitPatch.Shutdown(Logger));

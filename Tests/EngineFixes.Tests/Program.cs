@@ -264,6 +264,7 @@ internal static class Program
         Run("BepInEx config section & key character validation", TestBepInExConfigKeys);
         Run("Debug-pass source invariants (lazy GC wrap, Headless config parity, gshared safety)", TestDebugPassSourceInvariants);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
+        Run("MetaXRAudioUnity.dll buzz fix invariants & live PE targets", () => MetaXrAudioTests.Run(FindRepoRoot(), ResolveSptPath()));
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
         Run("Folded FTFX optimizations math, embedded shader, live PE contracts & IL manipulators", () => FtfxFoldedOptTests.Run(FindRepoRoot(), ResolveSptPath()));
         Run("DependencyGraph.Token & DLSSWrapper leak fixes + Handbook.CreateNodeTree parity & live IL", () => TokenLeakAndHandbookTests.Run(FindRepoRoot(), ResolveSptPath()));
@@ -2347,10 +2348,14 @@ internal static class Program
         string expMonoPdb = ParseStringConst("ExpectedMonoBdwgcPdbId");
         uint expMonoSize = ParseHexUIntConst("ExpectedMonoBdwgcImageSize");
         uint expMonoStamp = ParseHexUIntConst("ExpectedMonoBdwgcTimeDateStamp");
+        string expMetaPdb = ParseStringConst("ExpectedMetaXrAudioPdbId");
+        uint expMetaSize = ParseHexUIntConst("ExpectedMetaXrAudioImageSize");
+        uint expMetaStamp = ParseHexUIntConst("ExpectedMetaXrAudioTimeDateStamp");
 
         string sptPath = ResolveSptPath();
         string unityPath = Path.Combine(sptPath, "UnityPlayer.dll");
         string monoPath = Path.Combine(sptPath, "MonoBleedingEdge", "EmbedRuntime", "mono-2.0-bdwgc.dll");
+        string metaPath = Path.Combine(sptPath, "EscapeFromTarkov_Data", "Plugins", "x86_64", "MetaXRAudioUnity.dll");
         if (!File.Exists(unityPath) || !File.Exists(monoPath))
         {
             Console.WriteLine("       [SKIP] Live UnityPlayer.dll / mono-2.0-bdwgc.dll not found under " + sptPath);
@@ -2383,7 +2388,15 @@ internal static class Program
 
         VerifyBinary(unityPath, "UnityPlayer.dll", expUnityPdb, expUnitySize, expUnityStamp);
         VerifyBinary(monoPath, "mono-2.0-bdwgc.dll", expMonoPdb, expMonoSize, expMonoStamp);
-        Console.WriteLine($"       Verified UnityPlayer.dll (ts=0x{expUnityStamp:X8}, size=0x{expUnitySize:X}) and mono-2.0-bdwgc.dll (ts=0x{expMonoStamp:X8}, size=0x{expMonoSize:X})");
+        if (File.Exists(metaPath))
+        {
+            VerifyBinary(metaPath, "MetaXRAudioUnity.dll", expMetaPdb, expMetaSize, expMetaStamp);
+            Console.WriteLine($"       Verified UnityPlayer.dll (ts=0x{expUnityStamp:X8}, size=0x{expUnitySize:X}), mono-2.0-bdwgc.dll (ts=0x{expMonoStamp:X8}, size=0x{expMonoSize:X}), and MetaXRAudioUnity.dll (ts=0x{expMetaStamp:X8}, size=0x{expMetaSize:X})");
+        }
+        else
+        {
+            Console.WriteLine($"       Verified UnityPlayer.dll (ts=0x{expUnityStamp:X8}, size=0x{expUnitySize:X}) and mono-2.0-bdwgc.dll (ts=0x{expMonoStamp:X8}, size=0x{expMonoSize:X}) [MetaXRAudioUnity.dll not present]");
+        }
     }
 
     private static void TestNativeMonoTypeHashAndPrologues()
@@ -4106,6 +4119,7 @@ internal static class Program
         Assert(headlessMark.Success, "Could not locate Plugin.MarkHeadlessSkippedConfigs");
         string[] requiredHeadlessMarks =
         {
+            "Settings.FixMetaXrAudioBuzz",
             "Settings.AudioLoadingBatchSize",
             "Settings.KeepTransformSyncAfterDeath",
             "Settings.AutoVaultScanHz",

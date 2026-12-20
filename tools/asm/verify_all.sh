@@ -42,6 +42,7 @@ CHECKS=(
     unity_icalls_check.sh
     mono_array_clear_check.sh
     mono_wbarrier_range_check.sh
+    meta_xr_audio_buzz_check.sh
 )
 
 passed=0

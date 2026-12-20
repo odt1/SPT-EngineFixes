@@ -78,6 +78,7 @@ internal static class Settings
     public static ConfigEntry<bool> FastUnityUiPass = null!;
     public static ConfigEntry<bool> FastUnityJobWait = null!;
     public static ConfigEntry<bool> FastUnityMipStreaming = null!;
+    public static ConfigEntry<bool> FixMetaXrAudioBuzz = null!;
     public static ConfigEntry<int> JobWaitSpinUs = null!;
 
     // Section 2: Visibility, Lighting, and Shadows
@@ -227,7 +228,7 @@ internal static class Settings
 
         EnableNativePatches = BindStandard(config, SectionNative,
             "Enable core engine speedups", true,
-            "Master switch for low-level CPU speedups inside the game's core engine files (UnityPlayer and Mono). These replace slow, repetitive engine loops with fast modern CPU instructions (AVX2/SSE2) and remove wasted checks.\n"
+            "Master switch for low-level CPU speedups and native engine bug fixes inside the game's core engine files (UnityPlayer, Mono, and MetaXRAudioUnity). These replace slow, repetitive engine loops with fast modern CPU instructions (AVX2/SSE2), remove wasted checks, and fix native engine bugs.\n"
             + "Impact: CPU (big FPS gain in raids and menus, especially on Streets and Lighthouse).\n"
             + "Safety: Very high. Exact game build and bytes are verified before applying, and patches are skipped safely if anything does not match. Zero visual or gameplay changes.\n"
             + "Default: ON (vanilla has none of these patches). Recommended: Keep ON unless troubleshooting a crash.",
@@ -328,6 +329,14 @@ internal static class Settings
             + "Impact: CPU (large reduction in background job-worker CPU while MipStreaming is ON) + prevents weapon texture blur under VRAM pressure.\n"
             + "Safety: Lossless (exact IEEE-754 parity with vanilla). Default: ON. Recommended: Keep ON.",
             42);
+
+        FixMetaXrAudioBuzz = BindAdvanced(config, SectionNative,
+            "Fix Meta XR Audio repeating buzz bug", true,
+            "Fixes a vanilla native bug in MetaXRAudioUnity.dll where a spatialized sound that stops playing while staying enabled (such as gunshot reverb donors, pooled physics/collision sounds, or Hideout sounds) gets stuck in an infinite 1024-sample (~47 Hz) acoustic-reverb buzzing loop after crossing a room or acoustic zone boundary.\n"
+            + "What it changes: Stops silent acoustic cluster readers from forging write-generation increments on shared source buffers and evicts zero-sample starved fade-outs cleanly instead of leaving them zombified.\n"
+            + "Impact: Audio bug fix (eliminates the ~47 Hz buzzing loop in raids, freecam, and Hideout with zero CPU cost and zero change to normal audio playback; disabled on FIKA Headless).\n"
+            + "Safety: Lossless (exact build and opcode verification, live-switchable). Default: ON. Recommended: Keep ON.",
+            41);
 
         JobWaitSpinUs = BindAdvanced(config, SectionNative,
             "Thread wait spin time in microseconds (negative for default)", -1,

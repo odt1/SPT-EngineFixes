@@ -45,7 +45,7 @@ Third-party user report:
 
 ### 1. Engine Core Optimizations (CPU)
 
-Low-level speedups inside the game's core engine binaries (`UnityPlayer.dll` and `mono-2.0-bdwgc.dll`) using modern CPU vector instructions (AVX2/SSE2). Exact build hashes and target bytes are verified before patching; anything that does not match is safely skipped with zero visual or gameplay changes.
+Low-level speedups and native engine bug fixes inside the game's core engine binaries (`UnityPlayer.dll`, `mono-2.0-bdwgc.dll`, and `MetaXRAudioUnity.dll`) using modern CPU vector instructions (AVX2/SSE2). Exact build hashes and target bytes are verified before patching; anything that does not match is safely skipped with zero visual or gameplay changes.
 
 - **Speed up script reflection type lookup**: Replaces the scripting runtime's colliding internal type hash function in place with a balanced spread and caches Harmony's `AccessTools.TypeByName` lookups per assembly-load generation (applied before other mods start by the companion zero-IL preloader `BepInEx/patchers/ODT-EngineFixes.Preloader.dll`), cutting cold-boot reflection overhead by ~25+ seconds on heavily modded installs.
 - **Speed up script memory tracking & fix paused-GC spin**: Checks whether a memory region is already marked for cleanup before taking a CPU-wide lock (applied early by the companion preloader before mods start), removes dead checks that never trigger in this engine build, and fixes a native `GC_collect_a_little` engine bug that could trigger a ~30-second FPS death spiral on VSync/FPS-capped PCs whenever GC is paused mid-cycle.
@@ -58,6 +58,7 @@ Low-level speedups inside the game's core engine binaries (`UnityPlayer.dll` and
 - **Stop unnecessary HUD layout rebuilds**: Checks whether a UI element actually moved before marking it for redraw (~80% of HUD updates), skips redundant dirty-rect walks, and deduplicates redundant multi-pass canvas layout work.
 - **Cache engine thread wait timer, work-stealing & job worker threads**: Reads the job-wait spin duration once at startup instead of re-reading and parsing `boot.config` on every wait (burning 4-8% of main CPU thread time), removes redundant x86-64 work-stealing fences, fast-paths empty job lanes, and exposes live-tunable main-thread wait spin time (default `-1` = `500 us`; try `0-50 us` on 4-core CPUs) and background CPU worker thread count (`0` = auto).
 - **Speed up texture streaming distance and combine loops**: Fixes Unity's native texture-distance overwrite bug, skips dead matrix work, and replaces Unity's texture-streaming renderer-update and combine loops with cache-tiled AVX2/SSE2 kernels (independently toggleable in Advanced settings).
+- **Fix Meta XR Audio repeating buzz bug**: Fixes a native bug in `MetaXRAudioUnity.dll` where stopped spatialized sounds (such as gunshot reverb donors, pooled collision sounds, or Hideout sounds) that cross an acoustic zone boundary got stuck replaying a frozen 1024-sample (~47 Hz) buzzing loop through room reverb until the source was eventually released (disabled on FIKA Headless).
 
 ### 2. Visibility, Lighting, and Shadows (CPU + GPU)
 

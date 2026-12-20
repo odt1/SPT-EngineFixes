@@ -20,6 +20,10 @@ internal static class BuildVerifier
     public const uint ExpectedMonoBdwgcImageSize = 0xA53000u;
     public const uint ExpectedMonoBdwgcTimeDateStamp = 0x66830118u;
 
+    public const string ExpectedMetaXrAudioPdbId = "0EB4B5089C461CF08A96B91EAA87F0911";
+    public const uint ExpectedMetaXrAudioImageSize = 0x274000u;
+    public const uint ExpectedMetaXrAudioTimeDateStamp = 0x3BC1BACDu;
+
     private const uint DosMagic = 0x5A4D;        // "MZ"
     private const uint PeSignature = 0x00004550; // "PE\0\0"
     private const ushort Pe32PlusMagic = 0x020B;
@@ -40,6 +44,12 @@ internal static class BuildVerifier
     public static uint MonoBdwgcTimeDateStamp { get; private set; }
     public static string? MonoBdwgcPdbId { get; private set; }
     public static bool MonoBdwgcMatched { get; private set; }
+
+    public static IntPtr MetaXrAudioBase { get; private set; }
+    public static uint MetaXrAudioImageSize { get; private set; }
+    public static uint MetaXrAudioTimeDateStamp { get; private set; }
+    public static string? MetaXrAudioPdbId { get; private set; }
+    public static bool MetaXrAudioMatched { get; private set; }
 
     public static void Probe(ManualLogSource log)
     {
@@ -81,6 +91,38 @@ internal static class BuildVerifier
             MonoBdwgcPdbId = null;
             MonoBdwgcMatched = false;
             log.LogWarning("[BuildVerifier] mono-2.0-bdwgc.dll RSDS header not found; Mono native patches disabled.");
+        }
+
+        if (RuntimeGate.IsHeadless)
+        {
+            MetaXrAudioBase = IntPtr.Zero;
+            MetaXrAudioImageSize = 0;
+            MetaXrAudioTimeDateStamp = 0;
+            MetaXrAudioPdbId = null;
+            MetaXrAudioMatched = false;
+            return;
+        }
+
+        MetaXrAudioBase = GetModuleHandleW("MetaXRAudioUnity.dll");
+        if (MetaXrAudioBase != IntPtr.Zero && TryReadInMemoryRsds(MetaXrAudioBase, out string? xId, out uint xSize, out uint xStamp))
+        {
+            MetaXrAudioImageSize = xSize;
+            MetaXrAudioTimeDateStamp = xStamp;
+            MetaXrAudioPdbId = xId;
+            MetaXrAudioMatched = string.Equals(xId, ExpectedMetaXrAudioPdbId, StringComparison.OrdinalIgnoreCase)
+                && xSize == ExpectedMetaXrAudioImageSize
+                && xStamp == ExpectedMetaXrAudioTimeDateStamp;
+            log.LogInfo($"[BuildVerifier] MetaXRAudioUnity.dll base=0x{MetaXrAudioBase.ToInt64():X} size=0x{xSize:X} ts=0x{xStamp:X8} PDB={xId} match={MetaXrAudioMatched}");
+        }
+        else
+        {
+            MetaXrAudioImageSize = 0;
+            MetaXrAudioTimeDateStamp = 0;
+            MetaXrAudioPdbId = null;
+            MetaXrAudioMatched = false;
+            log.LogWarning(MetaXrAudioBase == IntPtr.Zero
+                ? "[BuildVerifier] MetaXRAudioUnity.dll not loaded; Meta XR Audio native fixes disabled."
+                : "[BuildVerifier] MetaXRAudioUnity.dll RSDS header not found; Meta XR Audio native fixes disabled.");
         }
     }
 
