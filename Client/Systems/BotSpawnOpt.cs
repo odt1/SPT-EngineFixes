@@ -32,8 +32,8 @@ namespace EngineFixes.Systems;
 /// <item><description><b>Single-pass memory cleanup</b> (<see cref="Settings.SinglePassMemoryCleanup"/>), ported from SPT
 /// Speedups: the one <c>InGameMemoryManagement.Settings</c> read in <c>Collect(5)</c> only decides whether the "aggressive"
 /// second pass (<c>WaitForPendingFinalizers</c> plus another full blocking collection) follows <c>GC.Collect()</c>. It gets a
-/// copy with <c>AggressiveGC</c> cleared, so each cleanup collects once; the game's own settings are not changed. Yields
-/// cleanly when SPT Speedups (<c>com.kaz.speedups</c>) is installed.</description></item>
+/// copy with <c>AggressiveGC</c> cleared, so each cleanup collects once; the game's own settings are not changed. Surgically
+/// unpatches SPT Speedups' overlapping <c>Collect</c> prefix in <c>Plugin.Start()</c> (leaving Speedups' Hand-in checks active).</description></item>
 /// <item><description><b>Bot profile preload delay</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): the single
 /// <c>Task.Delay(500)</c> in <c>BotProfileClient.LoadBots</c> becomes 1 ms while a raid loads.</description></item>
 /// </list>
@@ -93,6 +93,7 @@ internal static class BotSpawnOpt
     private static bool _cleanupPassMatched;
     private static bool _delayMatched;
 
+    private static Harmony? _harmony;
     private static ManualLogSource? _log;
     private static bool _initialized;
 
@@ -119,6 +120,7 @@ internal static class BotSpawnOpt
         if (_initialized)
             return;
         _initialized = true;
+        _harmony = harmony;
         _log = log;
         _markerMatched = false;
         _memoryMatched = false;
@@ -154,30 +156,72 @@ internal static class BotSpawnOpt
     }
 
     /// <summary>
-    /// Detects SPT Speedups (<c>com.kaz.speedups</c>) in <c>Plugin.Start()</c> without declaring a BepInEx dependency,
-    /// yielding single-pass memory cleanup when Speedups owns a prefix on <c>InGameMemoryManagement.Collect</c>.
+    /// Surgically unpatches SPT Speedups' overlapping <c>InGameMemoryManagement.Collect</c> prefix in <c>Plugin.Start()</c>
+    /// without declaring a BepInEx dependency and without touching SPT Speedups' Hand-in hooks. Fails closed (yields
+    /// EngineFixes' single-pass toggle) if unpatching fails.
     /// </summary>
-    public static void CheckAndYieldSinglePassToSpeedups()
+    public static (int RemovedHooks, bool Clear) DisableOverlappingSpeedupsHooks()
     {
-        if (!_initialized || _cleanupPassYielded)
-            return;
+        if (!_initialized || !_cleanupPassPatched || _harmony == null)
+            return (0, true);
 
-        bool present = Chainloader.PluginInfos.ContainsKey(ItemDatabaseOpt.SptSpeedupsGuid);
-        if (!present)
+        int removed = 0;
+        try
         {
             MethodInfo? collect = AccessTools.Method(
                 typeof(InGameMemoryManagement),
                 nameof(InGameMemoryManagement.Collect),
                 new[] { typeof(int), typeof(GCCollectionMode), typeof(bool), typeof(bool), typeof(bool) });
-            present = collect != null && Harmony.GetPatchInfo(collect)?.Owners.Contains(ItemDatabaseOpt.SptSpeedupsGuid) == true;
+            if (collect == null)
+                return (0, true);
+
+            Patches? info = Harmony.GetPatchInfo(collect);
+            if (info == null)
+                return (0, true);
+
+            List<string>? toRemove = null;
+            foreach (string owner in info.Owners)
+            {
+                if (!ItemDatabasePolicy.IsSpeedupsHarmonyOwner(owner))
+                    continue;
+                (toRemove ??= new List<string>(2)).Add(owner);
+            }
+
+            if (toRemove == null)
+                return (0, true);
+
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                _harmony.Unpatch(collect, HarmonyPatchType.All, toRemove[i]);
+                removed++;
+            }
+
+            Patches? after = Harmony.GetPatchInfo(collect);
+            if (after != null)
+            {
+                foreach (string owner in after.Owners)
+                {
+                    if (ItemDatabasePolicy.IsSpeedupsHarmonyOwner(owner))
+                    {
+                        _log?.LogWarning($"[BotSpawnOpt] Could not remove overlapping SPT Speedups hook ({owner}) from InGameMemoryManagement.Collect; yielding to avoid conflict.");
+                        _cleanupPassYielded = true;
+                        _cleanupPassOn = false;
+                        RuntimeGate.MarkUnavailable(Settings.SinglePassMemoryCleanup, "disabled: could not unpatch SPT Speedups");
+                        return (removed, false);
+                    }
+                }
+            }
+
+            return (removed, true);
         }
-
-        if (!present)
-            return;
-
-        _cleanupPassYielded = true;
-        _cleanupPassOn = false;
-        RuntimeGate.MarkUnavailable(Settings.SinglePassMemoryCleanup, "disabled: SPT Speedups is installed");
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[BotSpawnOpt] Error while removing overlapping SPT Speedups hook from InGameMemoryManagement.Collect; yielding to avoid conflict: {ex.Message}");
+            _cleanupPassYielded = true;
+            _cleanupPassOn = false;
+            RuntimeGate.MarkUnavailable(Settings.SinglePassMemoryCleanup, "disabled: could not unpatch SPT Speedups");
+            return (removed, false);
+        }
     }
 
     public static void Apply()
@@ -206,6 +250,7 @@ internal static class BotSpawnOpt
         _cleanupPassPatched = false;
         _cleanupPassYielded = false;
         _delayMatched = false;
+        _harmony = null;
         _initialized = false;
     }
 

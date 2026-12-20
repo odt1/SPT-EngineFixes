@@ -1059,7 +1059,7 @@ internal static class Settings
             "After every raid the game downloads the complete item database from the SPT server again and rebuilds it, even though it almost never changes while the game is running (several seconds each time, more with large item mods).\n"
             + "What it changes: Compares a fingerprint of the server item list with the one already loaded and keeps the loaded item database when they match.\n"
             + "Impact: Loading time (shorter return to the menu after a raid).\n"
-            + "What to know: Any change to the list, or a failed or slow check, loads it the normal way. Left to SPT Speedups when that mod is installed.\n"
+            + "What to know: Any change to the list, or a failed or slow check, loads it the normal way. Automatically overrides SPT Speedups' overlapping hook while keeping its Hand-in checks active.\n"
             + "Safety: High. Default: ON. Recommended: Keep ON.",
             68);
 
@@ -1068,7 +1068,7 @@ internal static class Settings
             "Each time the game cleans up memory on a loading screen (while a raid loads and several times on the way back to the menu), it runs a full cleanup and then immediately a second full one. On a large modded heap every full cleanup freezes the game for a second or more.\n"
             + "What it changes: Runs the first full cleanup only.\n"
             + "Impact: Loading time (shorter raid loading and return to the menu).\n"
-            + "What to know: Memory that only becomes free once finalizers have run is released by the next cleanup instead. Left to SPT Speedups when that mod is installed.\n"
+            + "What to know: Memory that only becomes free once finalizers have run is released by the next cleanup instead. Automatically overrides SPT Speedups' overlapping hook while keeping its Hand-in checks active.\n"
             + "Safety: High. Default: ON. Recommended: Keep ON.",
             67);
 

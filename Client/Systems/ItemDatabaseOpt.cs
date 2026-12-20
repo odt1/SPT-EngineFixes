@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
@@ -6,7 +7,6 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using BepInEx.Bootstrap;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
@@ -33,12 +33,14 @@ namespace EngineFixes.Systems;
 /// fingerprints match, <c>_itemFactoryCreationTask</c> completes with the loaded factory (clearing <c>_cachedItemNames</c>
 /// and <c>_weaponBuildsStorage</c> for fresh-factory parity). Any change, error, timeout, or mid-check toggle falls back
 /// cleanly to vanilla <c>CreateItemFactory</c>.</para>
-/// Yields cleanly when SPT Speedups (<c>com.kaz.speedups</c>) is installed (detected in <c>Plugin.Start()</c> and
-/// defensively on first use, with no <c>[BepInDependency]</c> load-order impact).
+/// Surgically disables SPT Speedups' (<c>com.kaz.speedups</c> / legacy GUIDs) overlapping <c>CreateItemFactory</c>
+/// Harmony hooks in <c>Plugin.Start()</c> (and defensively on first use, with no <c>[BepInDependency]</c>) so
+/// EngineFixes' hardened implementation owns item database reuse while SPT Speedups' non-overlapping Hand-in checks
+/// remain active. Fails closed (yields) if unpatching fails.
 /// </summary>
 internal static class ItemDatabaseOpt
 {
-    /// <summary>BepInEx GUID and Harmony id of SPT Speedups.</summary>
+    /// <summary>Primary BepInEx GUID and Harmony id of SPT Speedups.</summary>
     internal const string SptSpeedupsGuid = "com.kaz.speedups";
 
     private const string LogTag = "[ItemDatabaseOpt]";
@@ -48,6 +50,7 @@ internal static class ItemDatabaseOpt
     private static readonly byte[] EmptyJsonBytes = Encoding.UTF8.GetBytes("{}");
     private static readonly object ObserveLock = new();
 
+    private static Harmony? _harmony;
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static bool _patched;
@@ -79,6 +82,7 @@ internal static class ItemDatabaseOpt
             return;
 
         _initialized = true;
+        _harmony = harmony;
         _log = log;
         _patched = false;
         _yieldedToSpeedups = false;
@@ -106,16 +110,80 @@ internal static class ItemDatabaseOpt
     }
 
     /// <summary>
-    /// Detects SPT Speedups (<c>com.kaz.speedups</c>) after all plugins have run <c>Awake()</c>, without declaring a
-    /// BepInEx dependency that could reorder unrelated mods. Marks the F12 toggle unavailable immediately on startup.
+    /// Surgically unpatches SPT Speedups' overlapping <c>CreateItemFactory</c> hooks after all plugins have run
+    /// <c>Awake()</c>, without declaring a BepInEx dependency and without touching SPT Speedups' Hand-in hooks.
+    /// Fails closed (yields EngineFixes' toggle) if a Speedups hook cannot be removed.
     /// </summary>
-    public static void CheckAndYieldToSpeedups()
+    public static (int RemovedHooks, bool Clear) DisableOverlappingSpeedupsHooks()
     {
-        if (!_initialized || _yieldedToSpeedups)
-            return;
+        if (!_initialized || !_patched || _harmony == null)
+            return (0, true);
 
-        if (IsSpeedupsPresent())
-            YieldToSpeedups();
+        int removed = 0;
+        try
+        {
+            MethodInfo?[] targets =
+            {
+                AccessTools.Method(
+                    typeof(ItemFactoryCreateOperation),
+                    nameof(ItemFactoryCreateOperation.CreateItemFactory),
+                    new[] { typeof(IClientBackEnd<IEftSession>), typeof(ItemFactory) }),
+                AccessTools.Method(
+                    typeof(ItemFactoryCreateOperation),
+                    nameof(ItemFactoryCreateOperation.CreateItemFactory),
+                    new[] { typeof(IBackendSession), typeof(ItemFactory) }),
+            };
+
+            for (int i = 0; i < targets.Length; i++)
+            {
+                MethodInfo? target = targets[i];
+                if (target == null)
+                    continue;
+
+                Patches? info = Harmony.GetPatchInfo(target);
+                if (info == null)
+                    continue;
+
+                List<string>? toRemove = null;
+                foreach (string owner in info.Owners)
+                {
+                    if (!ItemDatabasePolicy.IsSpeedupsHarmonyOwner(owner))
+                        continue;
+                    (toRemove ??= new List<string>(2)).Add(owner);
+                }
+
+                if (toRemove == null)
+                    continue;
+
+                for (int j = 0; j < toRemove.Count; j++)
+                {
+                    _harmony.Unpatch(target, HarmonyPatchType.All, toRemove[j]);
+                    removed++;
+                }
+
+                Patches? after = Harmony.GetPatchInfo(target);
+                if (after != null)
+                {
+                    foreach (string owner in after.Owners)
+                    {
+                        if (ItemDatabasePolicy.IsSpeedupsHarmonyOwner(owner))
+                        {
+                            _log?.LogWarning($"{LogTag} Could not remove overlapping SPT Speedups hook ({owner}) from {target.Name}; yielding to avoid conflict.");
+                            YieldToSpeedups("disabled: could not unpatch SPT Speedups");
+                            return (removed, false);
+                        }
+                    }
+                }
+            }
+
+            return (removed, true);
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"{LogTag} Error while removing overlapping SPT Speedups hooks; yielding to avoid conflict: {ex.Message}");
+            YieldToSpeedups("disabled: could not unpatch SPT Speedups");
+            return (removed, false);
+        }
     }
 
     public static void Apply()
@@ -149,6 +217,7 @@ internal static class ItemDatabaseOpt
         _wasOn = false;
         _patched = false;
         _yieldedToSpeedups = false;
+        _harmony = null;
         _fetchFingerprint = null;
         _opGeneration++;
         Interlocked.Increment(ref _disableEpoch);
@@ -189,26 +258,14 @@ internal static class ItemDatabaseOpt
         }
     }
 
-    private static void YieldToSpeedups()
+    private static void YieldToSpeedups(string reason)
     {
         _yieldedToSpeedups = true;
         _on = false;
         _wasOn = false;
         Interlocked.Increment(ref _disableEpoch);
         ForgetAll();
-        RuntimeGate.MarkUnavailable(Settings.ReuseUnchangedItemDatabase, "disabled: SPT Speedups is installed");
-    }
-
-    private static bool IsSpeedupsPresent()
-    {
-        if (Chainloader.PluginInfos.ContainsKey(SptSpeedupsGuid))
-            return true;
-
-        MethodInfo? create = AccessTools.Method(
-            typeof(ItemFactoryCreateOperation),
-            nameof(ItemFactoryCreateOperation.CreateItemFactory),
-            new[] { typeof(IClientBackEnd<IEftSession>), typeof(ItemFactory) });
-        return create != null && Harmony.GetPatchInfo(create)?.Owners.Contains(SptSpeedupsGuid) == true;
+        RuntimeGate.MarkUnavailable(Settings.ReuseUnchangedItemDatabase, reason);
     }
 
     private static void ForgetAll()
@@ -307,11 +364,10 @@ internal static class ItemDatabaseOpt
     {
         try
         {
-            if (IsSpeedupsPresent())
-            {
-                YieldToSpeedups();
+            // Defensive check in case PrepareItemTemplatesForItemFactory ever runs before Plugin.Start().
+            (_, bool clear) = DisableOverlappingSpeedupsHooks();
+            if (!clear)
                 return false;
-            }
 
             _fetchFingerprint = BindStreamingFetch();
             return true;

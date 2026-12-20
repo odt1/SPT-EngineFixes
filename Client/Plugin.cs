@@ -909,12 +909,26 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void CheckSptSpeedupsCompatibility()
     {
-        ItemDatabaseOpt.CheckAndYieldToSpeedups();
-        BotSpawnOpt.CheckAndYieldSinglePassToSpeedups();
-        if (Chainloader.PluginInfos.ContainsKey(ItemDatabaseOpt.SptSpeedupsGuid) && Settings.DetailedPatchLogging.Value)
+        (int itemRemoved, _) = ItemDatabaseOpt.DisableOverlappingSpeedupsHooks();
+        (int memRemoved, _) = BotSpawnOpt.DisableOverlappingSpeedupsHooks();
+        int totalRemoved = itemRemoved + memRemoved;
+        if (totalRemoved <= 0)
+            return;
+
+        string verText = "unknown";
+        for (int i = 0; i < ItemDatabasePolicy.SpeedupsHarmonyOwners.Length; i++)
         {
-            Logger.LogInfo("[Plugin] Detected SPT Speedups (com.kaz.speedups); yielding item database reuse and single-pass memory cleanup to it.");
+            if (Chainloader.PluginInfos.TryGetValue(ItemDatabasePolicy.SpeedupsHarmonyOwners[i], out PluginInfo? info)
+                && info.Metadata?.Version != null)
+            {
+                verText = info.Metadata.Version.ToString();
+                break;
+            }
         }
+
+        Logger.LogWarning(
+            $"[Plugin] Detected SPT Speedups {verText}: disabled {totalRemoved} overlapping MemoryCleanup/ItemDatabase Harmony hook(s) " +
+            "so EngineFixes owns both cleanly (SPT Speedups' Hand-in checks remain active).");
     }
 
     private void CheckFuckTheseFxCompatibility()

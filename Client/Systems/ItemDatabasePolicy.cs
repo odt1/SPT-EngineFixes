@@ -34,6 +34,28 @@ public static class ItemDatabasePolicy
     /// <summary>How long a check may wait for its fingerprints before the game loads the list the vanilla way.</summary>
     public const int FingerprintTimeoutMs = 20_000;
 
+    /// <summary>Known BepInEx GUIDs / Harmony IDs of SPT Speedups and its legacy standalone predecessor.</summary>
+    public static readonly string[] SpeedupsHarmonyOwners =
+    {
+        "com.kaz.speedups",
+        "com.local.speedups",
+        "com.local.postraidspeedup",
+    };
+
+    /// <summary>True when <paramref name="owner"/> matches SPT Speedups (current or legacy GUID).</summary>
+    public static bool IsSpeedupsHarmonyOwner(string? owner)
+    {
+        if (string.IsNullOrEmpty(owner))
+            return false;
+
+        for (int i = 0; i < SpeedupsHarmonyOwners.Length; i++)
+        {
+            if (string.Equals(owner, SpeedupsHarmonyOwners[i], StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     private const int StreamBufferBytes = 65_536;
     private const int StringChunkChars = 16_384;
 

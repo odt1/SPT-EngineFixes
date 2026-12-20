@@ -162,6 +162,14 @@ internal static class ItemDatabaseTests
         Check(ItemDatabasePolicy.Decide(string.Empty, string.Empty) == ItemDatabaseDecision.GiveUp, "two empty fingerprints give up");
 
         Check(ItemDatabasePolicy.FingerprintTimeoutMs > 0, "the check must be bounded");
+
+        Check(ItemDatabasePolicy.IsSpeedupsHarmonyOwner("com.kaz.speedups"), "current SPT Speedups GUID matched");
+        Check(ItemDatabasePolicy.IsSpeedupsHarmonyOwner("COM.KAZ.SPEEDUPS"), "GUID match is case-insensitive");
+        Check(ItemDatabasePolicy.IsSpeedupsHarmonyOwner("com.local.speedups"), "legacy SPT Speedups 1.0.0 GUID matched");
+        Check(ItemDatabasePolicy.IsSpeedupsHarmonyOwner("com.local.postraidspeedup"), "legacy Post-Raid Speedup GUID matched");
+        Check(!ItemDatabasePolicy.IsSpeedupsHarmonyOwner(null), "null owner rejected");
+        Check(!ItemDatabasePolicy.IsSpeedupsHarmonyOwner(string.Empty), "empty owner rejected");
+        Check(!ItemDatabasePolicy.IsSpeedupsHarmonyOwner("com.odt.enginefixes"), "unrelated owner rejected");
     }
 
     private static byte[] Body(int length, int seed)
