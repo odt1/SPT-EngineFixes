@@ -303,6 +303,38 @@ internal static class BotCoverSearchOpt
     }
 
     // =========================================================================
+    // Shared bot precondition guard (matches vanilla CoverFindGraphFunc.GetStartPoint)
+    // =========================================================================
+
+    /// <summary>
+    /// Verifies that a bot is active and has initialized voxel/cover/profile state before
+    /// entering the optimized cover search path. Vanilla callers such as
+    /// <c>BotsController.OnGrenadeThrow</c>, <c>BotOwner.OnBodyBotDead</c>, and
+    /// <c>BotsGroup.OnSmokeGrenade</c> can reach <c>BotsGroup.AddPointToSearch</c>
+    /// (which silently catches exceptions) for <c>PreActive</c>/<c>ActiveFail</c> bots whose
+    /// <c>VoxelesPersonalData._data</c> is still null; returning <c>false</c> lets vanilla
+    /// handle those bots untouched without falsely tripping <see cref="RuntimeGate.Fail"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsBotReadyForFastCoverSearch(BotOwner? owner)
+    {
+        if (owner == null
+            || owner.BotState != EBotState.Active
+            || owner.StartCorePoint == null
+            || owner.Memory == null
+            || owner.Memory.BotCurrentCoverInfo == null
+            || owner.VoxelesPersonalData == null
+            || owner.GetPlayer == null
+            || owner.Profile?.Info?.Settings == null)
+        {
+            return false;
+        }
+
+        AICoversData? coversData = owner.VoxelesPersonalData._data;
+        return coversData != null && coversData.Voxels != null;
+    }
+
+    // =========================================================================
     // 2A-1. CoverFindGraphSearchData.GetCover(CoverSearchData data)
     // =========================================================================
 
@@ -324,36 +356,38 @@ internal static class BotCoverSearchOpt
         if (__instance == null
             || data == null
             || data.Bot is not BotCoverSearchInfo botInfo
-            || botInfo._owner == null
+            || !IsBotReadyForFastCoverSearch(botInfo._owner)
             || botInfo._owner.Settings == null
-            || botInfo._owner.Memory == null
             || botInfo._owner.LookSensor == null
-            || botInfo._owner.Profile?.Info?.Settings == null
             || data.CarePositions == null)
+        {
+            return true;
+        }
+
+        if ((AICoversLogger.Instance != null && AICoversLogger.Instance.IsTraceEnable())
+            || (AILogger.Instance != null && AILogger.Instance.IsTraceEnable()))
+        {
+            return true;
+        }
+
+        var core = BotInternalSettingsController.Core;
+        BotSettingsComponents? botSettings = botInfo.Settings;
+        if (core == null || botSettings == null || botSettings.Cover == null)
+        {
+            return true;
+        }
+
+        // Run unmodified vanilla GetStartPoint outside EngineFixes' RuntimeGate.Fail boundary
+        // so any vanilla voxel/graph exception propagates straight to the caller's handler
+        // (e.g. BotsGroup.AddPointToSearch) without permanently disabling OptimizeBotCoverSearch.
+        GroupPoint? startPoint = CoverFindGraphFunc.GetStartPoint(botInfo, data.CenterPos, out _);
+        if (startPoint == null)
         {
             return true;
         }
 
         try
         {
-            if (AICoversLogger.Instance.IsTraceEnable() || AILogger.Instance.IsTraceEnable())
-            {
-                return true;
-            }
-
-            var core = BotInternalSettingsController.Core;
-            BotSettingsComponents? botSettings = botInfo.Settings;
-            if (core == null || botSettings == null || botSettings.Cover == null)
-            {
-                return true;
-            }
-
-            GroupPoint? startPoint = CoverFindGraphFunc.GetStartPoint(botInfo, data.CenterPos, out _);
-            if (startPoint == null)
-            {
-                return true;
-            }
-
             if (botInfo._lastDebug != null)
             {
                 botInfo._lastDebug = null;
@@ -960,22 +994,28 @@ internal static class BotCoverSearchOpt
         if (__instance == null
             || bot == null
             || bot.CoverSearchInfo == null
-            || bot.StartCorePoint == null)
+            || !IsBotReadyForFastCoverSearch(bot))
         {
             return true;
         }
 
+        if (AILogger.Instance != null && AILogger.Instance.IsTraceEnable())
+        {
+            return true;
+        }
+
+        // Run unmodified vanilla GetStartPoint outside EngineFixes' RuntimeGate.Fail boundary
+        // so any vanilla voxel/graph exception (e.g. out-of-bounds null voxelSafe) propagates
+        // directly to the caller's catch block identically to vanilla.
+        _ = bot.StartCorePoint.ConnectionGroupId;
+        GroupPoint? initialStartPoint = CoverFindGraphFunc.GetStartPoint(bot.CoverSearchInfo, pos, out _);
+
         try
         {
-            if (AILogger.Instance.IsTraceEnable())
-            {
-                return true;
-            }
-
             _inClosestSearch = true;
             try
             {
-                __result = RunClosestPointFast(__instance, bot, pos, noRestrictions, goodFunc, maxIterations);
+                __result = RunClosestPointFast(__instance, bot, pos, noRestrictions, goodFunc, maxIterations, initialStartPoint);
                 ClosestSearchesFast++;
                 return false;
             }
@@ -998,9 +1038,9 @@ internal static class BotCoverSearchOpt
         Vector3 pos,
         bool noRestrictions,
         Func<GroupPoint, bool>? goodFunc,
-        int maxIterations)
+        int maxIterations,
+        GroupPoint? initialStartPoint)
     {
-        _ = bot.StartCorePoint.ConnectionGroupId;
         int botId = bot.Id;
         BotCoverSearchInfo searchInfo = bot.CoverSearchInfo;
         finder._doFullLogs = false;
@@ -1019,7 +1059,9 @@ internal static class BotCoverSearchOpt
                 curNoRestrictions = true;
             }
 
-            GroupPoint? startPoint = CoverFindGraphFunc.GetStartPoint(searchInfo, pos, out _);
+            GroupPoint? startPoint = attempt == 0
+                ? initialStartPoint
+                : CoverFindGraphFunc.GetStartPoint(searchInfo, pos, out _);
             GroupPoint? safeCover = null;
             float lastPower = float.MaxValue;
             int iteration = 0;
