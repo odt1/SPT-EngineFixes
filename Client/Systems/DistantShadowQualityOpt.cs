@@ -6,37 +6,52 @@ using BepInEx.Logging;
 using EngineFixes.Config;
 using EngineFixes.Core;
 using HarmonyLib;
-using MonoMod.Cil;
 using UnityEngine;
 using UnityEngine.Rendering;
 
 namespace EngineFixes.Systems;
 
 /// <summary>
-/// Distant shadow mask resolution fix (Quarter/Half/Full, default Half) and stratified PCF filter sample reduction
-/// (default 25/12/8 taps) using the embedded 22.8 KB <c>distantshadows</c> Unity AssetBundle (zero external files on disk).
+/// Full 4-shader /O3 DistantShadow pipeline overhaul and resolution fix (Quarter/Half/Full, default Half) using
+/// the embedded 31.1 KB <c>distantshadows</c> Unity 2022.3.43f1 AssetBundle (zero external files on disk):
+///   1. <c>DistantShadowDownscale.shader</c>: /O3 checkerboard min/max depth reduction without /Od integer divides.
+///   2. <c>DistantShadowSampling.shader</c>: Pass 0 with reversed-Z sky &amp; frustum early-outs, wave-uniform
+///      sub-texel parallax skip + 12-step orthographic <c>FindOccluder</c>, CPU-preweighted rotated Gaussian taps,
+///      and blend-finished skip; Pass 1 <c>_BlurMask</c> extended to <c>Half</c> resolution (4 contiguous gathers
+///      matching vanilla Quarter's 8x8 full-res footprint).
+///   3. <c>DistantShadowUpscale.shader</c>: Fixes EFT's <c>HALF_DEPTH</c> center-tap bug (<c>pos &gt;&gt; 2</c> -&gt;
+///      <c>pos &gt;&gt; 1</c>), replaces 10x 4x4 <c>unity_CameraInvProjection</c> matmuls + 3 GPU scratch arrays
+///      with <c>rcp(_ZBufferParams.z * z + _ZBufferParams.w)</c>, and runs with <c>ENABLE_BLUR_MASK</c> at Half.
+///   4. <c>DistantShadowBlur.shader</c>: Replaces 16-28x 4x4 matmuls + scratch arrays + UV roundtrips with
+///      direct clamped integer loads + <c>rcp</c> eye-depth and <c>ENABLE_BLUR_MASK</c> early discard at Half.
 /// Dormant on FIKA Headless. Composes cleanly with <see cref="ShadowCasterCuller"/> (idle depth gate),
 /// <see cref="RenderPassOpt"/> (unscoped optic skip + keyword dirty cache), and <see cref="RaidFixes"/> (completed blend trim).
-/// Ported from rootdarkarchon's SPT-FuckTheseFX (MIT).
+/// Resolution and stratified PCF concept originally ported from rootdarkarchon's SPT-FuckTheseFX (MIT).
 /// </summary>
 internal static class DistantShadowQualityOpt
 {
     internal const string EmbeddedBundleResourceName = "EngineFixes.Resources.distantshadows";
-    private const string EmbeddedShaderAssetPath = "Assets/DistantShadowSampling.shader";
+    internal const string DownscaleShaderAssetPath = "Assets/DistantShadowDownscale.shader";
+    internal const string SamplingShaderAssetPath = "Assets/DistantShadowSampling.shader";
+    internal const string UpscaleShaderAssetPath = "Assets/DistantShadowUpscale.shader";
+    internal const string BlurShaderAssetPath = "Assets/DistantShadowBlur.shader";
     private static readonly Guid ExpectedAssemblyCSharpMvid = new("cc2d80b0-6d5b-4cb1-a581-6d2cc901d4c7");
 
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static bool _resolutionPatched;
-    private static bool _samplingPatched;
-    private static bool _samplingManipulatorMatched;
-    private static bool _suppressSamplingForRestore;
-    private static bool _samplingWarned;
+    private static bool _pipelinePatched;
+    private static bool _suppressForRestore;
+    private static bool _pipelineWarned;
 
     private static AssetBundle? _bundle;
-    private static Shader? _shader;
+    private static Shader? _downscaleShader;
+    private static Shader? _samplingShader;
+    private static Shader? _upscaleShader;
+    private static Shader? _blurShader;
     private static MethodInfo? _setupMaskMethod;
-    private static Vector4[][]? _taps;
+    private static Vector4[][]? _uniformTaps;
+    private static Vector4[][]? _gaussTaps;
 
     private static readonly Dictionary<DistantShadow, DistantShadowResolutionState> ResStates = new();
     private static readonly List<DistantShadow> DeadShadows = new();
@@ -44,12 +59,41 @@ internal static class DistantShadowQualityOpt
     private static readonly List<Material> DeadMaterials = new();
     private static readonly Dictionary<CommandBuffer, MaskRecording> Recordings = new();
     private static readonly List<KeyValuePair<CommandBuffer, MaskRecording>> PendingRestores = new();
-    private static readonly HashSet<CommandBuffer> CustomMaterialBuffers = new();
     private static readonly List<CommandBuffer> DeadBuffers = new();
     private static int _cleanupCounter;
 
+    // EFT global shader property IDs
+    private static int _idGlobalShadow;
+    private static int _idGlobalShadowSampled;
+    private static int _idGlobalShadowWorldToScreen;
+    private static int _idGlobalShadowWorldToView;
+    private static int _idGlobalShadowProjection;
+    private static int _idParallaxSearchMul;
+    private static int _idGlobalShadowSettings;
+    private static int _idDepthTextureTexelSize;
+    private static int _idGlobalShadowSampled2;
+    private static int _idGlobalShadowWorldToScreen2;
+    private static int _idGlobalShadowWorldToView2;
+    private static int _idGlobalShadowProjection2;
+    private static int _idGlobalShadowProj;
+    private static int _idGlobalShadowTexelSize;
+    private static int _idDebugParams;
+    private static int _idGlobalShadowL0;
+    private static int _idGlobalShadowL0Old;
+    private static int _idGlobalShadowL1;
+    private static int _idLowResDepth;
+    private static int _idHaltonOffsets;
+    private static int _idShadowMaskLowRes;
+    private static int _idBlurMask;
+    private static int _idDsBlurThreshold;
+    private static int _idMainTex;
+    private static int _idPreComputedGlobalShadow;
+
+    // EngineFixes stratified PCF shader property IDs
     private static int _idDsCount;
+    private static int _idDsInvCount;
     private static int _idDsTaps;
+    private static int _idDsGaussTaps;
 
     private sealed class MaskRecording
     {
@@ -81,17 +125,46 @@ internal static class DistantShadowQualityOpt
 
         _log = log;
         _initialized = true;
-        _idDsCount = Shader.PropertyToID("_FTFX_DSCount");
-        _idDsTaps = Shader.PropertyToID("_FTFX_DSTaps");
+        InitShaderIds();
 
-        InstallResolutionPatch(harmony, log);
-        if (_resolutionPatched)
-            InstallSamplingPatch(harmony, log);
-        else
-            MarkSamplingUnavailable("disabled: resolution patch unavailable");
+        InstallPatches(harmony, log);
 
         if (Settings.DetailedPatchLogging.Value)
-            log.LogInfo($"[DistantShadowQualityOpt] Initialized (Resolution={_resolutionPatched}, StratifiedPcf={_samplingPatched}).");
+            log.LogInfo($"[DistantShadowQualityOpt] Initialized (Resolution={_resolutionPatched}, OptimizedPipeline={_pipelinePatched}).");
+    }
+
+    private static void InitShaderIds()
+    {
+        _idGlobalShadow = Shader.PropertyToID("GlobalShadow");
+        _idGlobalShadowSampled = Shader.PropertyToID("GlobalShadowSampled");
+        _idGlobalShadowWorldToScreen = Shader.PropertyToID("GlobalShadowWorldToScreen");
+        _idGlobalShadowWorldToView = Shader.PropertyToID("GlobalShadowWorldToView");
+        _idGlobalShadowProjection = Shader.PropertyToID("GlobalShadowProjection");
+        _idParallaxSearchMul = Shader.PropertyToID("ParallaxSearchMul");
+        _idGlobalShadowSettings = Shader.PropertyToID("GlobalShadowSettings");
+        _idDepthTextureTexelSize = Shader.PropertyToID("DepthTexture_TexelSize");
+        _idGlobalShadowSampled2 = Shader.PropertyToID("GlobalShadowSampled2");
+        _idGlobalShadowWorldToScreen2 = Shader.PropertyToID("GlobalShadowWorldToScreen2");
+        _idGlobalShadowWorldToView2 = Shader.PropertyToID("GlobalShadowWorldToView2");
+        _idGlobalShadowProjection2 = Shader.PropertyToID("GlobalShadowProjection2");
+        _idGlobalShadowProj = Shader.PropertyToID("GlobalShadowProj");
+        _idGlobalShadowTexelSize = Shader.PropertyToID("GlobalShadowTexelSize");
+        _idDebugParams = Shader.PropertyToID("DebugParams");
+        _idGlobalShadowL0 = Shader.PropertyToID("GlobalShadowL0");
+        _idGlobalShadowL0Old = Shader.PropertyToID("GlobalShadowL0Old");
+        _idGlobalShadowL1 = Shader.PropertyToID("GlobalShadowL1");
+        _idLowResDepth = Shader.PropertyToID("_LowResDepth");
+        _idHaltonOffsets = Shader.PropertyToID("HaltonOffsets");
+        _idShadowMaskLowRes = Shader.PropertyToID("ShadowMaskLowRes");
+        _idBlurMask = Shader.PropertyToID("_BlurMask");
+        _idDsBlurThreshold = Shader.PropertyToID("DSBlurThreshold");
+        _idMainTex = Shader.PropertyToID("_MainTex");
+        _idPreComputedGlobalShadow = Shader.PropertyToID("PreComputedGlobalShadow");
+
+        _idDsCount = Shader.PropertyToID("_FTFX_DSCount");
+        _idDsInvCount = Shader.PropertyToID("_EF_DSInvCount");
+        _idDsTaps = Shader.PropertyToID("_FTFX_DSTaps");
+        _idDsGaussTaps = Shader.PropertyToID("_EF_DSGaussTaps");
     }
 
     public static void Apply()
@@ -102,7 +175,7 @@ internal static class DistantShadowQualityOpt
         if (!IsResolutionActive())
             RestoreExternalResolutions();
 
-        if (!IsSamplingActive())
+        if (!IsOptimizedPipelineActive())
             ReRecordNativeCommandBuffers();
     }
 
@@ -123,58 +196,66 @@ internal static class DistantShadowQualityOpt
         if (!_initialized || RuntimeGate.IsHeadless)
             return;
 
-        _suppressSamplingForRestore = true;
+        _suppressForRestore = true;
         try
         {
             RestoreExternalResolutions();
             ReRecordNativeCommandBuffers();
             Recordings.Clear();
-            CustomMaterialBuffers.Clear();
             DestroyClonedMaterials();
             Shader.DisableKeyword("HALF_DEPTH");
             Shader.DisableKeyword("QUARTER_DEPTH");
+            Shader.DisableKeyword("ENABLE_BLUR_MASK");
         }
         finally
         {
-            _suppressSamplingForRestore = false;
+            _suppressForRestore = false;
         }
     }
 
     public static void Shutdown()
     {
         _initialized = false;
-        _suppressSamplingForRestore = true;
+        _suppressForRestore = true;
 
         try
         {
             RestoreExternalResolutions();
             ReRecordNativeCommandBuffers();
             Recordings.Clear();
-            CustomMaterialBuffers.Clear();
             DestroyClonedMaterials();
             Shader.DisableKeyword("HALF_DEPTH");
             Shader.DisableKeyword("QUARTER_DEPTH");
+            Shader.DisableKeyword("ENABLE_BLUR_MASK");
         }
         finally
         {
-            _suppressSamplingForRestore = false;
+            _suppressForRestore = false;
         }
 
+        UnloadShaders();
+        _setupMaskMethod = null;
+        _uniformTaps = null;
+        _gaussTaps = null;
+        _resolutionPatched = false;
+        _pipelinePatched = false;
+        _pipelineWarned = false;
+        _cleanupCounter = 0;
+        _log = null;
+    }
+
+    private static void UnloadShaders()
+    {
         if (_bundle != null)
         {
             try { _bundle.Unload(true); } catch { }
             _bundle = null;
         }
 
-        _shader = null;
-        _setupMaskMethod = null;
-        _taps = null;
-        _resolutionPatched = false;
-        _samplingPatched = false;
-        _samplingManipulatorMatched = false;
-        _samplingWarned = false;
-        _cleanupCounter = 0;
-        _log = null;
+        _downscaleShader = null;
+        _samplingShader = null;
+        _upscaleShader = null;
+        _blurShader = null;
     }
 
     private static bool IsResolutionActive()
@@ -184,21 +265,25 @@ internal static class DistantShadowQualityOpt
             && RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.FixDistantShadowResolution);
     }
 
-    private static bool IsSamplingActive()
+    private static bool IsOptimizedPipelineActive()
     {
         return _initialized
-            && !_suppressSamplingForRestore
-            && _samplingPatched
-            && _samplingManipulatorMatched
-            && _shader != null
-            && RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.FixDistantShadowResolution)
-            && RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.AdjustDistantShadowFilterSamples);
+            && !_suppressForRestore
+            && _pipelinePatched
+            && _downscaleShader != null
+            && _samplingShader != null
+            && _upscaleShader != null
+            && _blurShader != null
+            && _uniformTaps != null
+            && _gaussTaps != null
+            && RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.FixDistantShadowResolution);
     }
 
-    private static void MarkResolutionUnavailable(string reason)
+    private static void MarkAllUnavailable(string reason)
     {
         RuntimeGate.MarkUnavailable(Settings.FixDistantShadowResolution, reason);
         RuntimeGate.MarkUnavailable(Settings.DistantShadowResolution, reason);
+        MarkSamplingUnavailable(reason);
     }
 
     private static void MarkSamplingUnavailable(string reason)
@@ -210,23 +295,29 @@ internal static class DistantShadowQualityOpt
     }
 
     // =========================================================================
-    // 1. Resolution Control (DistantShadow.Update Prefix at Priority.Last)
+    // 1. Installation (Resolution Control + 4-Shader /O3 Embedded AssetBundle)
     // =========================================================================
 
-    private static void InstallResolutionPatch(Harmony harmony, ManualLogSource log)
+    private static void InstallPatches(Harmony harmony, ManualLogSource log)
     {
         try
         {
             if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11)
             {
-                MarkResolutionUnavailable("disabled: requires Direct3D11");
+                MarkAllUnavailable("disabled: requires Direct3D11");
+                return;
+            }
+
+            if (typeof(DistantShadow).Module.ModuleVersionId != ExpectedAssemblyCSharpMvid)
+            {
+                MarkAllUnavailable("disabled: Assembly-CSharp build mismatch");
                 return;
             }
 
             MethodInfo? mUpdate = AccessTools.DeclaredMethod(typeof(DistantShadow), nameof(DistantShadow.Update), Type.EmptyTypes);
             if (mUpdate == null || mUpdate.ReturnType != typeof(void))
             {
-                MarkResolutionUnavailable("disabled: DistantShadow.Update not found");
+                MarkAllUnavailable("disabled: DistantShadow.Update not found");
                 return;
             }
 
@@ -234,7 +325,7 @@ internal static class DistantShadowQualityOpt
                 || Convert.ToInt32(Enum.Parse(typeof(DistantShadow.ResolutionState), "HALF")) != 1
                 || Convert.ToInt32(Enum.Parse(typeof(DistantShadow.ResolutionState), "FULL")) != 2)
             {
-                MarkResolutionUnavailable("disabled: ResolutionState enum layout changed");
+                MarkAllUnavailable("disabled: ResolutionState enum layout changed");
                 return;
             }
 
@@ -248,24 +339,102 @@ internal static class DistantShadowQualityOpt
                     typeof(RenderTexture), typeof(RenderTexture), typeof(RenderTexture), typeof(RenderTexture),
                 });
 
+            if (_setupMaskMethod == null)
+            {
+                MarkAllUnavailable("disabled: SetupComputeShadowMaskCommandBuffer not found");
+                return;
+            }
+
+            bool shadersLoaded = LoadEmbeddedShaders(log);
+            if (shadersLoaded)
+                BuildPreweightedTapTables();
+            else
+                MarkSamplingUnavailable("disabled: embedded distant shadow shader bundle unavailable");
+
             harmony.Patch(
                 mUpdate,
                 prefix: new HarmonyMethod(typeof(DistantShadowQualityOpt), nameof(BeforeDistantShadowUpdate)) { priority = Priority.Last });
 
-            if (_setupMaskMethod != null)
-            {
-                harmony.Patch(
-                    _setupMaskMethod,
-                    prefix: new HarmonyMethod(typeof(DistantShadowQualityOpt), nameof(BeforeMaskRecordingPrefix)));
-            }
+            // Run AFTER RenderPassOpt (unscoped optic skip -> __runOriginal=false) and RaidFixes
+            // (completed-blend DisableShaderKeyword) so both compose cleanly before we record draws.
+            harmony.Patch(
+                _setupMaskMethod,
+                prefix: new HarmonyMethod(typeof(DistantShadowQualityOpt), nameof(SetupComputeMaskPrefix)) { priority = Priority.Last });
 
             _resolutionPatched = true;
+            _pipelinePatched = shadersLoaded;
         }
         catch (Exception ex)
         {
-            log.LogWarning($"[DistantShadowQualityOpt] Resolution patch skipped: {ex.Message}");
-            RuntimeGate.Fail(Settings.FixDistantShadowResolution, ex, nameof(InstallResolutionPatch));
+            UnloadShaders();
+            log.LogWarning($"[DistantShadowQualityOpt] Patch skipped: {ex.Message}");
+            RuntimeGate.Fail(Settings.FixDistantShadowResolution, ex, nameof(InstallPatches));
         }
+    }
+
+    private static bool LoadEmbeddedShaders(ManualLogSource log)
+    {
+        byte[]? bundleBytes = LoadEmbeddedBundleBytes();
+        if (bundleBytes == null || bundleBytes.Length == 0)
+        {
+            log.LogWarning("[DistantShadowQualityOpt] Embedded shader bundle resource missing.");
+            return false;
+        }
+
+        _bundle = AssetBundle.LoadFromMemory(bundleBytes);
+        if (_bundle == null)
+        {
+            log.LogWarning("[DistantShadowQualityOpt] AssetBundle.LoadFromMemory returned null.");
+            return false;
+        }
+
+        _downscaleShader = _bundle.LoadAsset<Shader>(DownscaleShaderAssetPath);
+        _samplingShader = _bundle.LoadAsset<Shader>(SamplingShaderAssetPath);
+        _upscaleShader = _bundle.LoadAsset<Shader>(UpscaleShaderAssetPath);
+        _blurShader = _bundle.LoadAsset<Shader>(BlurShaderAssetPath);
+
+        if (_downscaleShader == null || !_downscaleShader.isSupported
+            || _samplingShader == null || !_samplingShader.isSupported || _samplingShader.passCount < 2
+            || _upscaleShader == null || !_upscaleShader.isSupported
+            || _blurShader == null || !_blurShader.isSupported || _blurShader.passCount < 2)
+        {
+            log.LogWarning("[DistantShadowQualityOpt] One or more embedded distant shadow shaders are missing or unsupported on this GPU.");
+            UnloadShaders();
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void BuildPreweightedTapTables()
+    {
+        _uniformTaps = new Vector4[26][];
+        _gaussTaps = new Vector4[26][];
+
+        for (int count = 1; count <= 25; count++)
+        {
+            DistantShadowSampleMath.ComputePreweightedTaps(count, out var uTaps, out var gTaps);
+            var uVec = new Vector4[25];
+            var gVec = new Vector4[25];
+            for (int i = 0; i < 25; i++)
+            {
+                uVec[i] = new Vector4(uTaps[i].X, uTaps[i].Y, uTaps[i].Weight, 0f);
+                gVec[i] = new Vector4(gTaps[i].X, gTaps[i].Y, gTaps[i].Weight, 0f);
+            }
+            _uniformTaps[count] = uVec;
+            _gaussTaps[count] = gVec;
+        }
+    }
+
+    private static byte[]? LoadEmbeddedBundleBytes()
+    {
+        using Stream? stream = typeof(DistantShadowQualityOpt).Assembly.GetManifestResourceStream(EmbeddedBundleResourceName);
+        if (stream == null)
+            return null;
+
+        using var ms = new MemoryStream((int)stream.Length);
+        stream.CopyTo(ms);
+        return ms.ToArray();
     }
 
     private static void EmitKeywordDisables(CommandBuffer cmdBuf, DistantShadow.ResolutionState resState)
@@ -287,34 +456,34 @@ internal static class DistantShadowQualityOpt
         }
     }
 
-    private static void BeforeMaskRecordingPrefix(
-        bool __runOriginal,
-        CommandBuffer cmdBuf,
-        DistantShadow.ResolutionState resState)
+    private static bool IsExpectedMaterial(Material? mat, string expectedShaderName)
     {
-        if (!__runOriginal || cmdBuf == null)
-            return;
-
-        CustomMaterialBuffers.Remove(cmdBuf);
-        if (!_initialized)
-            return;
-
-        EmitKeywordDisables(cmdBuf, resState);
+        return mat != null
+            && mat.shader != null
+            && string.Equals(mat.shader.name, expectedShaderName, StringComparison.Ordinal);
     }
 
-    private static bool CanUseStratifiedShader(DistantShadow owner, Material? original)
+    internal static bool CanUseOptimizedPipeline(DistantShadow? owner)
     {
+        if (owner == null)
+            return false;
+
         return owner.EnableDistantShadowPCF
             && !owner.EnableAdaptiveBias
             && !owner.EnableMultiviewTiles
             && !owner.EnablePCFShift
-            && original != null
-            && original.shader != null
-            && original.shader.name == "EFT/DistantShadowComputeMask"
-            && !original.IsKeywordEnabled("ADAPTIVE_DEPTH_BIAS")
-            && !original.IsKeywordEnabled("DISTANT_SHADOW_MULTIPROJECTION")
-            && !original.IsKeywordEnabled("ENABLE_PCF_SHIFT");
+            && IsExpectedMaterial(owner.DownscaleDepthMaterial, "EFT/DistantShadowDownscaleDepth")
+            && IsExpectedMaterial(owner.ComputeShadowMaskMaterial, "EFT/DistantShadowComputeMask")
+            && IsExpectedMaterial(owner.UpscaleShadowMaskMaterial, "EFT/DistantShadowUpscaleMask")
+            && IsExpectedMaterial(owner.ShadowMaskBlurMaterial, "EFT/DistantShadowBlur")
+            && !owner.ComputeShadowMaskMaterial.IsKeywordEnabled("ADAPTIVE_DEPTH_BIAS")
+            && !owner.ComputeShadowMaskMaterial.IsKeywordEnabled("DISTANT_SHADOW_MULTIPROJECTION")
+            && !owner.ComputeShadowMaskMaterial.IsKeywordEnabled("ENABLE_PCF_SHIFT");
     }
+
+    // =========================================================================
+    // 2. Resolution Control (DistantShadow.Update Prefix at Priority.Last)
+    // =========================================================================
 
     private static void BeforeDistantShadowUpdate(DistantShadow __instance)
     {
@@ -325,17 +494,11 @@ internal static class DistantShadowQualityOpt
         {
             int requested = IsResolutionActive() ? (int)Settings.DistantShadowResolution.Value : -1;
 
-            // Guard against silent 4x/16x GPU tax: when the user opted into Half/Full WITH stratified
-            // sample reduction (< 25 taps) to keep GPU cost bounded, do not force Half/Full if stratified
-            // sampling is unavailable/failed or this DistantShadow instance must fall back to the 25-tap native shader.
+            // Guard against silent 4x/16x GPU tax and EFT's HALF_DEPTH (pos >> 2) upscale bug:
+            // never force Half/Full if our optimized 4-shader pipeline is unavailable or cannot
+            // handle this DistantShadow instance's shader configuration.
             if (requested > (int)DistantShadow.ResolutionState.QUARTER
-                && Settings.AdjustDistantShadowFilterSamples.Value
-                && DistantShadowSampleMath.SelectSampleCount(
-                    requested,
-                    Settings.DistantShadowQuarterSamples.Value,
-                    Settings.DistantShadowHalfSamples.Value,
-                    Settings.DistantShadowFullSamples.Value) < 25
-                && (!IsSamplingActive() || !CanUseStratifiedShader(__instance, __instance.ComputeShadowMaskMaterial)))
+                && (!IsOptimizedPipelineActive() || !CanUseOptimizedPipeline(__instance)))
             {
                 requested = -1;
             }
@@ -382,189 +545,34 @@ internal static class DistantShadowQualityOpt
     }
 
     // =========================================================================
-    // 2. Stratified PCF Sample Control (embedded 22.8 KB AssetBundle)
+    // 3. Optimized 4-Shader CommandBuffer Recording (Priority.Last Prefix)
     // =========================================================================
 
-    private static void InstallSamplingPatch(Harmony harmony, ManualLogSource log)
+    private static Material GetOrCreateClonedMaterial(Material original, Shader replacementShader)
     {
-        try
+        if (ClonedMaterials.TryGetValue(original, out Material? material)
+            && material != null
+            && ReferenceEquals(material.shader, replacementShader))
         {
-            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11)
-            {
-                MarkSamplingUnavailable("disabled: requires Direct3D11");
-                return;
-            }
-
-            if (typeof(DistantShadow).Module.ModuleVersionId != ExpectedAssemblyCSharpMvid)
-            {
-                MarkSamplingUnavailable("disabled: Assembly-CSharp build mismatch");
-                return;
-            }
-
-            _setupMaskMethod ??= AccessTools.DeclaredMethod(
-                typeof(DistantShadow),
-                nameof(DistantShadow.SetupComputeShadowMaskCommandBuffer),
-                new[]
-                {
-                    typeof(CommandBuffer), typeof(int), typeof(int), typeof(Vector4), typeof(Vector4),
-                    typeof(Rect), typeof(Rect), typeof(DistantShadow.ResolutionState), typeof(RenderTexture),
-                    typeof(RenderTexture), typeof(RenderTexture), typeof(RenderTexture), typeof(RenderTexture),
-                });
-            if (_setupMaskMethod == null)
-            {
-                MarkSamplingUnavailable("disabled: SetupComputeShadowMaskCommandBuffer not found");
-                return;
-            }
-
-            byte[]? bundleBytes = LoadEmbeddedBundleBytes();
-            if (bundleBytes == null || bundleBytes.Length == 0)
-            {
-                MarkSamplingUnavailable("disabled: embedded shader resource missing");
-                return;
-            }
-
-            _bundle = AssetBundle.LoadFromMemory(bundleBytes);
-            _shader = _bundle != null ? _bundle.LoadAsset<Shader>(EmbeddedShaderAssetPath) : null;
-            if (_shader == null || !_shader.isSupported)
-            {
-                if (_bundle != null)
-                {
-                    _bundle.Unload(true);
-                    _bundle = null;
-                }
-                _shader = null;
-                MarkSamplingUnavailable("disabled: distant shadow shader unsupported");
-                return;
-            }
-
-            _taps = new Vector4[26][];
-            for (int count = 1; count <= 25; count++)
-            {
-                (float X, float Y)[] coords = DistantShadowSampleMath.ComputeTapCoords(count);
-                var vec = new Vector4[25];
-                for (int i = 0; i < 25; i++)
-                    vec[i] = new Vector4(coords[i].X, coords[i].Y, 0f, 0f);
-                _taps[count] = vec;
-            }
-
-            _samplingManipulatorMatched = false;
-            if (!ManipulatorInstaller.Patch(
-                harmony,
-                _setupMaskMethod,
-                typeof(DistantShadowQualityOpt),
-                nameof(ReplaceMaskDrawIlManipulator),
-                () => _samplingManipulatorMatched,
-                priority: Priority.First))
-            {
-                _bundle?.Unload(true);
-                _bundle = null;
-                _shader = null;
-                MarkSamplingUnavailable("disabled: unsupported SetupComputeShadowMaskCommandBuffer IL");
-                return;
-            }
-
-            harmony.Patch(
-                _setupMaskMethod,
-                postfix: new HarmonyMethod(typeof(DistantShadowQualityOpt), nameof(AfterMaskRecordingPostfix)));
-
-            _samplingPatched = true;
-        }
-        catch (Exception ex)
-        {
-            log.LogWarning($"[DistantShadowQualityOpt] Stratified PCF sampling unavailable; retaining native shader: {ex.Message}");
-            if (_bundle != null)
-            {
-                try { _bundle.Unload(true); } catch { }
-                _bundle = null;
-            }
-            _shader = null;
-            RuntimeGate.Fail(Settings.AdjustDistantShadowFilterSamples, ex, nameof(InstallSamplingPatch));
-        }
-    }
-
-    private static byte[]? LoadEmbeddedBundleBytes()
-    {
-        using Stream? stream = typeof(DistantShadowQualityOpt).Assembly.GetManifestResourceStream(EmbeddedBundleResourceName);
-        if (stream == null)
-            return null;
-
-        using var ms = new MemoryStream((int)stream.Length);
-        stream.CopyTo(ms);
-        return ms.ToArray();
-    }
-
-    private static void ReplaceMaskDrawIlManipulator(ILContext il)
-    {
-        MethodInfo? selectMethod = AccessTools.Method(typeof(DistantShadowQualityOpt), nameof(SelectMaskMaterial));
-        _samplingManipulatorMatched = RenderPassIlPatcher.TryPatchDistantShadowMaskDraw(il, selectMethod);
-    }
-
-    internal static Material? SelectMaskMaterial(
-        Material? original,
-        DistantShadow? owner,
-        DistantShadow.ResolutionState resolution,
-        CommandBuffer? cb)
-    {
-        if (IsSamplingActive()
-            && _taps != null
-            && owner != null
-            && original != null
-            && (int)resolution >= 0
-            && (int)resolution <= 2
-            && CanUseStratifiedShader(owner, original))
-        {
-            int count = DistantShadowSampleMath.SelectSampleCount(
-                (int)resolution,
-                Settings.DistantShadowQuarterSamples.Value,
-                Settings.DistantShadowHalfSamples.Value,
-                Settings.DistantShadowFullSamples.Value);
-
-            // 25 retains the exact native draw path.
-            if (count < 25 && IsMaskBuffer(owner, cb))
-            {
-                try
-                {
-                    if (!ClonedMaterials.TryGetValue(original, out Material? material) || material == null)
-                    {
-                        // new Material(original) already copies all serialized properties and local keywords;
-                        // EFT only drives per-frame DistantShadow uniforms via CommandBuffer.SetGlobal*,
-                        // so re-syncing periodically in PruneDeadEntries avoids per-frame material dirtying.
-                        material = new Material(original)
-                        {
-                            shader = _shader,
-                            hideFlags = HideFlags.HideAndDontSave,
-                        };
-                        ClonedMaterials[original] = material;
-                    }
-
-                    cb!.SetGlobalInt(_idDsCount, count);
-                    cb.SetGlobalVectorArray(_idDsTaps, _taps[count]);
-                    CustomMaterialBuffers.Add(cb);
-                    return material;
-                }
-                catch (Exception ex)
-                {
-                    if (!_samplingWarned)
-                    {
-                        _samplingWarned = true;
-                        _log?.LogWarning($"[DistantShadowQualityOpt] Distant shadow draw retained natively: {ex.Message}");
-                    }
-                }
-            }
+            return material;
         }
 
-        return original;
+        if (material != null)
+            DestroyMaterial(material);
+
+        // new Material(original) already copies all serialized properties and local keywords;
+        // EFT only drives per-frame DistantShadow uniforms via CommandBuffer.SetGlobal* / MPB,
+        // so re-syncing periodically in PruneDeadEntries avoids per-frame material dirtying.
+        material = new Material(original)
+        {
+            shader = replacementShader,
+            hideFlags = HideFlags.HideAndDontSave,
+        };
+        ClonedMaterials[original] = material;
+        return material;
     }
 
-    private static bool IsMaskBuffer(DistantShadow? owner, CommandBuffer? cb)
-    {
-        return owner != null
-            && owner.MasterCamera != null
-            && cb != null
-            && (ReferenceEquals(owner._computeMaskCmdBuf, cb) || ReferenceEquals(owner._computeMaskOpticCmdBuf, cb));
-    }
-
-    private static void AfterMaskRecordingPostfix(
+    private static bool SetupComputeMaskPrefix(
         DistantShadow __instance,
         bool __runOriginal,
         CommandBuffer cmdBuf,
@@ -577,31 +585,278 @@ internal static class DistantShadowQualityOpt
         DistantShadow.ResolutionState resState,
         RenderTexture lowResDepth,
         RenderTexture lowResShadowMask,
-        RenderTexture blurMask,
+        RenderTexture? blurMask,
         RenderTexture hiResShadowMask,
         RenderTexture hiResShadowMaskBuf)
     {
-        // Skip recording when RenderPassOpt skipped an unscoped optic command buffer or no custom material was bound.
-        if (!__runOriginal || !_initialized || !_samplingPatched || cmdBuf == null)
-            return;
+        if (!__runOriginal || cmdBuf == null)
+            return true;
 
-        if (!CustomMaterialBuffers.Remove(cmdBuf))
+        if (!_initialized)
+            return true;
+
+        EmitKeywordDisables(cmdBuf, resState);
+
+        if (!IsOptimizedPipelineActive()
+            || !CanUseOptimizedPipeline(__instance)
+            || !IsMaskBuffer(__instance, cmdBuf))
         {
             Recordings.Remove(cmdBuf);
-            return;
+            return true;
         }
 
-        if (!IsMaskBuffer(__instance, cmdBuf))
-            return;
+        if (__instance.mesh == null
+            || __instance._haltonOffsetsBuffer == null
+            || !__instance._haltonOffsetsBuffer.IsValid()
+            || __instance._depthRTs == null
+            || __instance.CameraParametersCache == null
+            || (uint)targetIdx >= (uint)__instance._depthRTs.Length
+            || (uint)targetIdx >= (uint)__instance.CameraParametersCache.Count
+            || __instance._depthRTs[targetIdx] == null
+            || __instance.CameraParametersCache[targetIdx] == null
+            || (__instance.EnableShadowsBlend
+                && ((uint)targetIdxOld >= (uint)__instance._depthRTs.Length
+                    || (uint)targetIdxOld >= (uint)__instance.CameraParametersCache.Count
+                    || __instance._depthRTs[targetIdxOld] == null
+                    || __instance.CameraParametersCache[targetIdxOld] == null)))
+        {
+            Recordings.Remove(cmdBuf);
+            return true;
+        }
 
+        try
+        {
+            int count = RuntimeGate.IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.AdjustDistantShadowFilterSamples)
+                ? DistantShadowSampleMath.SelectSampleCount(
+                    (int)resState,
+                    Settings.DistantShadowQuarterSamples.Value,
+                    Settings.DistantShadowHalfSamples.Value,
+                    Settings.DistantShadowFullSamples.Value)
+                : 25;
+
+            Material downscaleMat = GetOrCreateClonedMaterial(__instance.DownscaleDepthMaterial, _downscaleShader!);
+            Material samplingMat = GetOrCreateClonedMaterial(__instance.ComputeShadowMaskMaterial, _samplingShader!);
+            Material upscaleMat = GetOrCreateClonedMaterial(__instance.UpscaleShadowMaskMaterial, _upscaleShader!);
+            Material blurMat = GetOrCreateClonedMaterial(__instance.ShadowMaskBlurMaterial, _blurShader!);
+
+            DistantShadow.CachedParameters curParams = __instance.CameraParametersCache[targetIdx];
+            cmdBuf.SetGlobalTexture(_idGlobalShadow, __instance._depthRTs[targetIdx]);
+            cmdBuf.SetGlobalTexture(_idGlobalShadowSampled, __instance._depthRTs[targetIdx]);
+            cmdBuf.SetGlobalMatrix(_idGlobalShadowWorldToScreen, curParams._cachedGlobalShadowWorldToScreen);
+            cmdBuf.SetGlobalMatrix(_idGlobalShadowWorldToView, curParams._cachedGlobalShadowWorldToView);
+            cmdBuf.SetGlobalMatrix(_idGlobalShadowProjection, curParams._cachedGlobalShadowProjGPU);
+
+            float parallaxMul = __instance.ParallaxSearchMul;
+            if (__instance.AutoParallaxSearchMul)
+            {
+                float autoMul = __instance.SunAltSpeed != 0f
+                    ? Mathf.Max(__instance.ComputeParallaxSearchMul(__instance.SunAltSpeed, __instance.SunAltCosine), 0f)
+                    : 0f;
+                // Match vanilla EFT computation verbatim; our shader handles wave-uniform sub-texel skip + 12-step ortho march.
+                autoMul = Mathf.Min(parallaxMul, __instance.ParallaxSearchMul);
+                parallaxMul = Mathf.Lerp(parallaxMul, autoMul, __instance.AutoMulChangeSpeed);
+            }
+            parallaxMul *= Mathf.Clamp01(__instance.ParallaxSearchMulFadeInTimeCur / 10f);
+            cmdBuf.SetGlobalFloat(_idParallaxSearchMul, parallaxMul);
+
+            float adaptiveFlag = __instance.EnableAdaptiveBias ? 1f : 0f;
+            cmdBuf.SetGlobalVector(
+                _idGlobalShadowSettings,
+                new Vector4(adaptiveFlag, __instance.ConstantBias, __instance.AdaptiveBiasK, __instance.PCFShift));
+
+            int fullW = Math.Max(1, __instance.FullResWidth());
+            int fullH = Math.Max(1, __instance.FullResHeight());
+            cmdBuf.SetGlobalVector(
+                _idDepthTextureTexelSize,
+                new Vector4(fullW, fullH, 1f / fullW, 1f / fullH));
+
+            if (__instance.EnableShadowsBlend)
+            {
+                DistantShadow.CachedParameters oldParams = __instance.CameraParametersCache[targetIdxOld];
+                cmdBuf.SetGlobalTexture(_idGlobalShadowSampled2, __instance._depthRTs[targetIdxOld]);
+                cmdBuf.SetGlobalMatrix(_idGlobalShadowWorldToScreen2, oldParams._cachedGlobalShadowWorldToScreen);
+                cmdBuf.SetGlobalMatrix(_idGlobalShadowWorldToView2, oldParams._cachedGlobalShadowWorldToView);
+                cmdBuf.SetGlobalMatrix(_idGlobalShadowProjection2, oldParams._cachedGlobalShadowProjGPU);
+            }
+
+            cmdBuf.SetGlobalVector(_idGlobalShadowProj, GlobalShadowProj);
+            cmdBuf.SetGlobalVector(_idGlobalShadowTexelSize, TextureParams);
+            cmdBuf.SetGlobalVector(_idDebugParams, new Vector4(__instance.SamplingRotation / 180f, 0f, 0f, 0f));
+            cmdBuf.SetGlobalVector(_idGlobalShadowL0, curParams._cachedLightDirection);
+            if ((uint)targetIdxOld < (uint)__instance.CameraParametersCache.Count
+                && __instance.CameraParametersCache[targetIdxOld] != null)
+            {
+                cmdBuf.SetGlobalVector(_idGlobalShadowL0Old, __instance.CameraParametersCache[targetIdxOld]._cachedLightDirection);
+            }
+            if (TODSkyProvider.IsAvailable)
+            {
+                cmdBuf.SetGlobalVector(_idGlobalShadowL1, -TODSkyProvider.Instance.LightObject.transform.forward);
+            }
+
+            Mesh fsMesh = __instance.mesh;
+
+            // Pass 1: Checkerboard min/max depth downscale (/O3)
+            if (resState == DistantShadow.ResolutionState.QUARTER || resState == DistantShadow.ResolutionState.HALF)
+            {
+                cmdBuf.SetRenderTarget(lowResDepth);
+                cmdBuf.SetViewport(lowResViewport);
+                if (resState == DistantShadow.ResolutionState.QUARTER)
+                    cmdBuf.EnableShaderKeyword("QUARTER_DEPTH");
+                else
+                    cmdBuf.EnableShaderKeyword("HALF_DEPTH");
+
+                cmdBuf.DrawMesh(fsMesh, Matrix4x4.identity, downscaleMat);
+            }
+
+            // Pass 2: Compute distant shadow mask (/O3 Pass 0: sky/frustum early-out, fast ortho parallax, CPU-preweighted PCF)
+            if (resState == DistantShadow.ResolutionState.FULL)
+            {
+                cmdBuf.SetRenderTarget(hiResShadowMask);
+                cmdBuf.SetViewport(fullResViewport);
+                cmdBuf.DisableShaderKeyword("LOWRES_DEPTH");
+            }
+            else
+            {
+                cmdBuf.SetRenderTarget(lowResShadowMask);
+                cmdBuf.SetViewport(lowResViewport);
+                cmdBuf.SetGlobalTexture(_idLowResDepth, lowResDepth);
+                cmdBuf.EnableShaderKeyword("LOWRES_DEPTH");
+            }
+
+            cmdBuf.SetGlobalBuffer(_idHaltonOffsets, __instance._haltonOffsetsBuffer);
+            cmdBuf.SetGlobalInt(_idDsCount, count);
+            cmdBuf.SetGlobalFloat(_idDsInvCount, 1f / count);
+            cmdBuf.SetGlobalVectorArray(_idDsTaps, _uniformTaps![count]);
+            cmdBuf.SetGlobalVectorArray(_idDsGaussTaps, _gaussTaps![count]);
+            cmdBuf.DrawMesh(fsMesh, Matrix4x4.identity, samplingMat, 0, 0);
+
+            // Pass 3 & 4: Active-region _BlurMask (now enabled at BOTH Quarter and Half!) + /O3 bug-fixed UpscaleMask
+            string blurMaskKw = string.IsNullOrEmpty(__instance.BlurMaskKeyword) ? "ENABLE_BLUR_MASK" : __instance.BlurMaskKeyword;
+            bool useBlurMask = __instance.EnableShadowmaskBlur
+                && __instance.EnableBlurMask
+                && blurMask != null
+                && (resState == DistantShadow.ResolutionState.QUARTER || resState == DistantShadow.ResolutionState.HALF);
+
+            if (resState == DistantShadow.ResolutionState.QUARTER || resState == DistantShadow.ResolutionState.HALF)
+            {
+                cmdBuf.SetGlobalTexture(_idShadowMaskLowRes, lowResShadowMask);
+                if (useBlurMask)
+                {
+                    cmdBuf.SetRenderTarget(blurMask);
+                    cmdBuf.SetViewport(fullResViewport);
+                    cmdBuf.DrawMesh(fsMesh, Matrix4x4.identity, samplingMat, 0, 1);
+                    cmdBuf.SetGlobalTexture(_idBlurMask, blurMask);
+                    cmdBuf.EnableShaderKeyword(blurMaskKw);
+                }
+                else
+                {
+                    cmdBuf.DisableShaderKeyword(blurMaskKw);
+                }
+
+                cmdBuf.SetRenderTarget(hiResShadowMask);
+                cmdBuf.SetViewport(fullResViewport);
+                if (useBlurMask)
+                    cmdBuf.ClearRenderTarget(clearDepth: false, clearColor: true, Color.white);
+
+                cmdBuf.DrawMesh(fsMesh, Matrix4x4.identity, upscaleMat);
+            }
+            else
+            {
+                cmdBuf.DisableShaderKeyword(blurMaskKw);
+            }
+
+            // Pass 5 & 6: Separable bilateral H+V blur (/O3, rcp eye-depth, direct integer loads, _BlurMask discard)
+            if (__instance.EnableShadowmaskBlur)
+            {
+                string fixGlowKw = string.IsNullOrEmpty(__instance.DistantShadowFixGlow) ? "DISTANT_SHADOW_FIX_GLOW" : __instance.DistantShadowFixGlow;
+                if (__instance.FixGlowEffect)
+                    cmdBuf.EnableShaderKeyword(fixGlowKw);
+                else
+                    cmdBuf.DisableShaderKeyword(fixGlowKw);
+
+                cmdBuf.SetRenderTarget(hiResShadowMaskBuf);
+                cmdBuf.SetGlobalFloat(_idDsBlurThreshold, __instance.BlurDepthThreshold);
+                if (useBlurMask)
+                    cmdBuf.ClearRenderTarget(clearDepth: false, clearColor: true, Color.white);
+
+                if (__instance._mpb0 == null)
+                    __instance._mpb0 = new MaterialPropertyBlock();
+                __instance._mpb0.Clear();
+                __instance._mpb0.SetTexture(_idMainTex, hiResShadowMask);
+                cmdBuf.DrawMesh(fsMesh, Matrix4x4.identity, blurMat, 0, 0, __instance._mpb0);
+
+                cmdBuf.SetRenderTarget(hiResShadowMask);
+                if (useBlurMask)
+                    cmdBuf.ClearRenderTarget(clearDepth: false, clearColor: true, Color.white);
+
+                if (__instance._mpb1 == null)
+                    __instance._mpb1 = new MaterialPropertyBlock();
+                __instance._mpb1.Clear();
+                __instance._mpb1.SetTexture(_idMainTex, hiResShadowMaskBuf);
+                cmdBuf.DrawMesh(fsMesh, Matrix4x4.identity, blurMat, 0, 1, __instance._mpb1);
+
+                cmdBuf.DisableShaderKeyword(fixGlowKw);
+            }
+
+            if (useBlurMask)
+                cmdBuf.DisableShaderKeyword(blurMaskKw);
+
+            if (__instance.PreComputeMask)
+                cmdBuf.SetGlobalTexture(_idPreComputedGlobalShadow, hiResShadowMask);
+
+            SaveRecording(
+                __instance, cmdBuf, targetIdx, targetIdxOld, GlobalShadowProj, TextureParams,
+                lowResViewport, fullResViewport, resState, lowResDepth, lowResShadowMask,
+                blurMask, hiResShadowMask, hiResShadowMaskBuf);
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            if (!_pipelineWarned)
+            {
+                _pipelineWarned = true;
+                _log?.LogWarning($"[DistantShadowQualityOpt] Optimized recording fell back to vanilla: {ex.Message}");
+            }
+
+            try
+            {
+                cmdBuf.Clear();
+                EmitKeywordDisables(cmdBuf, resState);
+            }
+            catch
+            {
+            }
+
+            Recordings.Remove(cmdBuf);
+            return true;
+        }
+    }
+
+    private static void SaveRecording(
+        DistantShadow owner,
+        CommandBuffer cmdBuf,
+        int targetIdx,
+        int targetIdxOld,
+        Vector4 globalShadowProj,
+        Vector4 textureParams,
+        Rect lowResViewport,
+        Rect fullResViewport,
+        DistantShadow.ResolutionState resState,
+        RenderTexture lowResDepth,
+        RenderTexture lowResShadowMask,
+        RenderTexture? blurMask,
+        RenderTexture hiResShadowMask,
+        RenderTexture hiResShadowMaskBuf)
+    {
         if (!Recordings.TryGetValue(cmdBuf, out MaskRecording? rec))
             Recordings[cmdBuf] = rec = new MaskRecording();
 
-        rec.Owner = __instance;
+        rec.Owner = owner;
         rec.Current = targetIdx;
         rec.Previous = targetIdxOld;
-        rec.Projection = GlobalShadowProj;
-        rec.Parameters = TextureParams;
+        rec.Projection = globalShadowProj;
+        rec.Parameters = textureParams;
         rec.LowViewport = lowResViewport;
         rec.FullViewport = fullResViewport;
         rec.Resolution = resState;
@@ -612,13 +867,21 @@ internal static class DistantShadowQualityOpt
         rec.HighBuffer = hiResShadowMaskBuf;
     }
 
+    private static bool IsMaskBuffer(DistantShadow? owner, CommandBuffer? cb)
+    {
+        return owner != null
+            && owner.MasterCamera != null
+            && cb != null
+            && (ReferenceEquals(owner._computeMaskCmdBuf, cb) || ReferenceEquals(owner._computeMaskOpticCmdBuf, cb));
+    }
+
     private static void ReRecordNativeCommandBuffers()
     {
         if (Recordings.Count == 0 || _setupMaskMethod == null)
             return;
 
         // Snapshot and clear Recordings before invoking SetupComputeShadowMaskCommandBuffer:
-        // AfterMaskRecordingPostfix removes non-custom buffers from Recordings mid-invoke,
+        // SetupComputeMaskPrefix removes non-custom buffers from Recordings mid-invoke,
         // which would throw InvalidOperationException if we enumerated Recordings directly.
         DistantShadowSampleMath.DrainSnapshot(Recordings, PendingRestores);
 

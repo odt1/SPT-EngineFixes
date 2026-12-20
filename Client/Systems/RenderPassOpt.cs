@@ -2215,6 +2215,16 @@ internal static class RenderPassOpt
                     && ds._haltonOffsetsBuffer != null
                     && ds._haltonOffsetsBuffer.IsValid())
                 {
+                    // Derive resolution from actual RT dimensions in case DistantShadowQualityOpt restored
+                    // CurrentMaskResolution mid-frame before DistantShadow.Update() recreated optic RTs.
+                    int optFullW = ds._shadowMaskFullOptic.width;
+                    int optLowW = ds._lowResDepthOptic.width;
+                    DistantShadow.ResolutionState optRes = optLowW == optFullW / 4
+                        ? DistantShadow.ResolutionState.QUARTER
+                        : (optLowW == optFullW / 2
+                            ? DistantShadow.ResolutionState.HALF
+                            : (optLowW == optFullW ? DistantShadow.ResolutionState.FULL : ds.CurrentMaskResolution));
+
                     ds._computeMaskOpticCmdBuf.Clear();
                     ds.SetupComputeShadowMaskCommandBuffer(
                         ds._computeMaskOpticCmdBuf,
@@ -2222,9 +2232,9 @@ internal static class RenderPassOpt
                         state.LastTargetIdxOld,
                         state.LastGlobalShadowProj,
                         state.LastTextureParams,
-                        new Rect(0f, 0f, ds._lowResDepthOptic.width, ds._lowResDepthOptic.height),
-                        new Rect(0f, 0f, ds._shadowMaskFullOptic.width, ds._shadowMaskFullOptic.height),
-                        ds.CurrentMaskResolution,
+                        new Rect(0f, 0f, optLowW, ds._lowResDepthOptic.height),
+                        new Rect(0f, 0f, optFullW, ds._shadowMaskFullOptic.height),
+                        optRes,
                         ds._lowResDepthOptic,
                         ds._shadowMaskQuarterOptic,
                         ds._blurMaskOptic,

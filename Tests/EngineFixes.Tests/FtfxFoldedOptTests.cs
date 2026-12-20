@@ -16,8 +16,8 @@ namespace EngineFixes.Tests;
 internal static class FtfxFoldedOptTests
 {
     private const string ExpectedEmbeddedBundleName = "EngineFixes.Resources.distantshadows";
-    private const int ExpectedEmbeddedBundleLength = 22817;
-    private const string ExpectedEmbeddedBundleSha256 = "07C2643B1A3B048294F025E50BE7AE8E8618E6FADB3FF69B6510D90FEC87608C";
+    private const int ExpectedEmbeddedBundleLength = 31844;
+    private const string ExpectedEmbeddedBundleSha256 = "3FD6A302033D9A73B96271F0B6F4910DE0C855C4085100DD948A51A398B48EDB";
 
     private static void Assert(bool cond, string message)
     {
@@ -98,6 +98,26 @@ internal static class FtfxFoldedOptTests
             float ey = (i / 5) - 2.5f;
             Assert(Math.Abs(full[i].X - ex) < 1e-6f && Math.Abs(full[i].Y - ey) < 1e-6f,
                 $"n=25 tap {i} must match native 5x5 grid");
+        }
+
+        // Verify CPU-preweighted uniform & rotated Gaussian tables for all sample budgets 1..25.
+        for (int n = 1; n <= 25; n++)
+        {
+            DistantShadowSampleMath.ComputePreweightedTaps(n, out var uTaps, out var gTaps);
+            Assert(uTaps.Length == 25 && gTaps.Length == 25, $"preweighted tap arrays must have length 25 for n={n}");
+            double sumU = 0.0, sumG = 0.0;
+            for (int i = 0; i < n; i++)
+            {
+                Assert(!float.IsNaN(uTaps[i].Weight) && uTaps[i].Weight > 0f, $"uniform weight invalid for n={n} i={i}");
+                Assert(!float.IsNaN(gTaps[i].Weight) && gTaps[i].Weight > 0f, $"gauss weight invalid for n={n} i={i}");
+                sumU += uTaps[i].Weight;
+                sumG += gTaps[i].Weight;
+                double r2Orig = (double)uTaps[i].X * uTaps[i].X + (double)uTaps[i].Y * uTaps[i].Y;
+                double r2Rot = (double)gTaps[i].X * gTaps[i].X + (double)gTaps[i].Y * gTaps[i].Y;
+                Assert(Math.Abs(r2Orig - r2Rot) < 1e-4, $"Gaussian rotation must preserve radius squared for n={n} i={i}");
+            }
+            Assert(Math.Abs(sumU - 1.0) < 1e-5, $"uniform weights must sum to 1.0 for n={n}, got {sumU}");
+            Assert(Math.Abs(sumG - 1.0) < 1e-5, $"Gaussian weights must sum to 1.0 for n={n}, got {sumG}");
         }
     }
 
@@ -214,7 +234,6 @@ internal static class FtfxFoldedOptTests
     private static bool DummyCanExitDof(object effect, object source) => false;
     private static object? DummyGetExposureInput(int w, int h, int d, int fmt) => null;
     private static object DummyCompositeSource(object source) => source;
-    private static object DummySelectMaskMaterial(object orig, object owner, int res, object cb) => orig;
 
     private static void TestLivePeContractsAndIlManipulators(string sptPath)
     {
@@ -278,37 +297,23 @@ internal static class FtfxFoldedOptTests
         Assert(!RenderPassIlPatcher.TryPatchBloomPreserveSceneSource(bloomIl, dummyBloom),
             "TryPatchBloomPreserveSceneSource must fail closed if another transpiler already modified combine IL");
 
-        // 4. DistantShadow.SetupComputeShadowMaskCommandBuffer: verify BOTH HarmonyX static-DMD shape
-        //    (HasThis == false, 14 params with param[0] = DistantShadow this) AND raw Cecil shape.
+        // 4. DistantShadow full 4-shader pipeline live PE contract (SetupComputeShadowMaskCommandBuffer + fields)
         Cecil.TypeDefinition dsType = acs.MainModule.GetType("DistantShadow")
             ?? throw new Exception("DistantShadow missing");
         Cecil.MethodDefinition dsMethod = dsType.Methods.Single(m => m.Name == "SetupComputeShadowMaskCommandBuffer" && m.Parameters.Count == 13);
-        MethodInfo dummyDs = typeof(FtfxFoldedOptTests).GetMethod(nameof(DummySelectMaskMaterial), BindingFlags.Static | BindingFlags.NonPublic)!;
-
-        // 4a. HarmonyX DynamicMethodDefinition shape (static wrapper with explicit param[0] = this)
-        dsMethod.HasThis = false;
-        dsMethod.Parameters.Insert(0, new Cecil.ParameterDefinition("this", Cecil.ParameterAttributes.None, dsType));
-        int dsDmdBefore = dsMethod.Body.Instructions.Count;
-        var dsDmdIl = new ILContext(dsMethod);
-        Assert(RenderPassIlPatcher.TryPatchDistantShadowMaskDraw(dsDmdIl, dummyDs),
-            "TryPatchDistantShadowMaskDraw must match HarmonyX static-DMD shape (HasThis=false, 14 params)");
-        Assert(dsMethod.Body.Instructions.Count == dsDmdBefore + 4,
-            "DistantShadow DMD mask draw must insert exactly 4 instructions");
-        Instruction? ldResDmd = dsMethod.Body.Instructions.FirstOrDefault(
-            ins => ins.OpCode == OpCodes.Ldarg && ins.Operand is Cecil.ParameterDefinition p && p.ParameterType.Name == "ResolutionState");
-        Assert(ldResDmd != null && ((Cecil.ParameterDefinition)ldResDmd!.Operand).Index == 8,
-            "DistantShadow DMD ldarg for ResolutionState must target arg slot 8");
-
-        // 4b. Re-read clean assembly and verify raw Cecil instance shape (HasThis == true, 13 params)
-        using Cecil.AssemblyDefinition acsRaw = Cecil.AssemblyDefinition.ReadAssembly(acsPath);
-        Cecil.MethodDefinition dsRawMethod = acsRaw.MainModule.GetType("DistantShadow")!
-            .Methods.Single(m => m.Name == "SetupComputeShadowMaskCommandBuffer" && m.Parameters.Count == 13);
-        int dsRawBefore = dsRawMethod.Body.Instructions.Count;
-        var dsRawIl = new ILContext(dsRawMethod);
-        Assert(RenderPassIlPatcher.TryPatchDistantShadowMaskDraw(dsRawIl, dummyDs),
-            "TryPatchDistantShadowMaskDraw must match raw Cecil instance shape (HasThis=true, 13 params)");
-        Assert(dsRawMethod.Body.Instructions.Count == dsRawBefore + 4,
-            "DistantShadow raw mask draw must insert exactly 4 instructions");
+        Assert(dsMethod.Parameters[0].ParameterType.FullName == "UnityEngine.Rendering.CommandBuffer", "DistantShadow param[0] must be CommandBuffer");
+        Assert(dsMethod.Parameters[7].ParameterType.Name == "ResolutionState", "DistantShadow param[7] must be ResolutionState");
+        foreach (string fieldName in new[]
+        {
+            "DownscaleDepthMaterial", "ComputeShadowMaskMaterial", "UpscaleShadowMaskMaterial", "ShadowMaskBlurMaterial",
+            "_depthRTs", "CameraParametersCache", "_haltonOffsetsBuffer", "mesh", "_mpb0", "_mpb1",
+            "EnableDistantShadowPCF", "EnableAdaptiveBias", "EnableMultiviewTiles", "EnablePCFShift",
+            "EnableShadowmaskBlur", "EnableBlurMask", "FixGlowEffect", "BlurDepthThreshold", "PreComputeMask",
+            "BlurMaskKeyword", "DistantShadowFixGlow",
+        })
+        {
+            Assert(dsType.Fields.Any(f => f.Name == fieldName), $"DistantShadow.{fieldName} missing");
+        }
 
         // 5. Neutral status effect targets & Streets Glass Culling targets
         foreach (string effectName in new[] { "DeathFade", "BloodOnScreen", "PostprocessGrayscale", "InfectionEffect" })

@@ -12,7 +12,6 @@ namespace EngineFixes.Systems;
 ///   1. DepthOfField.OnRenderImage zero-aperture disc early exit (after native WriteCoc alpha pass)
 ///   2. PrismEffects.HandleExposure first exposure temporary RT resolution scaling
 ///   3. UltimateBloom.OnRenderImageInternal original scene source preservation in both combine paths
-///   4. DistantShadow.SetupComputeShadowMaskCommandBuffer pass-0 stratified PCF shader material selection
 ///
 /// Uses in-place MonoMod ILContext edits (never Harmony transpilers) and fails closed before modifying any
 /// instruction whenever the expected EFT 0.16.9.40743 IL shape does not match.
@@ -196,69 +195,6 @@ internal static class RenderPassIlPatcher
         return true;
     }
 
-    public static bool TryPatchDistantShadowMaskDraw(ILContext? il, MethodInfo? selectMaterialMethod)
-    {
-        if (il == null || selectMaterialMethod == null)
-            return false;
-
-        // Verify SetupComputeShadowMaskCommandBuffer parameter layout:
-        //   - Raw Cecil MethodDefinition: HasThis == true, 13 params (param[0]=CommandBuffer, param[7]=ResolutionState).
-        //   - HarmonyX DynamicMethodDefinition: static wrapper (HasThis == false), 14 params (param[0]=DistantShadow this,
-        //     param[1]=CommandBuffer, param[8]=ResolutionState).
-        if (il.Method == null)
-            return false;
-
-        int offset = il.Method.HasThis ? 0 : 1;
-        if (il.Method.Parameters.Count != 13 + offset)
-            return false;
-
-        if (offset == 1 && !string.Equals(il.Method.Parameters[0].ParameterType.Name, "DistantShadow", StringComparison.Ordinal))
-            return false;
-
-        ParameterDefinition cmdBufParam = il.Method.Parameters[0 + offset];
-        ParameterDefinition resStateParam = il.Method.Parameters[7 + offset];
-        if (!string.Equals(cmdBufParam.ParameterType.FullName, "UnityEngine.Rendering.CommandBuffer", StringComparison.Ordinal)
-            || !string.Equals(resStateParam.ParameterType.Name, "ResolutionState", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        var instrs = il.Instrs;
-        if (instrs.Count < 4)
-            return false;
-
-        Instruction? insertBefore = null;
-        for (int i = 3; i < instrs.Count; i++)
-        {
-            if (!IsCommandBufferDrawMesh5(instrs[i])
-                || instrs[i - 1].OpCode != OpCodes.Ldc_I4_0
-                || instrs[i - 2].OpCode != OpCodes.Ldc_I4_0
-                || instrs[i - 3].OpCode != OpCodes.Ldfld
-                || instrs[i - 3].Operand is not FieldReference field
-                || !string.Equals(field.Name, "ComputeShadowMaskMaterial", StringComparison.Ordinal)
-                || field.DeclaringType == null
-                || !string.Equals(field.DeclaringType.Name, "DistantShadow", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (insertBefore != null)
-                return false; // Expected exactly one pass-0 draw.
-            insertBefore = instrs[i - 2];
-        }
-
-        if (insertBefore == null)
-            return false;
-
-        var cursor = new ILCursor(il);
-        cursor.Goto(insertBefore, MoveType.Before);
-        cursor.Emit(OpCodes.Ldarg_0);
-        cursor.Emit(OpCodes.Ldarg, resStateParam);
-        cursor.Emit(OpCodes.Ldarg_1);
-        cursor.Emit(OpCodes.Call, il.Import(selectMaterialMethod));
-        return true;
-    }
-
     private static bool IsCallTo(Instruction ins, string methodName, string? declaringTypeFullName = null)
     {
         if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt)
@@ -287,25 +223,5 @@ internal static class RenderPassIlPatcher
             && string.Equals(mr.Parameters[1].ParameterType.FullName, "System.Int32", StringComparison.Ordinal)
             && string.Equals(mr.Parameters[2].ParameterType.FullName, "System.Int32", StringComparison.Ordinal)
             && string.Equals(mr.Parameters[3].ParameterType.FullName, "UnityEngine.RenderTextureFormat", StringComparison.Ordinal);
-    }
-
-    private static bool IsCommandBufferDrawMesh5(Instruction ins)
-    {
-        if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt)
-            return false;
-        if (ins.Operand is not MethodReference mr
-            || !string.Equals(mr.Name, "DrawMesh", StringComparison.Ordinal)
-            || mr.DeclaringType == null
-            || !string.Equals(mr.DeclaringType.FullName, "UnityEngine.Rendering.CommandBuffer", StringComparison.Ordinal)
-            || mr.Parameters.Count != 5)
-        {
-            return false;
-        }
-
-        return string.Equals(mr.Parameters[0].ParameterType.FullName, "UnityEngine.Mesh", StringComparison.Ordinal)
-            && string.Equals(mr.Parameters[1].ParameterType.FullName, "UnityEngine.Matrix4x4", StringComparison.Ordinal)
-            && string.Equals(mr.Parameters[2].ParameterType.FullName, "UnityEngine.Material", StringComparison.Ordinal)
-            && string.Equals(mr.Parameters[3].ParameterType.FullName, "System.Int32", StringComparison.Ordinal)
-            && string.Equals(mr.Parameters[4].ParameterType.FullName, "System.Int32", StringComparison.Ordinal);
     }
 }

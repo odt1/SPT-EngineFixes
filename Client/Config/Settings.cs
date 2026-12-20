@@ -425,11 +425,11 @@ internal static class Settings
             40, new AcceptableValueRange<float>(0.1f, 5.0f));
 
         FixDistantShadowResolution = BindAdvanced(config, SectionCulling,
-            "Improve distant shadow mask resolution and filtering", false,
-            "Opt-in visual upgrade: Fixes blurry, shimmering vanilla quarter-resolution distant shadows by raising mask resolution (default Half) while pairing it with a stratified shadow filter to limit extra GPU cost.\n"
-            + "What to know: Left OFF by default so EngineFixes never adds GPU/VRAM overhead automatically on mid-range cards; Half resolution quadruples distant shadow mask pixels vs vanilla Quarter. Off restores the game's original distant shadow resolution and native 25-tap filter live.\n"
-            + "Impact: Visual clarity vs extra GPU/VRAM cost (small on high-end GPUs at Half / 12 samples, heavier on mid-range GPUs).\n"
-            + "Safety: High (live-switchable; Direct3D 11). Default: OFF. Recommended: Enable if you have GPU headroom and want sharper distant shadows.",
+            "Improve distant shadow mask resolution and filtering", true,
+            "Fixes blurry, shimmering vanilla quarter-resolution distant shadows and replaces all four unoptimized distant shadow shaders (downscale, mask compute + active blur mask, bilateral upscale, and H+V blur) with optimized D3D11 shaders.\n"
+            + "What it changes: Raises mask resolution (default Half), fixes the game's Half-res bilateral upscale center-tap coordinate bug, re-enables the active blur-mask discard pass at Half resolution, skips sky and out-of-frustum work, speeds up sun parallax search, and eliminates dozens of redundant per-pixel matrix multiplies in upscale and blur.\n"
+            + "Impact: Visual clarity + GPU (sharper, shimmer-free distant shadows while running faster than vanilla Quarter; live A/B toggle restores the game's original shaders and resolution).\n"
+            + "Safety: High (live-switchable; Direct3D 11). Default: ON. Recommended: Keep ON.",
             38);
 
         DistantShadowResolution = BindAdvanced(config, SectionCulling,
@@ -441,26 +441,26 @@ internal static class Settings
 
         AdjustDistantShadowFilterSamples = BindAdvanced(config, SectionCulling,
             "Adjust distant shadow filter samples", true,
-            "Uses the per-resolution stratified PCF sample counts below instead of vanilla's fixed 25-tap grid whenever Improve distant shadow mask resolution and filtering is ON. Off restores native 25-tap filtering.\n"
+            "Uses the per-resolution stratified PCF sample counts below instead of vanilla's fixed 25-tap grid whenever Improve distant shadow mask resolution and filtering is ON. Off uses all 25 taps inside the optimized shader.\n"
             + "Impact: GPU (offsets the extra pixels of Half/Full distant shadow masks).\n"
-            + "Safety: High (live-switchable; 25 samples always runs exact native draw). Default: ON.",
+            + "Safety: High (live-switchable; turn off Improve distant shadow mask resolution and filtering to restore vanilla shaders). Default: ON.",
             36);
 
         DistantShadowQuarterSamples = BindAdvanced(config, SectionCulling,
             "Distant shadow quarter-res filter samples", 25,
-            "Stratified filter samples per shadow map at Quarter resolution (25 uses exact native filtering).\n"
+            "Stratified filter samples per shadow map at Quarter resolution (25 matches the native 5x5 grid).\n"
             + "Impact: GPU vs shadow edge smoothness. Default: 25.",
             35, new AcceptableValueRange<int>(1, 25));
 
         DistantShadowHalfSamples = BindAdvanced(config, SectionCulling,
             "Distant shadow half-res filter samples", 12,
-            "Stratified filter samples per shadow map at Half resolution (25 uses exact native filtering).\n"
+            "Stratified filter samples per shadow map at Half resolution (25 matches the native 5x5 grid).\n"
             + "Impact: GPU vs shadow edge smoothness. Default: 12.",
             34, new AcceptableValueRange<int>(1, 25));
 
         DistantShadowFullSamples = BindAdvanced(config, SectionCulling,
             "Distant shadow full-res filter samples", 8,
-            "Stratified filter samples per shadow map at Full resolution (25 uses exact native filtering).\n"
+            "Stratified filter samples per shadow map at Full resolution (25 matches the native 5x5 grid).\n"
             + "Impact: GPU vs shadow edge smoothness. Default: 8.",
             33, new AcceptableValueRange<int>(1, 25));
 

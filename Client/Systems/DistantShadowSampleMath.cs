@@ -5,10 +5,13 @@ namespace EngineFixes.Systems;
 
 /// <summary>
 /// Pure math and external-ownership state machine for DistantShadow resolution and stratified PCF sampling.
-/// Ported from rootdarkarchon's SPT-FuckTheseFX (MIT).
+/// Ported from rootdarkarchon's SPT-FuckTheseFX (MIT) and extended with CPU-precomputed Gaussian weights.
 /// </summary>
 internal static class DistantShadowSampleMath
 {
+    internal const float GaussCos = 0.986143f;
+    internal const float GaussSin = 0.165896f;
+
     public static int SelectSampleCount(int resolution, int quarter, int half, int full)
     {
         int raw = resolution == 0 ? quarter : (resolution == 1 ? half : full);
@@ -57,9 +60,55 @@ internal static class DistantShadowSampleMath
     }
 
     /// <summary>
+    /// Precomputes both uniform and rotated Gaussian tap arrays (length 25; first <paramref name="count"/> active)
+    /// with normalized weights so the GPU shader never evaluates rotation, <c>exp()</c>, or normalization divides per pixel.
+    /// </summary>
+    public static void ComputePreweightedTaps(
+        int count,
+        out (float X, float Y, float Weight)[] uniformTaps,
+        out (float X, float Y, float Weight)[] gaussTaps)
+    {
+        if (count < 1)
+            count = 1;
+        else if (count > 25)
+            count = 25;
+
+        (float X, float Y)[] coords = ComputeTapCoords(count);
+        uniformTaps = new (float X, float Y, float Weight)[25];
+        gaussTaps = new (float X, float Y, float Weight)[25];
+
+        float invCount = 1f / count;
+        double sumGauss = 0.0;
+        var rawWeights = new double[count];
+        var rotX = new float[count];
+        var rotY = new float[count];
+
+        for (int i = 0; i < count; i++)
+        {
+            float tx = coords[i].X;
+            float ty = coords[i].Y;
+            uniformTaps[i] = (tx, ty, invCount);
+
+            float rx = GaussCos * tx - GaussSin * ty;
+            float ry = GaussSin * tx + GaussCos * ty;
+            double w = Math.Exp(-0.5 * ((double)rx * rx + (double)ry * ry));
+            rotX[i] = rx;
+            rotY[i] = ry;
+            rawWeights[i] = w;
+            sumGauss += w;
+        }
+
+        double invGauss = sumGauss > 0.0 ? 1.0 / sumGauss : invCount;
+        for (int i = 0; i < count; i++)
+        {
+            gaussTaps[i] = (rotX[i], rotY[i], (float)(rawWeights[i] * invGauss));
+        }
+    }
+
+    /// <summary>
     /// Copies all entries from <paramref name="source"/> into <paramref name="destination"/> and clears
     /// <paramref name="source"/> before callers iterate the snapshot, preventing
-    /// <see cref="InvalidOperationException"/> when re-entrant Harmony postfixes mutate <paramref name="source"/>.
+    /// <see cref="InvalidOperationException"/> when re-entrant Harmony hooks mutate <paramref name="source"/>.
     /// </summary>
     public static void DrainSnapshot<TKey, TValue>(
         Dictionary<TKey, TValue> source,

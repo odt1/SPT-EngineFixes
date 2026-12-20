@@ -3996,15 +3996,25 @@ internal static class Program
             "UnityJobWaitPatch must keep ExpectedPatchCount() => 4 with LaneGutsWorkerSpin retired");
 
         string settingsSrc = File.ReadAllText(Path.Combine(clientDir, "Config", "Settings.cs"));
-        Assert(Regex.IsMatch(settingsSrc, @"FixDistantShadowResolution\s*=\s*BindAdvanced\(config,\s*SectionCulling,\s*""[^""]+"",\s*false,"),
-            "FixDistantShadowResolution must default to false (opt-in visual upgrade)");
+        Assert(Regex.IsMatch(settingsSrc, @"FixDistantShadowResolution\s*=\s*BindAdvanced\(config,\s*SectionCulling,\s*""[^""]+"",\s*true,"),
+            "FixDistantShadowResolution must default to true with the 4-shader /O3 DistantShadow pipeline");
 
         string dsQualSrc = File.ReadAllText(Path.Combine(systemsDir, "DistantShadowQualityOpt.cs"));
-        Assert(dsQualSrc.Contains("CanUseStratifiedShader", StringComparison.Ordinal),
-            "DistantShadowQualityOpt must guard mask resolution escalation with CanUseStratifiedShader");
-        Match selectMaskMatch = Regex.Match(dsQualSrc, @"internal static Material\? SelectMaskMaterial\([\s\S]*?\r?\n    \}");
-        Assert(selectMaskMatch.Success && !selectMaskMatch.Value.Contains("CopyPropertiesFromMaterial(", StringComparison.Ordinal),
-            "DistantShadowQualityOpt.SelectMaskMaterial must not run CopyPropertiesFromMaterial per frame");
+        Assert(dsQualSrc.Contains("CanUseOptimizedPipeline", StringComparison.Ordinal)
+            && dsQualSrc.Contains("DownscaleShaderAssetPath", StringComparison.Ordinal)
+            && dsQualSrc.Contains("UpscaleShaderAssetPath", StringComparison.Ordinal)
+            && dsQualSrc.Contains("BlurShaderAssetPath", StringComparison.Ordinal),
+            "DistantShadowQualityOpt must guard resolution escalation with CanUseOptimizedPipeline and load all 4 optimized shaders");
+        Match getCloneMatch = Regex.Match(dsQualSrc, @"private static Material GetOrCreateClonedMaterial\([\s\S]*?\r?\n    \}");
+        Assert(getCloneMatch.Success && !getCloneMatch.Value.Contains("CopyPropertiesFromMaterial(", StringComparison.Ordinal),
+            "DistantShadowQualityOpt.GetOrCreateClonedMaterial must not run CopyPropertiesFromMaterial per frame");
+        Match setupPrefixMatch = Regex.Match(dsQualSrc, @"private static bool SetupComputeMaskPrefix\([\s\S]*?\r?\n    \}");
+        Assert(setupPrefixMatch.Success
+            && setupPrefixMatch.Value.Contains("if (!__runOriginal", StringComparison.Ordinal)
+            && !setupPrefixMatch.Value.Contains("CopyPropertiesFromMaterial(", StringComparison.Ordinal)
+            && setupPrefixMatch.Value.Contains("EnableShaderKeyword(blurMaskKw)", StringComparison.Ordinal)
+            && setupPrefixMatch.Value.Contains("DisableShaderKeyword(blurMaskKw)", StringComparison.Ordinal),
+            "DistantShadowQualityOpt.SetupComputeMaskPrefix must respect __runOriginal, avoid per-frame CopyPropertiesFromMaterial, and cleanly scope ENABLE_BLUR_MASK");
 
         string glassSrc = File.ReadAllText(Path.Combine(systemsDir, "StreetsGlassCullingOpt.cs"));
         Assert(glassSrc.Contains("StaticLodCuller.IsPendingBuild", StringComparison.Ordinal)
