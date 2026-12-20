@@ -1200,8 +1200,25 @@ internal static class BotCoverSearchOpt
         try
         {
             Vector3 posHideStay = posToHide + BotOwner.STAY_HEIGHT;
-            Vector3 wallNorm = useAng ? wallVector.normalized : default;
-            __result = CanIHideFromPosInline(posHideStay, wallNorm, minSDistToEnemy, useRaycast, useAng, carePosition);
+            Vector3 careStay = carePosition + BotOwner.STAY_HEIGHT;
+            Vector3 dirEnemy = careStay - posHideStay;
+            float sDistToEnemy = dirEnemy.sqrMagnitude;
+            if (sDistToEnemy < minSDistToEnemy)
+            {
+                __result = false;
+                return false;
+            }
+
+            if (useAng && !(sDistToEnemy <= 0.1f))
+            {
+                if (!Utils.IsAngLessNormalized(Utils.NormalizeFastSelf(dirEnemy), wallVector.normalized, LowestAngCoverCos))
+                {
+                    __result = false;
+                    return false;
+                }
+            }
+
+            __result = !useRaycast || Physics.Linecast(posHideStay, careStay, LayersMaskController.HighPolyWithTerrainMask);
             return false;
         }
         catch (Exception ex)

@@ -442,27 +442,38 @@ static inline void ef_lod_eval_one_avx2(
     uint8_t outM = (hit != 0u) ? (uint8_t)((uint32_t)maxLodBit << ((hitIdx - maxLod) & 7u)) : 0u;
 
     uint32_t fadeBits = s->fadeInfo[checkIdx];
-    float fadeWidth = ef_u32_to_f32(fadeBits);
-    float lodDist = s->distances[checkIdx];
-    float innerSafe = (lodDist - fadeWidth) - (lodDist * 1e-6f + 1e-30f);
-    // (innerSafe > 0.0f) ? innerSafe : 0.0f compiles to vmaxss(innerSafe, 0.0f); yields 0.0f on <= 0 or NaN.
-    float clamped = (innerSafe > 0.0f) ? innerSafe : 0.0f;
-
-    int activeFast = ((int32_t)fadeBits >= 0) & ((fadeBits == 0u) | (dist2 < clamped * clamped));
-    int culledFast = !((!isActive) & ((lodCount - 1u) < 7u) & ((fadeBits & ~2u) == 0x80000001u));
-    int isFast = (hit != 0u) ? activeFast : culledFast;
-
-    if (__builtin_expect(isFast, 1)) {
+    if (__builtin_expect(fadeBits == 0u, 1)) {
         *outMask = outM;
         *outFade = 0.0f;
         return;
     }
 
     if (hit == 0u) {
-        ef_lod_culled_anim_avx2(s, fadeParam, outMask, outFade);
-    } else {
-        ef_lod_fade_cold_avx2(s, dist2, hitIdx, outM, fadeBits, fadeParam, outMask, outFade);
+        if (__builtin_expect((!isActive) & ((lodCount - 1u) < 7u) & ((fadeBits & ~2u) == 0x80000001u), 0)) {
+            ef_lod_culled_anim_avx2(s, fadeParam, outMask, outFade);
+        } else {
+            *outMask = 0;
+            *outFade = 0.0f;
+        }
+        return;
     }
+
+    // Check integer sign before converting fadeBits to float so Animated CrossFade sentinels
+    // (0x80000001 / 0x80000003, IEEE-754 negative subnormals) never hit vsubss FP microcode assists on Intel.
+    if (__builtin_expect((int32_t)fadeBits > 0, 1)) {
+        float fadeWidth = ef_u32_to_f32(fadeBits);
+        float lodDist = s->distances[checkIdx];
+        float innerSafe = (lodDist - fadeWidth) - (lodDist * 1e-6f + 1e-30f);
+        // (innerSafe > 0.0f) ? innerSafe : 0.0f compiles to vmaxss(innerSafe, 0.0f); yields 0.0f on <= 0 or NaN.
+        float clamped = (innerSafe > 0.0f) ? innerSafe : 0.0f;
+        if (__builtin_expect(dist2 < clamped * clamped, 1)) {
+            *outMask = outM;
+            *outFade = 0.0f;
+            return;
+        }
+    }
+
+    ef_lod_fade_cold_avx2(s, dist2, hitIdx, outM, fadeBits, fadeParam, outMask, outFade);
 }
 
 __attribute__((target("avx2"), noinline))
@@ -752,26 +763,37 @@ static inline void ef_lod_eval_one_sse2(
     uint8_t outM = (hit != 0u) ? (uint8_t)((uint32_t)maxLodBit << ((hitIdx - maxLod) & 7u)) : 0u;
 
     uint32_t fadeBits = s->fadeInfo[checkIdx];
-    float fadeWidth = ef_u32_to_f32(fadeBits);
-    float lodDist = s->distances[checkIdx];
-    float innerSafe = (lodDist - fadeWidth) - (lodDist * 1e-6f + 1e-30f);
-    float clamped = (innerSafe > 0.0f) ? innerSafe : 0.0f;
-
-    int activeFast = ((int32_t)fadeBits >= 0) & ((fadeBits == 0u) | (dist2 < clamped * clamped));
-    int culledFast = !((!isActive) & ((lodCount - 1u) < 7u) & ((fadeBits & ~2u) == 0x80000001u));
-    int isFast = (hit != 0u) ? activeFast : culledFast;
-
-    if (__builtin_expect(isFast, 1)) {
+    if (__builtin_expect(fadeBits == 0u, 1)) {
         *outMask = outM;
         *outFade = 0.0f;
         return;
     }
 
     if (hit == 0u) {
-        ef_lod_culled_anim_sse2(s, fadeParam, outMask, outFade);
-    } else {
-        ef_lod_fade_cold_sse2(s, dist2, hitIdx, outM, fadeBits, fadeParam, outMask, outFade);
+        if (__builtin_expect((!isActive) & ((lodCount - 1u) < 7u) & ((fadeBits & ~2u) == 0x80000001u), 0)) {
+            ef_lod_culled_anim_sse2(s, fadeParam, outMask, outFade);
+        } else {
+            *outMask = 0;
+            *outFade = 0.0f;
+        }
+        return;
     }
+
+    // Check integer sign before converting fadeBits to float so Animated CrossFade sentinels
+    // (0x80000001 / 0x80000003, IEEE-754 negative subnormals) never hit subss FP microcode assists on Intel.
+    if (__builtin_expect((int32_t)fadeBits > 0, 1)) {
+        float fadeWidth = ef_u32_to_f32(fadeBits);
+        float lodDist = s->distances[checkIdx];
+        float innerSafe = (lodDist - fadeWidth) - (lodDist * 1e-6f + 1e-30f);
+        float clamped = (innerSafe > 0.0f) ? innerSafe : 0.0f;
+        if (__builtin_expect(dist2 < clamped * clamped, 1)) {
+            *outMask = outM;
+            *outFade = 0.0f;
+            return;
+        }
+    }
+
+    ef_lod_fade_cold_sse2(s, dist2, hitIdx, outM, fadeBits, fadeParam, outMask, outFade);
 }
 
 __attribute__((noinline))

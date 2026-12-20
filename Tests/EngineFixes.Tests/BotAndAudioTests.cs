@@ -57,13 +57,6 @@ internal static class BotAndAudioTests
         Check(BotSpawnPolicy.ProfileDelayMs(501, active: true) == 501, "501 ms is not EFT's constant");
         Check(BotSpawnPolicy.ProfileDelayMs(0, active: true) == 0, "0 ms stays 0");
         Check(BotSpawnPolicy.ProfileDelayMs(1, active: true) == 1, "1 ms stays 1");
-
-        // A missing developer file is remembered; everything else runs the original.
-        Check(!BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Absent, active: true), "an absent file skips the load while active");
-        Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Absent, active: false), "an absent file still loads while inactive");
-        Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Present, active: true), "a present file loads");
-        Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Unknown, active: true), "an unprobed file loads");
-        Check(BotSpawnPolicy.RunDebugDataLoad(DebugBotDataFile.Unknown, active: false), "an unprobed file loads while inactive");
     }
 
     private static int CountYields(int iterations, int batchSize)

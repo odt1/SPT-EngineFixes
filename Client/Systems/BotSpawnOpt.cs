@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
@@ -17,7 +16,9 @@ using MonoMod.Cil;
 namespace EngineFixes.Systems;
 
 /// <summary>
-/// Removes avoidable waiting and repeated work around bot spawns, ported from FuckThisLoadingScreen.
+/// Removes avoidable waiting and repeated work around bot spawns, ported from FuckThisLoadingScreen
+/// (targets SPT 4.1.7+, where <c>SPT.SinglePlayer.Patches.RaidFix.DebugBotDataFileCheckPatch</c>
+/// already skips <c>DebugBotData.Load()</c> natively).
 /// <list type="number">
 /// <item><description><b>Scoped spawn zone lookup</b> (<see cref="Settings.SkipRedundantLoadingWork"/>): while
 /// <c>SpawnPointsCollection.CreateFromScene</c> runs <c>FixSpawns</c>, the single whole-map
@@ -30,9 +31,6 @@ namespace EngineFixes.Systems;
 /// heap size) become <c>GC.GetTotalMemory(false)</c> across cold boot, raid loads, and menu cleanups. EFT's units (MiB) are kept.</description></item>
 /// <item><description><b>Bot profile preload delay</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): the single
 /// <c>Task.Delay(500)</c> in <c>BotProfileClient.LoadBots</c> becomes 1 ms while a raid loads.</description></item>
-/// <item><description><b>Missing <c>DebugBotData.txt</c> cache</b> (<see cref="Settings.RemoveBotSpawnWaits"/>): a skipping
-/// prefix on <c>DebugBotData.Load</c> remembers that the developer file is absent instead of running
-/// <c>File.Exists</c> on every bot hostility check.</description></item>
 /// </list>
 /// Every part is gated live and holds no state that outlives its gate.
 /// </summary>
@@ -40,11 +38,6 @@ internal static class BotSpawnOpt
 {
     /// <summary>BepInEx GUID (and Harmony id) of The Bot Loading Freeze Fix 1.1.0, whose spawn zone reuse overlaps the scoped zone lookup.</summary>
     internal const string BotLoadingFreezeFixGuid = "ffloridamann.botloadingfreezefix";
-
-    /// <summary>SPT 4.1.7+ patch type in spt-singleplayer that already skips DebugBotData.Load() unconditionally.</summary>
-    private const string SptDebugBotDataPatchType = "SPT.SinglePlayer.Patches.RaidFix.DebugBotDataFileCheckPatch";
-
-    private const string DebugDataFileName = "DebugBotData.txt";
 
     private sealed class ReconciliationWindow
     {
@@ -102,16 +95,11 @@ internal static class BotSpawnOpt
     private static bool _memoryPatched;
     private static bool _memoryAsyncPatched;
     private static bool _delayPatched;
-    private static bool _debugCachePatched;
-    private static bool _debugCacheYielded;
 
     // Live gates, recomputed by Apply() and cleared by a failing handler.
     private static volatile bool _zonesOn;
     private static volatile bool _memoryOn;
     private static volatile bool _delayOn;
-    private static volatile bool _debugCacheOn;
-
-    private static volatile DebugBotDataFile _debugFile;
 
     // -------------------------------------------------------------------------
     // Lifecycle
@@ -127,22 +115,18 @@ internal static class BotSpawnOpt
         _memoryMatched = false;
         _memoryAsyncMatched = false;
         _delayMatched = false;
-        _debugCacheYielded = false;
 
         _zonesPatched = !YieldsSpawnZones() && TryInstall(nameof(InstallSpawnZones), InstallSpawnZones, harmony) && _markerMatched;
         _memoryPatched = TryInstall(nameof(InstallMemoryMeasurement), InstallMemoryMeasurement, harmony) && _memoryMatched;
         _memoryAsyncPatched = TryInstall(nameof(InstallAsyncMemoryMeasurement), InstallAsyncMemoryMeasurement, harmony) && _memoryAsyncMatched;
         _delayPatched = TryInstall(nameof(InstallProfileDelay), InstallProfileDelay, harmony) && _delayMatched;
-        _debugCachePatched = TryInstall(nameof(InstallDebugDataCache), InstallDebugDataCache, harmony) && !_debugCacheYielded;
 
-        // RemoveBotSpawnWaits owns the scoped profile preload delay plus the 4.1.6 DebugBotData.txt cache;
-        // if neither part is usable, mark the setting unavailable with the accurate cause.
         bool delayUsable = _delayPatched && LoadingFixes.ScopeHooksLive;
-        if (!delayUsable && !_debugCachePatched)
+        if (!delayUsable)
         {
             string reason = _delayPatched && !LoadingFixes.ScopeHooksLive
                 ? "disabled: loading scope hooks unavailable"
-                : "disabled: bot spawn wait targets not found";
+                : "disabled: bot spawn wait target not found";
             RuntimeGate.MarkUnavailable(Settings.RemoveBotSpawnWaits, reason);
         }
 
@@ -151,7 +135,7 @@ internal static class BotSpawnOpt
         if (Settings.DetailedPatchLogging.Value)
         {
             log.LogInfo($"[BotSpawnOpt] Installed spawn zones={_zonesPatched}, memory measurement={_memoryPatched} (async={_memoryAsyncPatched}), "
-                + $"profile delay={_delayPatched}, debug data cache={_debugCachePatched}.");
+                + $"profile delay={_delayPatched}.");
         }
     }
 
@@ -163,11 +147,6 @@ internal static class BotSpawnOpt
         _zonesOn = _zonesPatched && skipRedundant;
         _memoryOn = (_memoryPatched || _memoryAsyncPatched) && skipRedundant;
         _delayOn = _delayPatched && removeWaits;
-        _debugCacheOn = _debugCachePatched && removeWaits;
-
-        // A developer file dropped in while the cache was off must be seen when it is switched back on.
-        if (!_debugCacheOn)
-            _debugFile = DebugBotDataFile.Unknown;
     }
 
     public static void Shutdown()
@@ -175,15 +154,12 @@ internal static class BotSpawnOpt
         _zonesOn = false;
         _memoryOn = false;
         _delayOn = false;
-        _debugCacheOn = false;
-        _debugFile = DebugBotDataFile.Unknown;
         _window = null;
         _scope = null;
         _markerMatched = false;
         _memoryMatched = false;
         _memoryAsyncMatched = false;
         _delayMatched = false;
-        _debugCacheYielded = false;
         _initialized = false;
     }
 
@@ -221,34 +197,6 @@ internal static class BotSpawnOpt
         if (Settings.DetailedPatchLogging.Value)
             _log?.LogInfo($"[BotSpawnOpt] Scoped spawn zone lookup left to {BotLoadingFreezeFixGuid}, which already replaces the same call.");
         return true;
-    }
-
-    /// <summary>
-    /// SPT 4.1.7+ ships <c>SPT.SinglePlayer.Patches.RaidFix.DebugBotDataFileCheckPatch</c>, which already skips
-    /// <c>DebugBotData.Load()</c> unconditionally. Check active Harmony prefixes on <c>DebugBotData.Load()</c>
-    /// (rather than <c>AccessTools.TypeByName</c>) so SPT 4.1.6 logs zero HarmonyX warnings and yielding only
-    /// happens when SPT's patch is genuinely attached and active.
-    /// </summary>
-    private static bool YieldsDebugDataCache(MethodInfo load)
-    {
-        Patches? patchInfo = Harmony.GetPatchInfo(load);
-        if (patchInfo?.Prefixes == null)
-            return false;
-
-        for (int i = 0; i < patchInfo.Prefixes.Count; i++)
-        {
-            if (string.Equals(
-                    patchInfo.Prefixes[i]?.PatchMethod?.DeclaringType?.FullName,
-                    SptDebugBotDataPatchType,
-                    StringComparison.Ordinal))
-            {
-                if (Settings.DetailedPatchLogging.Value)
-                    _log?.LogInfo($"[BotSpawnOpt] DebugBotData.Load skip left to active SPT 4.1.7+ prefix ({SptDebugBotDataPatchType}).");
-                return true;
-            }
-        }
-
-        return false;
     }
 
     // -------------------------------------------------------------------------
@@ -357,24 +305,6 @@ internal static class BotSpawnOpt
             throw new MissingMethodException("BotProfileClient.LoadBots MoveNext shape changed");
 
         ManipulatorInstaller.Patch(harmony, moveNext, typeof(BotSpawnOpt), nameof(ProfileDelayManipulator), () => _delayMatched);
-    }
-
-    private static void InstallDebugDataCache(Harmony harmony)
-    {
-        MethodInfo load = AccessTools.Method(typeof(DebugBotData), nameof(DebugBotData.Load), Type.EmptyTypes)
-            ?? throw new MissingMethodException("static DebugBotData DebugBotData.Load()");
-        if (!load.IsStatic || load.ReturnType != typeof(DebugBotData))
-            throw new MissingMethodException("static DebugBotData DebugBotData.Load()");
-
-        if (YieldsDebugDataCache(load))
-        {
-            _debugCacheYielded = true;
-            return;
-        }
-
-        harmony.Patch(
-            load,
-            prefix: new HarmonyMethod(typeof(BotSpawnOpt), nameof(DebugDataLoadPrefix)) { priority = Priority.Last });
     }
 
     // -------------------------------------------------------------------------
@@ -553,40 +483,5 @@ internal static class BotSpawnOpt
         _delayMatched = inserted == 1;
         if (!_delayMatched)
             _log?.LogWarning("[BotSpawnOpt] Bot profile preload delay unavailable: Task.Delay(500) call site not matched.");
-    }
-
-    // -------------------------------------------------------------------------
-    // DebugBotData cache
-    // -------------------------------------------------------------------------
-
-    /// <summary>
-    /// <c>DebugBotData.Instance</c> is <c>_instance ?? (_instance = Load())</c> and <c>Load</c> returns null when the developer
-    /// file is absent, so every bot hostility check runs a <c>File.Exists</c>. This checks the file once and skips <c>Load</c>
-    /// while it is absent; the skipped original returns null, exactly as the native method does. Skipping prefix: replacing
-    /// the call is the point.
-    /// </summary>
-    private static bool DebugDataLoadPrefix(bool __runOriginal, ref DebugBotData? __result)
-    {
-        if (!__runOriginal)
-            return false;
-        if (!_debugCacheOn)
-            return true;
-
-        try
-        {
-            if (_debugFile == DebugBotDataFile.Unknown)
-                _debugFile = File.Exists(DebugDataFileName) ? DebugBotDataFile.Present : DebugBotDataFile.Absent;
-            if (BotSpawnPolicy.RunDebugDataLoad(_debugFile, active: true))
-                return true;
-
-            __result = null;
-            return false;
-        }
-        catch (Exception ex)
-        {
-            _debugCacheOn = false;
-            RuntimeGate.Fail(Settings.RemoveBotSpawnWaits, ex, nameof(DebugDataLoadPrefix));
-            return true;
-        }
     }
 }

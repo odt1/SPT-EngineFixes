@@ -314,9 +314,19 @@ public static class BotPhysicsLeakTests
         pe.RequireField("EnvironmentManagerBase", "_instance");
         pe.RequireField("EnvironmentManagerBase", "_checkTriggersCancelationToken");
         pe.RequireMethod("EFT.EnvironmentEffect.EnvironmentManager", "Init", 0);
+        pe.RequireMethod("EFT.EnvironmentEffect.EnvironmentManager", "TryFindTriggerByPos", 1);
         pe.RequireField("EFT.EnvironmentEffect.EnvironmentManager", "_onPlayerEnvironmentChanged");
         pe.RequireMethod("EFT.EnvironmentEffect.IndoorTrigger", "Check", 1);
         pe.RequireMethod("EFT.EnvironmentEffect.TriggerGroup", "Check", 1);
+        pe.RequireField("EFT.EnvironmentEffect.TriggerGroup", "_childrenGroups");
+        pe.RequireField("EFT.EnvironmentEffect.TriggerGroup", "_childrenTriggers");
+        pe.RequireMethod("EFT.Airdrop.ClientAirDrop", "ReturnToPool", 0);
+        pe.RequireField("EFT.Airdrop.ClientAirDrop", "_syncObject");
+        pe.RequireField("EFT.Airdrop.ClientAirDrop", "_airdropDust");
+        pe.RequireField("EFT.Airdrop.ClientAirDrop", "_airdropFlare");
+        pe.RequireField("EFT.Airdrop.ClientAirDrop", "_parachute");
+        pe.RequireField("EFT.Airdrop.ClientAirDrop", "_airdropMeshRenderers");
+        pe.RequireField("EFT.Airdrop.ClientAirDrop", "_airdropSkinnedMeshRenderers");
 
         // Wave 1B: Grenade explosion cleanup finalizer
         pe.RequireMethod("EFT.Grenade", "InvokeBlowUpEvent", 0);

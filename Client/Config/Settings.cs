@@ -79,7 +79,6 @@ internal static class Settings
     public static ConfigEntry<bool> FastUnityJobWait = null!;
     public static ConfigEntry<bool> FastUnityMipStreaming = null!;
     public static ConfigEntry<int> JobWaitSpinUs = null!;
-    public static ConfigEntry<int> JobWorkerSpinUs = null!;
 
     // Section 2: Visibility, Lighting, and Shadows
     public static ConfigEntry<bool> EnableCullingAndShadows = null!;
@@ -147,14 +146,9 @@ internal static class Settings
 
     // Section 5: Memory and Stutter Reduction
     public static ConfigEntry<bool> EnableMemoryAndAllocOpt = null!;
-    public static ConfigEntry<bool> PauseRaidGc = null!;
     public static ConfigEntry<bool> PrewarmJitMethods = null!;
     public static ConfigEntry<bool> RecordJitMethods = null!;
     public static ConfigEntry<float> JitPrewarmBudgetMs = null!;
-    public static ConfigEntry<int> RaidGcHeadroomGb = null!;
-    public static ConfigEntry<bool> CoordinateInventoryGc = null!;
-    public static ConfigEntry<int> InventoryGcMinGrowthMb = null!;
-    public static ConfigEntry<int> InventoryGcCooldownSec = null!;
     public static ConfigEntry<bool> ReuseTlsBuffers = null!;
     public static ConfigEntry<bool> ReuseEmptyGuiLayout = null!;
     public static ConfigEntry<bool> CoalesceAsyncLogTimers = null!;
@@ -339,14 +333,6 @@ internal static class Settings
             + "Safety: High (live-switchable). Default: -1 (500 microseconds). Recommended: Leave at -1 (or 0-50 on 4-core CPUs).",
             40, new AcceptableValueRange<int>(-1, 1000));
 
-        JobWorkerSpinUs = BindAdvanced(config, SectionNative,
-            "Background worker idle spin time in microseconds (-1 for auto, 0 for off)", -1,
-            "Controls how long Unity background job workers briefly pause-wait between bursts of raid rendering work before sleeping in the OS kernel (which adds 15-30 us wakeup latency per burst).\n"
-            + "Auto (-1): Off (0 us) on 4-8 logical thread CPUs (never starves 4-core laptops or handhelds), 50 us on 6C/12T CPUs, and 75 us on 8C/16T+ CPUs. Automatically forced to 0 outside raids, when Alt-Tabbed out of the game, or on FIKA Headless.\n"
-            + "Impact: CPU frame pacing and job wakeup latency during raids.\n"
-            + "Safety: High (live-switchable, bounded hardware timestamp counter, deadlock-free). Default: -1 (auto). Recommended: Leave at -1 (or 0 on laptops to save battery/heat).",
-            38, new AcceptableValueRange<int>(-1, 250));
-
         // =====================================================================
         // Section 2: Visibility, Lighting, and Shadows
         // =====================================================================
@@ -439,11 +425,11 @@ internal static class Settings
             40, new AcceptableValueRange<float>(0.1f, 5.0f));
 
         FixDistantShadowResolution = BindAdvanced(config, SectionCulling,
-            "Improve distant shadow mask resolution and filtering", true,
-            "Fixes blurry, shimmering vanilla quarter-resolution distant shadows by raising mask resolution (default Half) while pairing it with a stratified shadow filter to keep GPU cost low.\n"
-            + "What to know: Off restores the game's original distant shadow resolution and native 25-tap filter live.\n"
-            + "Impact: Visual clarity + balanced GPU cost (small impact at default Half / 12 samples).\n"
-            + "Safety: High (live-switchable; Direct3D 11). Default: ON. Recommended: Keep ON.",
+            "Improve distant shadow mask resolution and filtering", false,
+            "Opt-in visual upgrade: Fixes blurry, shimmering vanilla quarter-resolution distant shadows by raising mask resolution (default Half) while pairing it with a stratified shadow filter to limit extra GPU cost.\n"
+            + "What to know: Left OFF by default so EngineFixes never adds GPU/VRAM overhead automatically on mid-range cards; Half resolution quadruples distant shadow mask pixels vs vanilla Quarter. Off restores the game's original distant shadow resolution and native 25-tap filter live.\n"
+            + "Impact: Visual clarity vs extra GPU/VRAM cost (small on high-end GPUs at Half / 12 samples, heavier on mid-range GPUs).\n"
+            + "Safety: High (live-switchable; Direct3D 11). Default: OFF. Recommended: Enable if you have GPU headroom and want sharper distant shadows.",
             38);
 
         DistantShadowResolution = BindAdvanced(config, SectionCulling,
@@ -822,19 +808,10 @@ internal static class Settings
 
         EnableMemoryAndAllocOpt = BindStandard(config, SectionMemory,
             "Enable memory and stutter reductions", true,
-            "Master switch for eliminating unnecessary per-frame throwaway memory, prewarming compiled scripts in the menu, and coordinating memory cleanup (garbage collection) to reduce mid-raid micro-stutters.\n"
-            + "Impact: CPU + frame pacing (fewer first-time script compile stalls and garbage-collection hitches during raids and menus).\n"
-            + "Safety: High (all default-ON sub-fixes are lossless; aggressive Raid GC Pause is opt-in).\n"
-            + "Default: ON. Recommended: Keep ON.",
+            "Master switch for eliminating unnecessary per-frame throwaway memory, prewarming compiled scripts in the menu, coalescing async log flush timers, and fixing object pool leaks to reduce mid-raid micro-stutters.\n"
+            + "Impact: CPU + frame pacing (fewer first-time script compile stalls and less garbage buildup during raids and menus).\n"
+            + "Safety: High (all sub-fixes are lossless). Default: ON. Recommended: Keep ON.",
             100);
-
-        PauseRaidGc = BindStandard(config, SectionMemory,
-            "Pause memory GC cleanups in raids (stops stutters, high-RAM PCs, >32GB, 64GB if modded)", false,
-            "Opt-in: Normally the engine pauses the game briefly every so often to clean up temporary script memory (garbage collection / GC), which can cause sharp mid-firefight stutters. Turning this ON keeps automatic GC paused during raids and instead relies on a RAM-growth safety limit plus optional incremental cleanups while in inventory.\n"
-            + "Impact: Eliminates mid-fight GC stutters at the cost of higher RAM usage during raids (always cleans up on raid exit).\n"
-            + "What to know: Requires at least the game's 25 GB usable RAM threshold (blocks 16 GB PCs and 24 GB UMA handhelds with a 4 GB GPU carveout, logging a clear warning if enabled). Keep OFF on heavily modded 32 GB installs where RAM already nears 32 GB (which can push Windows into pagefile swaps) or alongside other GC/RAM-cleaner mods.\n"
-            + "Safety: High on 64 GB RAM (or light 32 GB installs with a 2-3 GB safety limit). Default: OFF. Recommended: ON for 64 GB RAM, OFF for 16 GB or heavily modded 32 GB RAM.",
-            90);
 
         PrewarmJitMethods = BindStandard(config, SectionMemory,
             "Prewarm compiled game scripts in menu", true,
@@ -859,35 +836,6 @@ internal static class Settings
             + "Impact: Menu smoothness vs warmup speed (zero raid impact).\n"
             + "Safety: High (live-switchable). Default: 4.0 ms. Recommended: 4.0 ms (lower to 2.0 ms if you want ultra-high menu FPS).",
             83, new AcceptableValueRange<float>(0.5f, 16.0f));
-
-        RaidGcHeadroomGb = BindAdvanced(config, SectionMemory,
-            "Force raid memory cleanup after RAM growth (GB)", 4,
-            "Safety valve for Pause memory GC cleanups in raids: if script memory grows by this many GB during a raid, EngineFixes forces a cleanup automatically so your PC never runs out of RAM.\n"
-            + "Impact: RAM headroom vs frequency of mid-raid safety cleanups.\n"
-            + "What to know: Lower (2-3 GB) is safer on 32 GB PCs; 4-8 GB lets most raids finish with zero forced cleanups on 64 GB PCs. Avoid raising above 8 GB without inventory cleanup enabled, or a single forced cleanup on a huge heap can cause a multi-second mid-fight freeze.\n"
-            + "Safety: High. Default: 4 GB. Recommended: 2-3 GB on 32 GB RAM, 4-8 GB on 64 GB RAM.",
-            80, new AcceptableValueRange<int>(1, 32));
-
-        CoordinateInventoryGc = BindAdvanced(config, SectionMemory,
-            "Run small memory cleanups when opening inventory", true,
-            "Only used when Pause memory GC cleanups in raids is ON. When you open your inventory after enough RAM has grown, this starts a capped 20 ms incremental cleanup slice (replacing SPT 4.1.6's full-pause inventory cleanup, or running directly on inventory open in SPT 4.1.7+) and finishes any remaining work in tiny 8 ms slices while you stay in your inventory (pausing immediately when you close it).\n"
-            + "Impact: Completes memory cleanups even on large modded heaps while looting so RAM stays below the safety valve without mid-fight stutters or long inventory freezes.\n"
-            + "Safety: High. Default: ON. Recommended: Keep ON whenever Raid GC Pause is enabled.",
-            75);
-
-        InventoryGcMinGrowthMb = BindAdvanced(config, SectionMemory,
-            "Inventory cleanup minimum RAM growth (MB)", 512,
-            "Minimum script memory growth (in MB) required before opening your inventory triggers a 20 ms cleanup slice. Only used when Raid GC Pause and Inventory cleanup are ON.\n"
-            + "Impact: Prevents pointless cleanups when you rapidly open and close your inventory.\n"
-            + "Safety: High. Default: 512 MB. Recommended: Leave at 512 MB.",
-            70, new AcceptableValueRange<int>(128, 4096));
-
-        InventoryGcCooldownSec = BindAdvanced(config, SectionMemory,
-            "Inventory cleanup cooldown (seconds)", 45,
-            "Minimum time in seconds between inventory cleanup slices. Only used when Raid GC Pause and Inventory cleanup are ON.\n"
-            + "Impact: Prevents back-to-back inventory opens from repeating cleanup slices.\n"
-            + "Safety: High. Default: 45 seconds. Recommended: Leave at 45 seconds.",
-            65, new AcceptableValueRange<int>(5, 300));
 
         ReuseTlsBuffers = BindAdvanced(config, SectionMemory,
             "Reuse encrypted network connection buffers", true,
@@ -1087,10 +1035,9 @@ internal static class Settings
             70);
 
         RemoveBotSpawnWaits = BindAdvanced(config, SectionLoading,
-            "Remove bot spawn waits and disk checks", true,
-            "Removes two bot spawn delays: the fixed 500 ms wait between each initial batch of bot profiles while the raid starts (now 1 ms; requests stay in order), and on SPT 4.1.6 a disk check for a developer-only DebugBotData.txt file on every bot hostility check (1-3 ms per spawn; SPT 4.1.7+ skips that check natively and EngineFixes yields to it).\n"
-            + "Impact: Loading time + CPU (shorter raid start, fewer bot spawn spikes).\n"
-            + "What to know: On SPT 4.1.6, the missing debug file is remembered until the game restarts or this setting is switched off.\n"
+            "Remove bot spawn waits", true,
+            "Removes the fixed 500 ms wait between each initial batch of bot profiles while a raid starts (now 1 ms; requests stay strictly in order). Targets SPT 4.1.7+, which already eliminates the legacy DebugBotData.txt disk check natively.\n"
+            + "Impact: Loading time (shorter raid start).\n"
             + "Safety: Lossless. Default: ON. Recommended: Keep ON.",
             65);
 
@@ -1127,7 +1074,7 @@ internal static class Settings
         // Wave 1A - Permanent home: Section 3 (Graphics, Textures, and Raid Fixes -> alongside/inside FixAmbientAndSpawnLeaks)
         FixBrokenIndoorTriggers = BindAdvanced(config, SectionExperimental,
             "Guard against destroyed indoor trigger crashes", true,
-            "Checks that indoor/outdoor trigger volumes are still alive before querying their transforms so map-rework mods that destroy donor triggers cannot cause NullReferenceExceptions that kill the indoor-check loop or break bot hit reactions and grenade cleanup.\n"
+            "Prunes destroyed indoor/outdoor trigger nodes once on init/raid start and guards root trigger lookups with exception recovery so map-rework mods that destroy donor triggers cannot throw NullReferenceExceptions that kill the indoor-check loop or break bot hit reactions and grenade cleanup (zero per-node overhead on healthy maps).\n"
             + "Impact: Stability (prevents raid-long physics locks triggered by failed grenade explosions on map reworks).\n"
             + "Safety: Lossless bug fix (active on Solo, FIKA, and Headless). Default: ON.",
             95);
@@ -1182,10 +1129,10 @@ internal static class Settings
 
         // Wave 3B - Permanent home: Section 3 (Graphics, Textures, and Raid Fixes -> alongside DisableOtherMuzzleShadows)
         OptimizeMuzzleUpdates = BindAdvanced(config, SectionExperimental,
-            "Gate distant muzzle fume and fix 58x indoor check", true,
-            "Skips per-frame muzzle-fume position tracking on weapons far beyond the 10 m fume emission radius (using a staggered 20 m check buffer) and fixes a vanilla bug that ran global muzzle indoor attenuation once per weapon per frame instead of once per frame.\n"
+            "Fix repeated per-weapon muzzle indoor attenuation check", true,
+            "Fixes a vanilla bug that ran global muzzle indoor attenuation once per active weapon per frame instead of once per frame.\n"
             + "Impact: CPU + visual accuracy on healthy maps (disabled on FIKA Headless).\n"
-            + "Safety: Lossless (nearby visuals within 10 m are identical; compatible with HollywoodFX and FIKA). Default: ON.",
+            + "Safety: Lossless (compatible with HollywoodFX and FIKA). Default: ON.",
             68);
 
         // Wave 3C - Permanent home: Section 5 (Memory and Stutter Reduction -> inside/alongside TrimVanillaFrameAllocs)
@@ -1262,10 +1209,10 @@ internal static class Settings
 
         // Wave 5C - Permanent home: Section 4 (Physics and Movement) / Section 3 (Graphics, Textures, and Raid Fixes)
         OptimizeCombatLoops = BindAdvanced(config, SectionExperimental,
-            "Skip dead-bot late updates, redundant audio & mag loops", true,
-            "Stops truly dead AI corpses from running Player.LateUpdate, ComplexLateUpdate, FixedUpdate, and the never-stopped LateFixedUpdateRoutine coroutine, makes AI FakeCallbackCoroutine event-driven, skips unchanged MetaXR spatializer FMOD parameter writes (client only), skips unchanged SpringMagazineVisual cartridge scans, and short-circuits BasePlayerCulling ballistic angle checks when already visible.\n"
-            + "Impact: CPU (~0.25-0.50 ms/frame in mid/late combat; local player, FIKA Revive downed players, corpses, and active audio remain untouched).\n"
-            + "Safety: Lossless (active on Solo, FIKA, and Headless; audio spatializer cache auto-skips on Headless). Default: ON.",
+            "Skip dead-bot late updates and redundant culling checks", true,
+            "Stops truly dead AI corpses from running Player.LateUpdate, ComplexLateUpdate, and the never-stopped LateFixedUpdateRoutine coroutine, makes AI FakeCallbackCoroutine event-driven, and short-circuits BasePlayerCulling ballistic angle checks when already visible.\n"
+            + "Impact: CPU (~0.25-0.45 ms/frame in mid/late combat; local player, FIKA Revive downed players, and active corpses remain untouched).\n"
+            + "Safety: Lossless (active on Solo, FIKA, and Headless). Default: ON.",
             43);
     }
 

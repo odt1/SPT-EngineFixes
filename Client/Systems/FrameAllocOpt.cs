@@ -2948,7 +2948,7 @@ internal static class FrameAllocOpt
             Item? headwear = __instance.Person.AIData.Player.InventoryController.Inventory.Equipment
                 .GetSlot(EquipmentSlot.Headwear).ContainedItem;
             __result = headwear is CompoundItem compound && HasNightVisionInMergedChildren(compound, 0);
-            Interlocked.Increment(ref NightVisionChecksFast);
+            NightVisionChecksFast++;
             return false;
         }
         catch (Exception ex)
@@ -3113,14 +3113,14 @@ internal static class FrameAllocOpt
         {
             if (valueToAdd == 0)
             {
-                Interlocked.Increment(ref ConditionCounterTestsFast);
+                ConditionCounterTestsFast++;
                 return false;
             }
 
             List<TaskConditionCounter>? counters = __instance._counters;
             if (counters == null || counters.Count == 0)
             {
-                Interlocked.Increment(ref ConditionCounterTestsFast);
+                ConditionCounterTestsFast++;
                 return false;
             }
 
@@ -3163,7 +3163,7 @@ internal static class FrameAllocOpt
                 ConditionCounterManager.Test(valueToAdd, firstMatch, checks);
             }
 
-            Interlocked.Increment(ref ConditionCounterTestsFast);
+            ConditionCounterTestsFast++;
             return false;
         }
         catch (Exception ex)
@@ -3206,7 +3206,7 @@ internal static class FrameAllocOpt
         if (count == 0)
         {
             __result = 0f;
-            Interlocked.Increment(ref RollingMedianFast);
+            RollingMedianFast++;
             return false;
         }
 
@@ -3234,7 +3234,7 @@ internal static class FrameAllocOpt
             __result = __instance.cachedAvarage;
         }
 
-        Interlocked.Increment(ref RollingMedianFast);
+        RollingMedianFast++;
         return false;
     }
 }

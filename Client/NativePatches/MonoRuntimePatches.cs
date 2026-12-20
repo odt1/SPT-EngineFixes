@@ -19,6 +19,10 @@ namespace EngineFixes.NativePatches;
 ///   (RVA 0x2943B9; tools/asm/mono_conc_ht.s).
 /// - SkipMonoCoopGcStubs: 4 cooperative-GC safe-region entry/exit stubs that always no-op under
 ///   Unity's preemptive suspend policy.
+/// - GcCollectALittleGuard (under EnableNativePatches): 21-byte in-place fix at
+///   mono-2.0-bdwgc!GC_collect_a_little+0x1C (RVA 0x4E2E6C) so GC_dont_gc != 0 returns 0
+///   immediately instead of GC_mark_state != 0, preventing UnityPlayer!TimeManager::EndSyncFrame
+///   (VSync / FPS-cap) from busy-spinning into a ~30 s FPS death spiral if any mod pauses GC.
 /// </summary>
 internal static unsafe class MonoRuntimePatches
 {
@@ -32,6 +36,7 @@ internal static unsafe class MonoRuntimePatches
     private delegate IntPtr ReadMonoTlsDelegate(IntPtr tlsIndexPtr);
 
     internal const long GcDirtyRva = 0x4E5490;
+    internal const long GcCollectALittleRva = 0x4E2E6C;
     internal const long WbarrierRva = 0x1C5560;
     internal const long CoopGcEnterUnbalRva = 0x88110;
     internal const long CoopGcEnterInfoRva = 0x88190;
@@ -64,6 +69,19 @@ internal static unsafe class MonoRuntimePatches
     {
         0x49, 0x8B, 0x04, 0xD1, 0x48, 0x89, 0xC1, 0x4C, 0x0F, 0xAB, 0xC1, 0x72, 0x08, 0xF0, 0x49, 0x0F,
         0xB1, 0x0C, 0xD1, 0x75, 0xEF, 0xC3, 0x90, 0x90, 0x90,
+    };
+
+    // mono-2.0-bdwgc!GC_collect_a_little+0x1C (RVA 0x4E2E6C, 21B; tools/asm/mono_gc_collect_a_little.s)
+    internal static readonly byte[] GcCollectALittleOriginal =
+    {
+        0x83, 0x3D, 0x91, 0xB4, 0x26, 0x00, 0x00, 0x75, 0x0A, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xE8, 0x41,
+        0x00, 0x00, 0x00, 0x33, 0xDB,
+    };
+
+    internal static readonly byte[] GcCollectALittlePatched =
+    {
+        0x31, 0xDB, 0x83, 0x3D, 0x8F, 0xB4, 0x26, 0x00, 0x00, 0x75, 0x13, 0xB9, 0x01, 0x00, 0x00, 0x00,
+        0xE8, 0x3F, 0x00, 0x00, 0x00,
     };
 
     // mono-2.0-bdwgc!mono_gc_wbarrier_set_field (RVA 0x1C5560, 107B + 160B slow cave; tools/asm/mono_wbarrier.s)
@@ -426,6 +444,9 @@ internal static unsafe class MonoRuntimePatches
             CoopGcExitUnbalSlowCave, CoopGcExitUnbalSlowPtrSlot, CoopGcExitUnbalSlowSlots),
     };
 
+    private static readonly MonoPatchSlot GcCollectALittleSlot =
+        new("Mono.GcCollectALittleGuard", GcCollectALittleRva, GcCollectALittleOriginal, GcCollectALittlePatched);
+
     private const string PreloaderAssemblyName = "ODT-EngineFixes.Preloader";
     private const string PreloaderTypeName = "EngineFixes.Preloader.EarlyMonoPreloader";
 
@@ -434,6 +455,7 @@ internal static unsafe class MonoRuntimePatches
     private static int _typeHashLoggedState = -1;
     private static int _writeBarriersLoggedCount = -1;
     private static int _coopGcLoggedCount = -1;
+    private static int _gcCollectALittleLoggedState = -1;
     private static int _concHtLoggedCount = -1;
 
     private static NativePatchEngine.BytePatch? _concHtPatch;
@@ -457,6 +479,7 @@ internal static unsafe class MonoRuntimePatches
         _typeHashLoggedState = -1;
         _writeBarriersLoggedCount = -1;
         _coopGcLoggedCount = -1;
+        _gcCollectALittleLoggedState = -1;
         _concHtLoggedCount = -1;
         _concHtFailed = false;
         _riCacheFailed = false;
@@ -601,6 +624,15 @@ internal static unsafe class MonoRuntimePatches
         {
             _coopGcLoggedCount = coopAppliedCount;
             log.LogInfo($"[MonoRuntimePatches] Coop-GC stubs: {(coopAppliedCount > 0 ? $"ON ({coopAppliedCount}/{CoopGcSlots.Length})" : "OFF")}");
+        }
+
+        bool wantGcGuard = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.EnableNativePatches);
+        GcCollectALittleSlot.Sync(monoBase, wantGcGuard, log);
+        int gcGuardState = (GcCollectALittleSlot.Patch != null && GcCollectALittleSlot.Patch.Applied) ? 1 : 0;
+        if (gcGuardState != _gcCollectALittleLoggedState && (_gcCollectALittleLoggedState >= 0 || gcGuardState > 0))
+        {
+            _gcCollectALittleLoggedState = gcGuardState;
+            log.LogInfo($"[MonoRuntimePatches] GC_collect_a_little disabled-GC spin guard: {(gcGuardState > 0 ? "ON" : "OFF")}");
         }
 
         bool wantConcHt = RuntimeGate.IsGlobalFeatureOn(Settings.EnableNativePatches, Settings.FastMonoHashtableLookup);
@@ -875,6 +907,7 @@ internal static unsafe class MonoRuntimePatches
         _concHtCaveAddress = IntPtr.Zero;
         _concHtFailed = false;
 
+        GcCollectALittleSlot.Shutdown(log);
         for (int i = 0; i < CoopGcSlots.Length; i++)
             CoopGcSlots[i].Shutdown(log);
         for (int i = 0; i < WriteBarrierSlots.Length; i++)
@@ -884,6 +917,7 @@ internal static unsafe class MonoRuntimePatches
         _typeHashLoggedState = -1;
         _writeBarriersLoggedCount = -1;
         _coopGcLoggedCount = -1;
+        _gcCollectALittleLoggedState = -1;
         _concHtLoggedCount = -1;
     }
 

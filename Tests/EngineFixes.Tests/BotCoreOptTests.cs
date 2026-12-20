@@ -16,17 +16,11 @@ namespace EngineFixes.Tests;
 /// </summary>
 internal static class BotCoreOptTests
 {
-    private const float MuzzleNearSqr = 20f * 20f;
-    private const float MuzzleFarSqr = 22f * 22f;
-    private const float VanillaFumeVisibleSqr = 10f * 10f;
-    private const int MuzzleStaggerMask = 7;
-    private const int MuzzleStaggerPeriod = 8;
     private const long DefaultCoreStopwatchSkipTicks = 10_000_000L;
 
     public static void Run()
     {
         TestRollingMedianAverageBitExactParity();
-        TestMuzzleStaggerAndHysteresisMath();
         TestMuzzleIndoorAttenuationDedup();
         TestStationaryTriggerSearchParity();
         TestConditionCounterSnapshotParity();
@@ -155,99 +149,6 @@ internal static class BotCoreOptTests
                 VanillaRollingMedianAverage(buf, count),
                 $"random trial={trial} len={len} count={count}");
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // 2. MuzzleManager stagger / hysteresis math & shot reactivation
-    // -------------------------------------------------------------------------
-
-    private static bool EvaluateMuzzleNear(float sqrDist, bool wasNear)
-    {
-        if (float.IsNaN(sqrDist))
-            return true;
-        return wasNear ? sqrDist <= MuzzleFarSqr : sqrDist <= MuzzleNearSqr;
-    }
-
-    private static bool ShouldRefreshMuzzleDistance(int frame, int staggerSlot, int lastCheckFrame)
-    {
-        return lastCheckFrame < 0
-            || ((frame + staggerSlot) & MuzzleStaggerMask) == 0
-            || (uint)(frame - lastCheckFrame) >= (uint)MuzzleStaggerPeriod;
-    }
-
-    private static bool IsMuzzleCurveIdle(bool tAfterEnd, float nextTime, float now, float shotLength, float tMaxAllowed)
-    {
-        if (!tAfterEnd || shotLength <= 0f)
-            return false;
-        float t = 1f - (nextTime - now) / shotLength;
-        return t > tMaxAllowed;
-    }
-
-    internal static void TestMuzzleStaggerAndHysteresisMath()
-    {
-        // 20 m threshold must give a full 10 m buffer outside vanilla's 10 m visible fume emission radius.
-        Check(MuzzleNearSqr == 400f, "enter-near threshold must be 20 m (400 sqr)");
-        Check(MuzzleFarSqr == 484f, "exit-far threshold must be 22 m (484 sqr)");
-        Check(VanillaFumeVisibleSqr == 100f && MuzzleNearSqr >= VanillaFumeVisibleSqr * 4f,
-            "20 m threshold must be at least 2x vanilla 10 m fume radius");
-
-        // Inside 10 m emission radius: always near regardless of prior state.
-        Check(EvaluateMuzzleNear(0f, wasNear: false), "0 m must be near");
-        Check(EvaluateMuzzleNear(VanillaFumeVisibleSqr, wasNear: false), "10 m must be near");
-        Check(EvaluateMuzzleNear(MuzzleNearSqr, wasNear: false), "20 m boundary must enter near");
-
-        // Hysteresis band (20 m..22 m]: preserves prior state cleanly.
-        Check(EvaluateMuzzleNear(21f * 21f, wasNear: true), "21 m must stay near while exiting");
-        Check(!EvaluateMuzzleNear(21f * 21f, wasNear: false), "21 m must stay far while approaching");
-        Check(EvaluateMuzzleNear(MuzzleFarSqr, wasNear: true), "22 m exact boundary stays near");
-        Check(!EvaluateMuzzleNear(22.01f * 22.01f, wasNear: true), "22.01 m must exit to far");
-
-        // NaN fails safe to near (never suppress updates on corrupt transform).
-        Check(EvaluateMuzzleNear(float.NaN, wasNear: false), "NaN must fail safe to near");
-
-        // Stagger coverage: every slot 0..7 fires exactly once in every contiguous 8-frame window.
-        for (int slot = 0; slot < MuzzleStaggerPeriod; slot++)
-        {
-            // Initial check always triggers immediately when lastCheckFrame < 0.
-            Check(ShouldRefreshMuzzleDistance(1, slot, -1), $"slot {slot} must trigger on first frame");
-
-            for (int start = 0; start < 256; start++)
-            {
-                int hits = 0;
-                for (int offset = 0; offset < MuzzleStaggerPeriod; offset++)
-                {
-                    if (((start + offset + slot) & MuzzleStaggerMask) == 0)
-                        hits++;
-                }
-                Check(hits == 1, $"slot {slot} window [{start}..{start + 7}] must refresh exactly once, got {hits}");
-            }
-
-            // Elapsed fallback triggers after >= 8 frames even off-slot (e.g., after component was disabled).
-            Check(ShouldRefreshMuzzleDistance(100, slot, 92), $"slot {slot} must refresh after 8 elapsed frames");
-        }
-
-        // Worst-case closing distance over 8 frames at 15 m/s even at 30 fps (4.0 m) < 10 m safety margin.
-        float worstCaseApproachMeters = 15f * (MuzzleStaggerPeriod / 30f);
-        Check(worstCaseApproachMeters < (20f - 10f), "worst-case stagger approach must stay within 10 m safety buffer");
-
-        // Shot() reactivation guard: even when _tAfterEnd is latched true from a previous shot,
-        // firing again sets _nextTime = now + shotLength -> t = 0 <= _tMaxAllowedValue -> NOT idle!
-        const float shotLen = 0.1f;
-        const float tMax = 1.0f;
-        Check(!IsMuzzleCurveIdle(tAfterEnd: false, nextTime: 0f, now: 100f, shotLength: shotLen, tMaxAllowed: tMax),
-            "_tAfterEnd == false must never be skipped");
-        Check(IsMuzzleCurveIdle(tAfterEnd: true, nextTime: 10f, now: 100f, shotLength: shotLen, tMaxAllowed: tMax),
-            "old completed shot with _tAfterEnd == true is idle");
-        Check(!IsMuzzleCurveIdle(tAfterEnd: true, nextTime: 100.1f, now: 100f, shotLength: shotLen, tMaxAllowed: tMax),
-            "newly fired shot with _tAfterEnd still true must NOT be skipped (t == 0 <= tMax)");
-        Check(!IsMuzzleCurveIdle(tAfterEnd: true, nextTime: 100.1f, now: 100.1f, shotLength: shotLen, tMaxAllowed: tMax),
-            "shot at t == 1.0 == tMax must NOT be skipped");
-        Check(IsMuzzleCurveIdle(tAfterEnd: true, nextTime: 100.1f, now: 100.11f, shotLength: shotLen, tMaxAllowed: tMax),
-            "shot past tMax with _tAfterEnd == true becomes idle");
-        Check(!IsMuzzleCurveIdle(tAfterEnd: true, nextTime: 10f, now: 100f, shotLength: 0f, tMaxAllowed: tMax),
-            "zero ShotLength must fail safe (not idle)");
-        Check(!IsMuzzleCurveIdle(tAfterEnd: true, nextTime: 10f, now: 100f, shotLength: shotLen, tMaxAllowed: float.MaxValue),
-            "non-ClampForever curve (_tMaxAllowedValue == float.MaxValue) must never be skipped");
     }
 
     internal static void TestMuzzleIndoorAttenuationDedup()
@@ -594,17 +495,7 @@ internal static class BotCoreOptTests
         Check(raycastCalls == 1 && anchoredCalls == 1,
             $"SimpleCharacterController.Move must have exactly 1 Physics.Raycast feeding _isAbsoluteGrounded (got calls={raycastCalls}, anchored={anchoredCalls})");
 
-        // --- Wave 3B: MuzzleManager + Systems.Effects.Effects ---
-        TypeDefinition muzzleMgr = RequireType(mod, "MuzzleManager");
-        MethodDefinition muzzleUpdate = RequireMethod(muzzleMgr, "ManualUpdate");
-        Check(muzzleUpdate.Body.CodeSize > 48, $"MuzzleManager.ManualUpdate IL size {muzzleUpdate.Body.CodeSize} must exceed Mono inline threshold");
-        RequireField(muzzleMgr, "_tAfterEnd", "System.Boolean");
-        RequireField(muzzleMgr, "_tMaxAllowedValue", "System.Single");
-        RequireField(muzzleMgr, "_nextTime", "System.Single");
-        RequireField(muzzleMgr, "ShotLength", "System.Single");
-        RequireField(muzzleMgr, "_muzzleFumes", "MuzzleFume[]");
-        RequireField(muzzleMgr, "Hierarchy", "UnityEngine.Transform");
-
+        // --- Wave 3B: Systems.Effects.Effects ---
         TypeDefinition effects = RequireType(mod, "Systems.Effects.Effects");
         MethodDefinition updateIndoor = RequireMethod(effects, "UpdateMBOITIndoorAttenuation");
         Check(updateIndoor.Body.CodeSize > 48, $"Effects.UpdateMBOITIndoorAttenuation IL size {updateIndoor.Body.CodeSize} must exceed Mono inline threshold");

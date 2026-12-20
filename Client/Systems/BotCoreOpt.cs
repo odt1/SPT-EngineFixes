@@ -25,14 +25,11 @@ namespace EngineFixes.Systems;
 ///    and FIKA Headless.
 ///
 /// 2. OptimizeMuzzleUpdates (skipped entirely on FIKA Headless):
-///    a. MuzzleManager.ManualUpdate prefix: skips idle per-frame MuzzleFume.UpdateValues()
-///       Transform.get_position calls on weapons beyond a staggered 20 m / 22 m hysteresis radius
-///       (10 m safety margin above vanilla's 10 m visible / 2 m invisible fume emission cutoff),
-///       while always running vanilla during active shots (even when _tAfterEnd was latched from
-///       a prior shot) and for weapons without active fume arrays.
-///    b. Systems.Effects.Effects.UpdateMBOITIndoorAttenuation() prefix: deduplicates the global
-///       MBOIT muzzle indoor-attenuation update from once per weapon (~58x/frame) to once per
-///       frame while leaving MuzzleManager.ManualLateUpdate's per-weapon LateUpdateLights intact.
+///    Systems.Effects.Effects.UpdateMBOITIndoorAttenuation() prefix: deduplicates the global
+///    MBOIT muzzle indoor-attenuation update from once per weapon (~58x/frame) to once per
+///    frame while leaving MuzzleManager.ManualLateUpdate's per-weapon LateUpdateLights intact.
+///    (MuzzleManager.ManualUpdate itself is left native because Wave 5A FastUnityIcalls makes
+///    Transform.get_position a leaf icall, faster than a per-weapon CWT lookup.)
 ///
 /// 3. OptimizeStationaryTriggerSearch (TriggerColliderSearcher.Core..ctor IL manipulator):
 ///    Replaces the single Core.Search() call in Core..ctor (avoiding 14-byte Core.Search Mono
@@ -44,29 +41,11 @@ namespace EngineFixes.Systems;
 /// </summary>
 internal static class BotCoreOpt
 {
-    // 20 m enter-near / 22 m exit-far hysteresis (10 m safety buffer outside vanilla's 10 m fume radius).
-    internal const float MuzzleFumeNearDistance = 20f;
-    internal const float MuzzleFumeFarDistance = 22f;
-    internal const float MuzzleFumeNearSqrDist = MuzzleFumeNearDistance * MuzzleFumeNearDistance;
-    internal const float MuzzleFumeFarSqrDist = MuzzleFumeFarDistance * MuzzleFumeFarDistance;
-    internal const float MuzzleCamTeleportSqrDist = 25f * 25f;
-    internal const int MuzzleStaggerMask = 7;
-    internal const int MuzzleStaggerPeriod = 8;
-
     // _defaultCore initializes _coroutineTimeBreakerInterval = (long)(9999f * 10000f) = 99,990,000 ticks (~10 s).
     // _hoboCore initializes _coroutineTimeBreakerInterval = (long)(0.5f * 10000f) = 5,000 ticks (0.5 ms).
     internal const long DefaultCoreStopwatchSkipTicks = 10_000_000L; // 1.0 s in 100 ns ticks
 
-    private sealed class MuzzleFumeState
-    {
-        public int StaggerSlot;
-        public int LastCheckFrame = -1;
-        public int LastTeleportGen;
-        public bool NearCamera = true;
-    }
-
     internal static long DeadRaycastsSkipped;
-    internal static long MuzzleUpdatesSkipped;
     internal static long MuzzleIndoorChecksSkipped;
     internal static long StationaryTriggerDiffsSkipped;
     internal static long DefaultTriggerStopwatchSkipped;
@@ -76,16 +55,7 @@ internal static class BotCoreOpt
     private static bool _deadRaycastMatched;
     private static bool _triggerSearchMatched;
 
-    // Wave 3B per-frame camera cache and weak per-MuzzleManager state (zero UnityEngine.Object refs held).
-    private static ConditionalWeakTable<MuzzleManager, MuzzleFumeState> _muzzleStates = new();
-    private static int _muzzleCamFrame = -1;
-    private static bool _muzzleCamValid;
-    private static Vector3 _muzzleCamPos;
-    private static bool _hasPrevMuzzleCamPos;
-    private static Vector3 _prevMuzzleCamPos;
-    private static int _muzzleCamTeleportGen;
-
-    // Wave 3B-2 per-frame dedup for Systems.Effects.Effects.UpdateMBOITIndoorAttenuation().
+    // Wave 3B per-frame dedup for Systems.Effects.Effects.UpdateMBOITIndoorAttenuation().
     private static int _lastIndoorAttenuationFrame = -1;
     private static int _lastIndoorAttenuationInstanceHash;
 
@@ -112,7 +82,6 @@ internal static class BotCoreOpt
     public static void Apply()
     {
         // Invalidate per-frame caches so live F12 toggles take effect cleanly on the next frame.
-        _muzzleCamFrame = -1;
         _lastIndoorAttenuationFrame = -1;
         _lastIndoorAttenuationInstanceHash = 0;
     }
@@ -138,13 +107,6 @@ internal static class BotCoreOpt
 
     private static void ResetCaches()
     {
-        _muzzleStates = new ConditionalWeakTable<MuzzleManager, MuzzleFumeState>();
-        _muzzleCamFrame = -1;
-        _muzzleCamValid = false;
-        _muzzleCamPos = Vector3.zero;
-        _hasPrevMuzzleCamPos = false;
-        _prevMuzzleCamPos = Vector3.zero;
-        _muzzleCamTeleportGen = 0;
         _lastIndoorAttenuationFrame = -1;
         _lastIndoorAttenuationInstanceHash = 0;
     }
@@ -281,27 +243,13 @@ internal static class BotCoreOpt
     }
 
     // -------------------------------------------------------------------------
-    // Wave 3B: MuzzleManager far-fume gate + 58x UpdateMBOITIndoorAttenuation dedup
+    // Wave 3B: 58x UpdateMBOITIndoorAttenuation dedup
     // -------------------------------------------------------------------------
 
     private static void InstallMuzzlePatches(Harmony harmony)
     {
         try
         {
-            int installed = 0;
-
-            MethodInfo? manualUpdate = AccessTools.Method(typeof(MuzzleManager), nameof(MuzzleManager.ManualUpdate), Type.EmptyTypes);
-            MethodInfo? manualUpdatePrefix = AccessTools.DeclaredMethod(typeof(BotCoreOpt), nameof(MuzzleManagerManualUpdatePrefix));
-            if (manualUpdate != null && manualUpdatePrefix != null)
-            {
-                harmony.Patch(manualUpdate, prefix: new HarmonyMethod(manualUpdatePrefix));
-                installed++;
-            }
-            else
-            {
-                _log?.LogWarning("[BotCoreOpt] MuzzleManager.ManualUpdate not found, skipping far-fume gate.");
-            }
-
             MethodInfo? indoorAtten = AccessTools.Method(
                 typeof(global::Systems.Effects.Effects),
                 nameof(global::Systems.Effects.Effects.UpdateMBOITIndoorAttenuation),
@@ -310,180 +258,18 @@ internal static class BotCoreOpt
             if (indoorAtten != null && indoorAttenPrefix != null)
             {
                 harmony.Patch(indoorAtten, prefix: new HarmonyMethod(indoorAttenPrefix));
-                installed++;
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo("[BotCoreOpt] Installed Effects.UpdateMBOITIndoorAttenuation 1x/frame dedup hook.");
             }
             else
             {
                 _log?.LogWarning("[BotCoreOpt] Effects.UpdateMBOITIndoorAttenuation() not found, skipping 58x dedup.");
-            }
-
-            if (installed == 0)
-            {
-                RuntimeGate.MarkUnavailable(Settings.OptimizeMuzzleUpdates, "disabled: muzzle targets not found");
-            }
-            else if (Settings.DetailedPatchLogging.Value)
-            {
-                _log?.LogInfo($"[BotCoreOpt] Installed {installed} muzzle optimization hooks.");
+                RuntimeGate.MarkUnavailable(Settings.OptimizeMuzzleUpdates, "disabled: UpdateMBOITIndoorAttenuation not found");
             }
         }
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.OptimizeMuzzleUpdates, ex, "MuzzlePatches");
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool EvaluateMuzzleNear(float sqrDist, bool wasNear)
-    {
-        if (float.IsNaN(sqrDist))
-            return true;
-        return wasNear
-            ? sqrDist <= MuzzleFumeFarSqrDist
-            : sqrDist <= MuzzleFumeNearSqrDist;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool ShouldRefreshMuzzleDistance(int frame, int staggerSlot, int lastCheckFrame)
-    {
-        return lastCheckFrame < 0
-            || ((frame + staggerSlot) & MuzzleStaggerMask) == 0
-            || (uint)(frame - lastCheckFrame) >= (uint)MuzzleStaggerPeriod;
-    }
-
-    private static bool TryGetReferenceCameraPosition(out Vector3 camPos)
-    {
-        if (CameraCullTracker.IsMultiCameraSuspended)
-        {
-            camPos = Vector3.zero;
-            return false;
-        }
-
-        bool found = false;
-        camPos = Vector3.zero;
-
-        if (CameraManager.Exist)
-        {
-            Camera? main = CameraManager.Instance?.Camera;
-            if (CameraCullTracker.IsActiveCamera(main))
-            {
-                camPos = main!.transform.position;
-                found = true;
-            }
-        }
-
-        if (!found)
-        {
-            Camera? fallback = Camera.main;
-            if (CameraCullTracker.IsActiveCamera(fallback))
-            {
-                camPos = fallback!.transform.position;
-                found = true;
-            }
-        }
-
-        if (!found)
-            return false;
-
-        if (_hasPrevMuzzleCamPos)
-        {
-            float dx = camPos.x - _prevMuzzleCamPos.x;
-            float dy = camPos.y - _prevMuzzleCamPos.y;
-            float dz = camPos.z - _prevMuzzleCamPos.z;
-            float sqrDist = dx * dx + dy * dy + dz * dz;
-            if (sqrDist > MuzzleCamTeleportSqrDist || float.IsNaN(sqrDist))
-            {
-                _muzzleCamTeleportGen++;
-            }
-        }
-
-        _prevMuzzleCamPos = camPos;
-        _hasPrevMuzzleCamPos = true;
-        return true;
-    }
-
-    private static bool MuzzleManagerManualUpdatePrefix(MuzzleManager __instance, bool __runOriginal)
-    {
-        if (!__runOriginal || !_initialized || !RuntimeGate.GateOptimizeMuzzleUpdates || __instance is null)
-            return true;
-
-        try
-        {
-            // Shot() updates _nextTime without resetting _tAfterEnd, so we must check BOTH _tAfterEnd
-            // and the exact vanilla curve time `num > _tMaxAllowedValue` before skipping ManualUpdate().
-            float shotLength = __instance.ShotLength;
-            if (!__instance._tAfterEnd || shotLength <= 0f)
-                return true;
-
-            float t = 1f - (__instance._nextTime - Time.time) / shotLength;
-            if (t <= __instance._tMaxAllowedValue)
-                return true;
-
-            // Once SetT(num) is idle, ManualUpdate() only calls UpdateMuzzleEffectsValues() over _muzzleFumes.
-            MuzzleFume[]? fumes = __instance._muzzleFumes;
-            if (fumes == null || fumes.Length == 0)
-            {
-                MuzzleUpdatesSkipped++;
-                return false;
-            }
-
-            int frame = Time.frameCount;
-            if (_muzzleCamFrame != frame)
-            {
-                _muzzleCamFrame = frame;
-                _muzzleCamValid = TryGetReferenceCameraPosition(out _muzzleCamPos);
-            }
-
-            if (!_muzzleCamValid)
-                return true;
-
-            if (!_muzzleStates.TryGetValue(__instance, out MuzzleFumeState? state))
-            {
-                state = new MuzzleFumeState
-                {
-                    StaggerSlot = RuntimeHelpers.GetHashCode(__instance) & MuzzleStaggerMask,
-                    LastCheckFrame = -1,
-                    LastTeleportGen = _muzzleCamTeleportGen,
-                    NearCamera = true,
-                };
-                _muzzleStates.Add(__instance, state);
-            }
-
-            if (state.LastTeleportGen != _muzzleCamTeleportGen
-                || ShouldRefreshMuzzleDistance(frame, state.StaggerSlot, state.LastCheckFrame))
-            {
-                Transform? tr = __instance.Hierarchy;
-                if (!CameraCullTracker.IsUnityAlive(tr))
-                    tr = __instance.transform;
-                if (!CameraCullTracker.IsUnityAlive(tr))
-                {
-                    state.NearCamera = true;
-                    state.LastTeleportGen = _muzzleCamTeleportGen;
-                    return true;
-                }
-
-                Vector3 pos = tr!.position;
-                float dx = pos.x - _muzzleCamPos.x;
-                float dy = pos.y - _muzzleCamPos.y;
-                float dz = pos.z - _muzzleCamPos.z;
-                float sqrDist = dx * dx + dy * dy + dz * dz;
-
-                state.NearCamera = EvaluateMuzzleNear(sqrDist, state.NearCamera);
-                state.LastCheckFrame = frame;
-                state.LastTeleportGen = _muzzleCamTeleportGen;
-            }
-
-            if (!state.NearCamera)
-            {
-                MuzzleUpdatesSkipped++;
-                return false;
-            }
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            RuntimeGate.Fail(Settings.OptimizeMuzzleUpdates, ex, "MuzzleManager.ManualUpdate");
-            return true;
         }
     }
 

@@ -69,8 +69,23 @@ internal sealed class JitReflectionKeys
         // Explicit non-BeforeFieldInit static constructors (e.g. Audio2DPlayer, UBHelper, FastRndom,
         // SAIN.PersonalityDictionary) rely on lazy first-use semantics; checking TypeInitializer is
         // pure metadata reflection and never invokes the .cctor.
-        if (declaring.TypeInitializer != null && (declaring.Attributes & TypeAttributes.BeforeFieldInit) == 0)
-            return false;
+        if (declaring.TypeInitializer != null)
+        {
+            if ((declaring.Attributes & TypeAttributes.BeforeFieldInit) == 0)
+                return false;
+
+            // SPT and FIKA client modules can have compiler-generated BeforeFieldInit static field initializers
+            // with heavy side effects (e.g. SPT.Custom.Patches.CustomAiPatch issuing synchronous backend HTTP
+            // requests, or Fika.Core's NatDiscoverer starting a permanent 2s UPnP Timer / LZ4 AllocHGlobal).
+            // Never trigger their .cctor prematurely during a Main Menu prewarm slice.
+            string? asmName = declaring.Assembly.GetName().Name;
+            if (asmName != null
+                && (asmName.StartsWith("spt-", StringComparison.OrdinalIgnoreCase)
+                    || asmName.StartsWith("Fika.", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+        }
 
         if (method.IsAbstract
             || method.ContainsGenericParameters

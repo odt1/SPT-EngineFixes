@@ -52,6 +52,8 @@ public sealed class Plugin : BaseUnityPlugin
     /// </summary>
     public static bool OwnsFtfxVanillaOptimizations { get; private set; }
 
+    private static int _activeRaidWorldId;
+
     private Harmony? _harmony;
     private bool _abortedForConflict;
     private bool _initialized;
@@ -215,8 +217,6 @@ public sealed class Plugin : BaseUnityPlugin
             CombatLoopOpt.Init(_harmony, Logger);
             if (!isHeadless)
                 ViewmodelInterpolation.Init(_harmony, Logger);
-            if (!isHeadless)
-                RaidGcController.Init(_harmony, Logger);
             AssetPoolFixes.Init(_harmony, Logger);
             FrameAllocOpt.Init(_harmony, Logger);
             NLogTimerCoalesceOpt.Init(_harmony, Logger);
@@ -283,8 +283,6 @@ public sealed class Plugin : BaseUnityPlugin
         SafeCleanup(NLogTimerCoalesceOpt.Shutdown);
         SafeCleanup(FrameAllocOpt.Shutdown);
         SafeCleanup(AssetPoolFixes.Shutdown);
-        if (!RuntimeGate.IsHeadless)
-            SafeCleanup(RaidGcController.Shutdown);
         if (!RuntimeGate.IsHeadless)
             SafeCleanup(ViewmodelInterpolation.Shutdown);
         SafeCleanup(CombatLoopOpt.Shutdown);
@@ -393,7 +391,6 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityIcalls, reason);
             RuntimeGate.MarkUnavailable(Settings.FastMonoArrayAndCopy, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
-            RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
             RuntimeGate.MarkUnavailable(Settings.PrewarmJitMethods, reason);
             RuntimeGate.MarkUnavailable(Settings.RecordJitMethods, reason);
@@ -426,7 +423,6 @@ public sealed class Plugin : BaseUnityPlugin
             RuntimeGate.MarkUnavailable(Settings.FastUnityAnimatorBehaviours, reason);
             RuntimeGate.MarkUnavailable(Settings.FastUnityIcalls, reason);
             RuntimeGate.MarkUnavailable(Settings.JobWaitSpinUs, reason);
-            RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
             RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         }
     }
@@ -441,7 +437,6 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.FastUnityShaderProps, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityLightLoops, reason);
         RuntimeGate.MarkUnavailable(Settings.FastUnityMipStreaming, reason);
-        RuntimeGate.MarkUnavailable(Settings.JobWorkerSpinUs, reason);
         RuntimeGate.MarkUnavailable(Settings.CullerWarmupMode, reason);
         RuntimeGate.MarkUnavailable(Settings.StaticLodCull, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeLightSystems, reason);
@@ -484,12 +479,7 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.ShellPhysicsMaxDistance, reason);
         RuntimeGate.MarkUnavailable(Settings.KeepTransformSyncAfterDeath, reason);
         RuntimeGate.MarkUnavailable(Settings.SmoothViewmodelSway, reason);
-        RuntimeGate.MarkUnavailable(Settings.PauseRaidGc, reason);
         RuntimeGate.MarkUnavailable(Settings.JitPrewarmBudgetMs, reason);
-        RuntimeGate.MarkUnavailable(Settings.RaidGcHeadroomGb, reason);
-        RuntimeGate.MarkUnavailable(Settings.CoordinateInventoryGc, reason);
-        RuntimeGate.MarkUnavailable(Settings.InventoryGcMinGrowthMb, reason);
-        RuntimeGate.MarkUnavailable(Settings.InventoryGcCooldownSec, reason);
         RuntimeGate.MarkUnavailable(Settings.ReuseEmptyGuiLayout, reason);
         RuntimeGate.MarkUnavailable(Settings.FastWishlistEvents, reason);
         RuntimeGate.MarkUnavailable(Settings.FastHandbookLookup, reason);
@@ -523,7 +513,9 @@ public sealed class Plugin : BaseUnityPlugin
         var onStarted = AccessTools.Method(typeof(GameWorld), nameof(GameWorld.OnGameStarted));
         if (onStarted != null)
         {
-            harmony.Patch(onStarted, postfix: new HarmonyMethod(typeof(Plugin), nameof(OnGameWorldStartedPostfix)));
+            // Priority.First runs before normal-priority postfixes (e.g. SPT's DisablePMCExtractsForScavsPatch)
+            // so an exception in a downstream postfix cannot skip EngineFixes' raid-start lifecycle.
+            harmony.Patch(onStarted, postfix: new HarmonyMethod(typeof(Plugin), nameof(OnGameWorldStartedPostfix)) { priority = Priority.First });
             _gameStartedHooked = true;
         }
         else
@@ -572,18 +564,32 @@ public sealed class Plugin : BaseUnityPlugin
             bool wasInRaid = RuntimeGate.InRaid;
             bool isHideout = __instance is HideoutGameWorld || __instance is NarrateGameWorld;
             bool isRaid = !isHideout;
+            int worldId = __instance.GetInstanceID();
+
+            // Deduplicate if Update() already recovered GameStatus.Started for this exact GameWorld
+            // or if OnGameStarted fires twice on the same instance (prevents destructive NotifyRaidEnd mid-raid).
+            if (isRaid && wasInRaid && _activeRaidWorldId == worldId)
+                return;
 
             // Run any missed-Dispose raid teardown BEFORE flipping into the new scene state,
             // preserving newly loaded LevelPhysicsSettings / LevelSettings budgets on back-to-back raids.
             if (wasInRaid)
             {
+                _activeRaidWorldId = 0;
                 RuntimeGate.SetSceneState(inRaid: false, inHideout: false);
                 NotifyRaidEnd(preserveActiveSceneConfig: isRaid);
             }
 
             RuntimeGate.SetSceneState(inRaid: isRaid, inHideout: isHideout);
             if (isRaid)
+            {
+                _activeRaidWorldId = worldId;
                 NotifyRaidStart();
+            }
+            else
+            {
+                _activeRaidWorldId = 0;
+            }
 
             RuntimeGate.RequestApplyFixes();
         }
@@ -644,8 +650,6 @@ public sealed class Plugin : BaseUnityPlugin
         CombatLoopOpt.OnRaidStart();
         if (!RuntimeGate.IsHeadless)
             ViewmodelInterpolation.OnRaidStart();
-        if (!RuntimeGate.IsHeadless)
-            RaidGcController.OnRaidStart();
     }
 
     private static void SafeStaticStep(string stepName, Action action)
@@ -662,6 +666,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private static void NotifyNonRaidWorldDispose(bool wasInHideout)
     {
+        _activeRaidWorldId = 0;
         if (wasInHideout && !RuntimeGate.IsHeadless)
             SafeStaticStep("MipStreamingFix.OnWorldDispose", () => MipStreamingFix.OnWorldDispose());
 
@@ -687,6 +692,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private static void NotifyRaidEnd(bool preserveActiveSceneConfig = false)
     {
+        _activeRaidWorldId = 0;
         if (!RuntimeGate.IsHeadless)
         {
             SafeStaticStep("StaticLodCuller.OnRaidEnd", StaticLodCuller.OnRaidEnd);
@@ -721,8 +727,6 @@ public sealed class Plugin : BaseUnityPlugin
         SafeStaticStep("CombatLoopOpt.OnRaidEnd", CombatLoopOpt.OnRaidEnd);
         if (!RuntimeGate.IsHeadless)
             SafeStaticStep("ViewmodelInterpolation.OnRaidEnd", ViewmodelInterpolation.OnRaidEnd);
-        if (!RuntimeGate.IsHeadless)
-            SafeStaticStep("RaidGcController.OnRaidEnd", RaidGcController.OnRaidEnd);
         SafeStaticStep("AssetPoolFixes.OnRaidEnd", AssetPoolFixes.OnRaidEnd);
         SafeStaticStep("FrameAllocOpt.OnRaidEnd", FrameAllocOpt.OnRaidEnd);
         SafeStaticStep("MenuUiOpt.OnRaidEnd", MenuUiOpt.OnRaidEnd);
@@ -790,8 +794,6 @@ public sealed class Plugin : BaseUnityPlugin
         SafeStaticStep("CombatLoopOpt.Apply", CombatLoopOpt.Apply);
         if (!RuntimeGate.IsHeadless)
             SafeStaticStep("ViewmodelInterpolation.Apply", ViewmodelInterpolation.Apply);
-        if (!RuntimeGate.IsHeadless)
-            SafeStaticStep("RaidGcController.Apply", RaidGcController.Apply);
         SafeStaticStep("NLogTimerCoalesceOpt.Apply", NLogTimerCoalesceOpt.Apply);
         SafeStaticStep("JitPrewarmOpt.Apply", JitPrewarmOpt.Apply);
         SafeStaticStep("JsonPerfOpt.Apply", JsonPerfOpt.Apply);
@@ -828,18 +830,19 @@ public sealed class Plugin : BaseUnityPlugin
         }
         else if (world != null)
         {
-            // When OnGameStarted could not be hooked, wait until MainPlayer exists (post-map-load)
-            // rather than firing NotifyRaidStart prematurely during initial scene loading.
-            // On FIKA Headless there is no MainPlayer, so fall back to AbstractGame.Status == GameStatus.Started.
-            if (!_gameStartedHooked && !RuntimeGate.InRaid)
+            // Recover raid-start state if OnGameStarted could not be hooked, or if an earlier
+            // OnGameStarted patch threw before OnGameWorldStartedPostfix ran.
+            // Solo EFT, FIKA Host/Client, and FIKA Headless all set GameStatus.Started immediately before
+            // invoking OnGameStarted() synchronously; _activeRaidWorldId deduplicates if a mod yields in between.
+            if (!RuntimeGate.InRaid)
             {
-                bool raidStarted = world.MainPlayer != null
-                    || (RuntimeGate.IsHeadless
-                        && Singleton<AbstractGame>.Instantiated
-                        && Singleton<AbstractGame>.Instance != null
-                        && Singleton<AbstractGame>.Instance.Status == GameStatus.Started);
+                bool gameStarted = Singleton<AbstractGame>.Instantiated
+                    && Singleton<AbstractGame>.Instance != null
+                    && Singleton<AbstractGame>.Instance.Status == GameStatus.Started;
+                bool raidStarted = gameStarted || (!_gameStartedHooked && world.MainPlayer != null);
                 if (raidStarted)
                 {
+                    _activeRaidWorldId = world.GetInstanceID();
                     RuntimeGate.SetSceneState(inRaid: true, inHideout: false);
                     NotifyRaidStart();
                     RuntimeGate.RequestApplyFixes();
@@ -881,7 +884,6 @@ public sealed class Plugin : BaseUnityPlugin
         if (!RuntimeGate.IsHeadless)
         {
             MipStreamingFix.Tick();
-            RaidGcController.Tick();
             StreamableBundles.Tick();
         }
     }
@@ -949,7 +951,6 @@ public sealed class Plugin : BaseUnityPlugin
     {
         if (!_initialized || _abortedForConflict)
             return;
-        UnityJobWaitPatch.OnApplicationFocus(hasFocus);
         VaultingPerfOpt.OnApplicationFocus(hasFocus);
     }
 
@@ -982,6 +983,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void OnDestroy()
     {
+        _activeRaidWorldId = 0;
         if (_initialized)
         {
             Config.SettingChanged -= OnConfigSettingChanged;
@@ -1006,8 +1008,6 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(NLogTimerCoalesceOpt.Shutdown);
             SafeCleanup(FrameAllocOpt.Shutdown);
             SafeCleanup(AssetPoolFixes.Shutdown);
-            if (!RuntimeGate.IsHeadless)
-                SafeCleanup(RaidGcController.Shutdown);
             if (!RuntimeGate.IsHeadless)
                 SafeCleanup(ViewmodelInterpolation.Shutdown);
             SafeCleanup(CombatLoopOpt.Shutdown);

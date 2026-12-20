@@ -123,6 +123,7 @@ internal static class ShadowCasterCuller
     public static int ManagedRenderers, DeadLayerRenderers, LocalOnlyRenderers, ManagedLodGroups;
     public static int DisabledRenderers, DisabledLodGroups;
     public static bool DistantShadowPaused => DistantShadowIdleGate.IsPaused;
+    public static bool IsWarmingUp => _initialized && RuntimeGate.InRaid && IsCullEnabled() && (!_built || !_initialDrainDone);
 
     private static AccessTools.FieldRef<UnityEngine.Object, IntPtr>? BindCachedPtr()
     {
@@ -335,6 +336,8 @@ internal static class ShadowCasterCuller
                 _build.Dispose();
                 _build = null;
                 _built = true;
+                if (ManagedRenderers == 0)
+                    _initialDrainDone = true;
                 _distantShadow = null;
                 _lastMinSize = Math.Max(0f, Settings.ShadowProxyMinSize.Value);
                 _tinyDirty = _lastMinSize > 0f;

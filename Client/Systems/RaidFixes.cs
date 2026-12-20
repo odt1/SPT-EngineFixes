@@ -125,6 +125,9 @@ internal static class RaidFixes
         ClearEffectDiscoveryCache();
         _pendingMenuVideoPauseRetries = 0;
 
+        if (RuntimeGate.GateFixBrokenIndoorTriggers)
+            PruneActiveEnvironmentTriggerTree();
+
         if (RuntimeGate.IsHeadless)
             return;
 
@@ -504,6 +507,15 @@ internal static class RaidFixes
                 AccessTools.Method(typeof(ServerAirDrop), nameof(ServerAirDrop.ReturnToPool), Type.EmptyTypes),
                 nameof(ServerAirDropReturnToPoolPostfix));
 
+            // Guard ClientAirDrop.ReturnToPool() against duplicate calls (e.g. SPT.Custom FixAirdropCrashPatch
+            // calling both obj.Logic.ReturnToPool() and obj.ReturnToPool() back-to-back) and inactive _airdropFlare
+            // ParticleSystem NREs so post-raid teardown completes cleanly.
+            PatchPrefix(
+                harmony,
+                AccessTools.Method(typeof(ClientAirDrop), nameof(ClientAirDrop.ReturnToPool), Type.EmptyTypes),
+                nameof(ClientAirDropReturnToPoolPrefix),
+                Priority.First);
+
             // Clear explicit-layout SynchronizableObjectPacket union scratch structs immediately after each
             // offline sync pass and sanitize static/active sync objects before Dispose clears their lists.
             PatchFinalizer(
@@ -710,7 +722,7 @@ internal static class RaidFixes
         try
         {
             if (__instance != null
-                && RuntimeGate.IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+                && RuntimeGate.IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
             {
                 __instance._offlineSyncPacket = default;
             }
@@ -718,6 +730,116 @@ internal static class RaidFixes
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(ServerAirDropReturnToPoolPostfix));
+        }
+    }
+
+    /// <summary>
+    /// Guards <c>ClientAirDrop.ReturnToPool()</c> against two post-raid crashes:
+    /// (1) <c>SPT.Custom.Patches.FixAirdropCrashPatch</c> invokes both <c>obj.Logic.ReturnToPool()</c> and
+    /// <c>obj.ReturnToPool()</c> back-to-back, so the second call finds <c>_airdropFlare</c> already inactive and
+    /// throws <c>NullReferenceException</c> inside <c>GetComponentInChildren&lt;ParticleSystem&gt;().Stop()</c>,
+    /// aborting <c>SynchronizableObjectLogicProcessor.Dispose()</c>;
+    /// (2) crates taken from pool whose smoke flare never activated (or headless/stripped prefabs) also hit NRE on
+    /// <c>_airdropFlare</c>, <c>_airdropDust</c>, <c>_parachute</c>, or renderer arrays.
+    /// </summary>
+    private static bool ClientAirDropReturnToPoolPrefix(ClientAirDrop __instance, bool __runOriginal)
+    {
+        if (!__runOriginal
+            || !RuntimeGate.IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (__instance == null)
+                return false;
+
+            AirdropSynchronizableObject? syncObj = __instance._syncObject;
+            if (syncObj == null || (!syncObj.IsActive && !syncObj.IsInited && !syncObj.IsStatic))
+            {
+                if (syncObj == null)
+                {
+                    try { __instance.ReleaseSoundSource(); } catch { }
+                }
+                if (__instance.offlineMode && __instance.OfflineServerLogic != null)
+                    __instance.OfflineServerLogic._offlineSyncPacket = default;
+                return false;
+            }
+
+            bool needsSafeTeardown =
+                (__instance.offlineMode && __instance.OfflineServerLogic == null)
+                || __instance._airdropDust == null
+                || __instance._airdropFlare == null
+                || !__instance._airdropFlare.activeInHierarchy
+                || __instance._airdropFlare.GetComponentInChildren<ParticleSystem>() == null
+                || __instance._parachute == null
+                || __instance._parachute.GetComponent<Animator>() == null
+                || __instance._airdropMeshRenderers == null
+                || __instance._airdropSkinnedMeshRenderers == null;
+
+            if (!needsSafeTeardown)
+                return true;
+
+            if (__instance.offlineMode && __instance.OfflineServerLogic != null)
+            {
+                __instance.OfflineServerLogic.ReturnToPool();
+                __instance.OfflineServerLogic._offlineSyncPacket = default;
+            }
+
+            __instance.ReleaseSoundSource();
+
+            syncObj.IsActive = false;
+            syncObj.IsInited = false;
+            syncObj.IsStatic = false;
+
+            if (__instance._airdropDust != null)
+                __instance._airdropDust.SetActive(false);
+
+            if (__instance._airdropFlare != null)
+            {
+                ParticleSystem? ps = __instance._airdropFlare.GetComponentInChildren<ParticleSystem>(includeInactive: true);
+                if (ps != null)
+                    ps.Stop();
+                __instance._airdropFlare.SetActive(false);
+            }
+
+            if (__instance._parachute != null)
+            {
+                Animator? anim = __instance._parachute.GetComponent<Animator>();
+                if (anim != null)
+                    anim.SetBool("collision", false);
+            }
+
+            Renderer[]? meshRenderers = __instance._airdropMeshRenderers;
+            if (meshRenderers != null)
+            {
+                for (int i = 0; i < meshRenderers.Length; i++)
+                {
+                    if (meshRenderers[i] != null)
+                        meshRenderers[i].enabled = false;
+                }
+            }
+
+            SkinnedMeshRenderer[]? skinnedRenderers = __instance._airdropSkinnedMeshRenderers;
+            if (skinnedRenderers != null)
+            {
+                for (int i = 0; i < skinnedRenderers.Length; i++)
+                {
+                    if (skinnedRenderers[i] != null)
+                        skinnedRenderers[i].enabled = false;
+                }
+            }
+
+            if (syncObj.gameObject != null)
+                syncObj.gameObject.SetActive(false);
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixAmbientAndSpawnLeaks, ex, nameof(ClientAirDropReturnToPoolPrefix));
+            return true;
         }
     }
 
@@ -882,26 +1004,7 @@ internal static class RaidFixes
             {
                 try
                 {
-                    if (logic is ClientAirDrop inactiveFlareDrop
-                        && (inactiveFlareDrop._airdropFlare == null || !inactiveFlareDrop._airdropFlare.activeSelf))
-                    {
-                        // Vanilla ClientAirDrop.ReturnToPool() calls _airdropFlare.GetComponentInChildren<ParticleSystem>().Stop()
-                        // (includeInactive: false), which throws NRE if the crate was taken from pool before smoke activated.
-                        if (inactiveFlareDrop.offlineMode && inactiveFlareDrop.OfflineServerLogic != null)
-                        {
-                            inactiveFlareDrop.OfflineServerLogic.ReturnToPool();
-                            inactiveFlareDrop.OfflineServerLogic._offlineSyncPacket = default;
-                        }
-                        inactiveFlareDrop.ReleaseSoundSource();
-                        syncObj.IsActive = false;
-                        syncObj.IsInited = false;
-                        syncObj.IsStatic = false;
-                        syncObj.gameObject.SetActive(false);
-                    }
-                    else
-                    {
-                        syncObj.ReturnToPool();
-                    }
+                    syncObj.ReturnToPool();
                 }
                 catch (Exception ex)
                 {
@@ -1162,29 +1265,29 @@ internal static class RaidFixes
     {
         try
         {
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(typeof(EnvironmentManagerBase), nameof(EnvironmentManagerBase.TryFindTriggerByPos), new[] { typeof(Vector3) }),
-                nameof(EnvironmentManagerTryFindTriggerPrefix),
-                Priority.First);
+            MethodInfo? baseTryFindTrigger = AccessTools.Method(
+                typeof(EnvironmentManagerBase), nameof(EnvironmentManagerBase.TryFindTriggerByPos), new[] { typeof(Vector3) });
+            PatchPrefix(harmony, baseTryFindTrigger, nameof(EnvironmentManagerTryFindTriggerPrefix), Priority.First);
+            PatchFinalizer(harmony, baseTryFindTrigger, nameof(EnvironmentManagerTryFindTriggerFinalizer));
 
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(typeof(EnvironmentManagerBase), nameof(EnvironmentManagerBase.TryFindEnvironmentIdByPos), new[] { typeof(Vector3) }),
-                nameof(EnvironmentManagerTryFindEnvIdPrefix),
-                Priority.First);
+            MethodInfo? baseTryFindEnvId = AccessTools.Method(
+                typeof(EnvironmentManagerBase), nameof(EnvironmentManagerBase.TryFindEnvironmentIdByPos), new[] { typeof(Vector3) });
+            PatchPrefix(harmony, baseTryFindEnvId, nameof(EnvironmentManagerTryFindEnvIdPrefix), Priority.First);
+            PatchFinalizer(harmony, baseTryFindEnvId, nameof(EnvironmentManagerTryFindEnvIdFinalizer));
 
-            PatchPrefix(
-                harmony,
-                AccessTools.Method(typeof(IndoorTrigger), nameof(IndoorTrigger.Check), new[] { typeof(Vector3) }),
-                nameof(IndoorTriggerCheckPrefix),
-                Priority.First);
+            // EnvironmentManager.TryFindTriggerByPos(Vector3) hides EnvironmentManagerBase.TryFindTriggerByPos via `new`.
+            MethodInfo? derivedTryFindTrigger = AccessTools.DeclaredMethod(
+                typeof(EnvironmentManager), nameof(EnvironmentManager.TryFindTriggerByPos), new[] { typeof(Vector3) });
+            if (derivedTryFindTrigger != null)
+            {
+                PatchPrefix(harmony, derivedTryFindTrigger, nameof(EnvironmentManagerDerivedTryFindTriggerPrefix), Priority.First);
+                PatchFinalizer(harmony, derivedTryFindTrigger, nameof(EnvironmentManagerTryFindTriggerFinalizer));
+            }
 
-            PatchPrefix(
+            PatchPostfix(
                 harmony,
-                AccessTools.Method(typeof(TriggerGroup), nameof(TriggerGroup.Check), new[] { typeof(Vector3) }),
-                nameof(TriggerGroupCheckPrefix),
-                Priority.First);
+                AccessTools.Method(typeof(EnvironmentManager), nameof(EnvironmentManager.Init), Type.EmptyTypes),
+                nameof(EnvironmentManagerInitPostfix));
 
             PatchPrefix(
                 harmony,
@@ -1254,6 +1357,47 @@ internal static class RaidFixes
     }
 
     /// <summary>
+    /// Guards <c>EnvironmentManager.TryFindTriggerByPos(Vector3)</c> (<c>new</c> hiding overload) for opt-in
+    /// replacement recovery when <c>_rootTriggerGroup</c> was destroyed.
+    /// </summary>
+    private static bool EnvironmentManagerDerivedTryFindTriggerPrefix(
+        EnvironmentManager __instance,
+        ref IndoorTrigger? __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return true;
+
+        try
+        {
+            if (__instance == null)
+            {
+                __result = null;
+                return false;
+            }
+
+            if (__instance._rootTriggerGroup == null)
+            {
+                if (__instance._haveRoot
+                    && RuntimeGate.GateRecoverReplacementIndoorTriggers
+                    && TryRecoverRootTriggerGroup(__instance))
+                {
+                    return true;
+                }
+
+                __result = null;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(EnvironmentManagerDerivedTryFindTriggerPrefix));
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Guards <c>EnvironmentManagerBase.TryFindEnvironmentIdByPos(Vector3)</c> against a destroyed
     /// <c>_rootTriggerGroup</c> (Unity fake-null), returning 0 (outdoor) or recovering a replacement root once.
     /// </summary>
@@ -1295,45 +1439,222 @@ internal static class RaidFixes
     }
 
     /// <summary>
-    /// Guards <c>IndoorTrigger.Check(Vector3)</c> against a destroyed <c>IndoorTrigger</c> inside an otherwise
-    /// live <c>TriggerGroup._childrenTriggers</c> list before <c>base.transform.InverseTransformPoint(pos)</c> throws.
+    /// Root-level recovery finalizer for <c>TryFindTriggerByPos</c> (both base and derived overloads).
+    /// Zero per-node overhead on healthy maps; if a map-rework mod destroys a child <c>TriggerGroup</c> or
+    /// <c>IndoorTrigger</c> mid-raid, prunes all dead nodes out of <c>_rootTriggerGroup</c> once and retries cleanly.
     /// </summary>
-    private static bool IndoorTriggerCheckPrefix(
-        IndoorTrigger __instance,
+    private static Exception? EnvironmentManagerTryFindTriggerFinalizer(
+        EnvironmentManagerBase __instance,
+        Vector3 pos,
         ref IndoorTrigger? __result,
-        bool __runOriginal)
+        Exception? __exception)
     {
-        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
-            return true;
+        if (__exception == null || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return __exception;
 
-        if (__instance == null)
+        if (__exception is not NullReferenceException && __exception is not MissingReferenceException)
+            return __exception;
+
+        try
         {
-            __result = null;
-            return false;
-        }
+            if (__instance == null)
+            {
+                __result = null;
+                return null;
+            }
 
-        return true;
+            TriggerGroup? root = __instance._rootTriggerGroup;
+            if (root == null
+                && __instance._haveRoot
+                && RuntimeGate.GateRecoverReplacementIndoorTriggers
+                && TryRecoverRootTriggerGroup(__instance))
+            {
+                root = __instance._rootTriggerGroup;
+            }
+
+            if (root == null)
+            {
+                __result = null;
+                return null;
+            }
+
+            PruneDestroyedTriggerChildren(root);
+            try
+            {
+                __result = root.Check(pos);
+                return null;
+            }
+            catch (Exception retryEx) when (retryEx is NullReferenceException || retryEx is MissingReferenceException)
+            {
+                __result = null;
+                return null;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(EnvironmentManagerTryFindTriggerFinalizer));
+            return __exception;
+        }
     }
 
     /// <summary>
-    /// Guards <c>TriggerGroup.Check(Vector3)</c> against a destroyed child <c>TriggerGroup</c> in
-    /// <c>_childrenGroups</c>.
+    /// Root-level recovery finalizer for <c>EnvironmentManagerBase.TryFindEnvironmentIdByPos(Vector3)</c>.
+    /// Prunes destroyed child trigger nodes once on <c>NullReferenceException</c>/<c>MissingReferenceException</c>
+    /// and retries cleanly so zero per-node hooks are needed on <c>TriggerGroup.Check</c>/<c>IndoorTrigger.Check</c>.
     /// </summary>
-    private static bool TriggerGroupCheckPrefix(
-        TriggerGroup __instance,
-        ref IndoorTrigger? __result,
-        bool __runOriginal)
+    private static Exception? EnvironmentManagerTryFindEnvIdFinalizer(
+        EnvironmentManagerBase __instance,
+        Vector3 pos,
+        ref int __result,
+        Exception? __exception)
     {
-        if (!__runOriginal || !RuntimeGate.GateFixBrokenIndoorTriggers)
-            return true;
+        if (__exception == null || !RuntimeGate.GateFixBrokenIndoorTriggers)
+            return __exception;
 
-        if (__instance == null)
+        if (__exception is not NullReferenceException && __exception is not MissingReferenceException)
+            return __exception;
+
+        try
         {
-            __result = null;
-            return false;
+            if (__instance == null)
+            {
+                __result = 0;
+                return null;
+            }
+
+            TriggerGroup? root = __instance._rootTriggerGroup;
+            if (root == null
+                && __instance._haveRoot
+                && RuntimeGate.GateRecoverReplacementIndoorTriggers
+                && TryRecoverRootTriggerGroup(__instance))
+            {
+                root = __instance._rootTriggerGroup;
+            }
+
+            if (root == null)
+            {
+                __result = 0;
+                return null;
+            }
+
+            PruneDestroyedTriggerChildren(root);
+            try
+            {
+                IndoorTrigger? trigger = root.Check(pos);
+                __result = trigger != null ? trigger.AreaAutoId : 0;
+                return null;
+            }
+            catch (Exception retryEx) when (retryEx is NullReferenceException || retryEx is MissingReferenceException)
+            {
+                __result = 0;
+                return null;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(EnvironmentManagerTryFindEnvIdFinalizer));
+            return __exception;
+        }
+    }
+
+    private static void EnvironmentManagerInitPostfix(EnvironmentManager __instance)
+    {
+        if (!RuntimeGate.GateFixBrokenIndoorTriggers || __instance == null)
+            return;
+
+        try
+        {
+            if (__instance._rootTriggerGroup != null)
+                PruneDestroyedTriggerChildren(__instance._rootTriggerGroup);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(EnvironmentManagerInitPostfix));
+        }
+    }
+
+    private static void PruneActiveEnvironmentTriggerTree()
+    {
+        try
+        {
+            EnvironmentManagerBase? env = EnvironmentManagerBase.Instance;
+            if (env != null && env._rootTriggerGroup != null)
+                PruneDestroyedTriggerChildren(env._rootTriggerGroup);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.FixBrokenIndoorTriggers, ex, nameof(PruneActiveEnvironmentTriggerTree));
+        }
+    }
+
+    private static readonly HashSet<int> PruneVisitedTriggerGroupIds = new();
+
+    private static int PruneDestroyedTriggerChildren(TriggerGroup? group)
+    {
+        if (group == null)
+            return 0;
+
+        PruneVisitedTriggerGroupIds.Clear();
+        try
+        {
+            int pruned = PruneDestroyedTriggerChildrenCore(group, 0);
+            if (pruned > 0 && Settings.DetailedPatchLogging.Value)
+                _log?.LogInfo($"[RaidFixes] Pruned {pruned} destroyed/cyclic indoor trigger node(s) from '{group.name}'.");
+            return pruned;
+        }
+        finally
+        {
+            PruneVisitedTriggerGroupIds.Clear();
+        }
+    }
+
+    private static int PruneDestroyedTriggerChildrenCore(TriggerGroup group, int depth)
+    {
+        if (depth >= 32 || !PruneVisitedTriggerGroupIds.Add(group.GetInstanceID()))
+            return 0;
+
+        int pruned = 0;
+
+        List<TriggerGroup>? childGroups = group._childrenGroups;
+        if (childGroups == null)
+        {
+            group._childrenGroups = new List<TriggerGroup>();
+        }
+        else
+        {
+            for (int i = childGroups.Count - 1; i >= 0; i--)
+            {
+                TriggerGroup? child = childGroups[i];
+                if (child == null || PruneVisitedTriggerGroupIds.Contains(child.GetInstanceID()))
+                {
+                    childGroups.RemoveAt(i);
+                    pruned++;
+                }
+                else
+                {
+                    pruned += PruneDestroyedTriggerChildrenCore(child, depth + 1);
+                }
+            }
         }
 
-        return true;
+        List<IndoorTrigger>? childTriggers = group._childrenTriggers;
+        if (childTriggers == null)
+        {
+            group._childrenTriggers = new List<IndoorTrigger>();
+        }
+        else
+        {
+            for (int i = childTriggers.Count - 1; i >= 0; i--)
+            {
+                if (childTriggers[i] == null)
+                {
+                    childTriggers.RemoveAt(i);
+                    pruned++;
+                }
+            }
+        }
+
+        return pruned;
     }
 
     private static readonly FieldInfo? EnvChangedBackingField =
@@ -1458,6 +1779,7 @@ internal static class RaidFixes
 
             instance._rootTriggerGroup = replacement;
             instance._haveRoot = true;
+            PruneDestroyedTriggerChildren(replacement);
 
             if (Settings.DetailedPatchLogging.Value)
                 _log?.LogInfo($"[RaidFixes] Recovered replacement root TriggerGroup '{replacement.name}' for broken EnvironmentManager '{instance.name}'.");

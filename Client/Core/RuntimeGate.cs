@@ -34,6 +34,8 @@ internal static class RuntimeGate
     public static volatile bool GateReuseEmptyGuiLayout;
     public static volatile bool GateCoalesceAsyncLogTimers;
     public static volatile bool GateTrimVanillaFrameAllocs;
+    public static volatile bool GateFixAssetPoolLeaks;
+    public static volatile bool GateFlushItemPoolsOnRaidExit;
     public static volatile bool GateCacheCloudCommandBuffers;
     public static volatile bool GateOptimizeLightSystems;
     public static volatile bool GateFixAmbientAndSpawnLeaks;
@@ -159,7 +161,7 @@ internal static class RuntimeGate
     }
 
     /// <summary>
-    /// True when a standalone standard toggle (like PauseRaidGc or CapRaidPhysics60Hz) should run in raids.
+    /// True when a standalone standard toggle (like CapRaidPhysics60Hz) should run in raids.
     /// </summary>
     public static bool IsRaidToggleOn(ConfigEntry<bool> toggle)
     {
@@ -183,6 +185,8 @@ internal static class RuntimeGate
             GateReuseEmptyGuiLayout = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.ReuseEmptyGuiLayout);
             GateCoalesceAsyncLogTimers = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.CoalesceAsyncLogTimers);
             GateTrimVanillaFrameAllocs = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.TrimVanillaFrameAllocs);
+            GateFixAssetPoolLeaks = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FixAssetPoolLeaks);
+            GateFlushItemPoolsOnRaidExit = IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FlushItemPoolsOnRaidExit);
             GateCacheCloudCommandBuffers = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.CacheCloudCommandBuffers);
             GateOptimizeLightSystems = IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.OptimizeLightSystems);
             GateFixAmbientAndSpawnLeaks = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks);
@@ -336,6 +340,8 @@ internal static class RuntimeGate
             GateReuseEmptyGuiLayout = false;
             GateCoalesceAsyncLogTimers = false;
             GateTrimVanillaFrameAllocs = false;
+            GateFixAssetPoolLeaks = false;
+            GateFlushItemPoolsOnRaidExit = false;
             GateCacheCloudCommandBuffers = false;
             GateOptimizeLightSystems = false;
             GateFixAmbientAndSpawnLeaks = false;

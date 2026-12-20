@@ -19,8 +19,6 @@ internal static class CombatLoopTests
     {
         TestDeadAiLateUpdatePolicy();
         TestBallisticConeParityAndFuzz();
-        TestMetaXrParamBitEquality();
-        TestSpringMagazineSkipPolicy();
 #if HAS_MONOMOD
         TestLiveAssemblyTargets();
 #endif
@@ -149,36 +147,6 @@ internal static class CombatLoopTests
         Check(boundaryToleranceCount < 10, $"Unexpected number of float32 boundary diffs: {boundaryToleranceCount}");
     }
 
-    private static void TestMetaXrParamBitEquality()
-    {
-        Check(CombatLoopPolicy.MetaXrCoreParamsEqual(true, 3.5f, true, -6.0f, true, 3.5f, true, -6.0f), "core identical");
-        Check(!CombatLoopPolicy.MetaXrCoreParamsEqual(true, 3.5f, true, -6.0f, false, 3.5f, true, -6.0f), "core spat diff");
-        Check(!CombatLoopPolicy.MetaXrCoreParamsEqual(true, 3.5f, true, -6.0f, true, 3.6f, true, -6.0f), "core gain diff");
-        Check(!CombatLoopPolicy.MetaXrCoreParamsEqual(true, 3.5f, true, -6.0f, true, 3.5f, false, -6.0f), "core acoustics diff");
-        Check(!CombatLoopPolicy.MetaXrCoreParamsEqual(true, 3.5f, true, -6.0f, true, 3.5f, true, -5.9f), "core reverb diff");
-        Check(!CombatLoopPolicy.MetaXrCoreParamsEqual(true, +0.0f, true, 0f, true, -0.0f, true, 0f), "core +0/-0 bit diff");
-        Check(CombatLoopPolicy.MetaXrCoreParamsEqual(true, float.NaN, true, 0f, true, float.NaN, true, 0f), "core NaN bit-equal");
-
-        Check(CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true), "exp identical");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 0.9f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true), "exp hrtf diff");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.3f, -3f, 0.5f, 0.8f, 0.7f, 1, true), "exp radius diff");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.2f, -4f, 0.5f, 0.8f, 0.7f, 1, true), "exp refl diff");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.2f, -3f, 0.6f, 0.8f, 0.7f, 1, true), "exp reach diff");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.2f, -3f, 0.5f, 0.9f, 0.7f, 1, true), "exp occ diff");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.2f, -3f, 0.5f, 0.8f, 0.6f, 1, true), "exp dirInt diff");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 0, true), "exp pattern diff");
-        Check(!CombatLoopPolicy.MetaXrExpParamsEqual(1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, true, 1f, 0.2f, -3f, 0.5f, 0.8f, 0.7f, 1, false), "exp direct diff");
-    }
-
-    private static void TestSpringMagazineSkipPolicy()
-    {
-        Check(CombatLoopPolicy.ShouldSkipSpringMagUpdate(30, 30, true, true), "same count & refs skips");
-        Check(!CombatLoopPolicy.ShouldSkipSpringMagUpdate(29, 30, true, true), "decreased count must not skip");
-        Check(!CombatLoopPolicy.ShouldSkipSpringMagUpdate(30, 29, true, true), "increased count must not skip");
-        Check(!CombatLoopPolicy.ShouldSkipSpringMagUpdate(30, 30, false, true), "different mag ref must not skip");
-        Check(!CombatLoopPolicy.ShouldSkipSpringMagUpdate(30, 30, true, false), "different cartridge array must not skip");
-    }
-
 #if HAS_MONOMOD
     private static void TestLiveAssemblyTargets()
     {
@@ -190,9 +158,7 @@ internal static class CombatLoopTests
 
         string managedDir = Path.Combine(sptRoot, "EscapeFromTarkov_Data", "Managed");
         string acsPath = Path.Combine(managedDir, "Assembly-CSharp.dll");
-        string metaPath = Path.Combine(managedDir, "Meta.XR.Audio.dll");
         Check(File.Exists(acsPath), $"Missing {acsPath}");
-        Check(File.Exists(metaPath), $"Missing {metaPath}");
 
         using var acs = AssemblyDefinition.ReadAssembly(acsPath);
         ModuleDefinition mod = acs.MainModule;
@@ -210,49 +176,13 @@ internal static class CombatLoopTests
         AssertMethod(mod, "EFT.Player", "Dispose", 0);
         AssertMethod(mod, "EFT.Player", "LateUpdate", 0);
         AssertMethod(mod, "EFT.Player", "ComplexLateUpdate", 2);
-        AssertMethod(mod, "EFT.Player", "FixedUpdate", 0);
         AssertMethod(mod, "EFT.Player", "LateFixedUpdateRoutine", 0);
         AssertMethod(mod, "EFT.Player", "FakeCallbackCoroutine", 0);
         AssertMethod(mod, "EFT.GameWorld", "UnregisterPlayer", 1);
 
-        // SpringMagazineVisual targets
-        AssertMethod(mod, "EFT.SpringMagazineVisual", "UpdateCartridgesActiveState", 0);
-        AssertMethod(mod, "EFT.SpringMagazineVisual", "InitializeVisualOnStart", 0);
-        AssertMethod(mod, "EFT.SpringMagazineVisual", "FillAmmoObjectsOnStart", 0);
-        AssertMethod(mod, "EFT.SpringMagazineVisual", "Reset", 0);
-        AssertMethod(mod, "EFT.SpringMagazineVisual", "ReturnVisualPartsToPool", 0);
-
         // BasePlayerCulling.CullingStateToggle targets
         AssertMethod(mod, "BasePlayerCulling/CullingStateToggle", "ManualUpdate", 0);
         AssertMethod(mod, "BasePlayerCulling/CullingStateToggle", "CheckBallistic", 1);
-
-        // Audio invalidation targets in Assembly-CSharp
-        AssertMethod(mod, "Audio.SpatialSystem.MetaSpatialAudioSource", "set_EnableSpatialization", 1);
-        AssertMethod(mod, "Audio.SpatialSystem.MetaSpatialAudioSource", "SetActive", 1);
-        AssertMethod(mod, "Audio.SpatialSystem.MetaSpatialAudioSource", "SetParameters", 1);
-        AssertMethod(mod, "BetterSource", "OnDisable", 0);
-        AssertMethod(mod, "BetterSource", "OnEnable", 0);
-        AssertMethod(mod, "BetterSource", "Release", 0);
-        TypeDefinition reverbSimple = mod.GetType("Audio.ReverbSubsystem.ReverbSimpleSource")!;
-        Check(reverbSimple != null && reverbSimple.Fields.Any(f => f.Name == "_spatializer"), "Missing ReverbSimpleSource._spatializer");
-        TypeDefinition reverbSuper = mod.GetType("Audio.ReverbSubsystem.ReverbSuperSource")!;
-        Check(reverbSuper != null && reverbSuper.Fields.Any(f => f.Name == "_spatializerA") && reverbSuper.Fields.Any(f => f.Name == "_spatializerB"), "Missing ReverbSuperSource._spatializerA/_spatializerB");
-
-        // Meta.XR.Audio.dll targets & private fields
-        using var meta = AssemblyDefinition.ReadAssembly(metaPath);
-        ModuleDefinition mmod = meta.MainModule;
-        AssertMethod(mmod, "MetaXRAudioSource", "ManualUpdate", 0);
-        AssertMethod(mmod, "MetaXRAudioSource", "Init", 0);
-        AssertMethod(mmod, "MetaXRAudioSourceExperimentalFeatures", "ManualUpdate", 0);
-        AssertMethod(mmod, "MetaXRAudioSourceExperimentalFeatures", "Init", 0);
-
-        TypeDefinition coreType = mmod.GetType("MetaXRAudioSource")!;
-        foreach (string fn in new[] { "source_", "_initialized", "enableSpatialization", "gainBoostDb", "enableAcoustics", "reverbSendDb" })
-            Check(coreType.Fields.Any(f => f.Name == fn), $"Missing MetaXRAudioSource.{fn}");
-
-        TypeDefinition expType = mmod.GetType("MetaXRAudioSourceExperimentalFeatures")!;
-        foreach (string fn in new[] { "source_", "_initialized", "hrtfIntensity", "volumetricRadius", "earlyReflectionsSendDb", "reverbReach", "occlusionIntensity", "directivityIntensity", "directivityPattern", "directSoundEnabled" })
-            Check(expType.Fields.Any(f => f.Name == fn), $"Missing MetaXRAudioSourceExperimentalFeatures.{fn}");
     }
 #endif
 }

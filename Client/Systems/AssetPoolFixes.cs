@@ -693,8 +693,8 @@ internal static class AssetPoolFixes
         if (__instance == null || __instance.PoolsDictionary == null)
             return true;
 
-        bool flushAll = RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FlushItemPoolsOnRaidExit);
-        bool fixLeaks = RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FixAssetPoolLeaks);
+        bool flushAll = RuntimeGate.GateFlushItemPoolsOnRaidExit;
+        bool fixLeaks = RuntimeGate.GateFixAssetPoolLeaks;
         if (!flushAll && !fixLeaks)
             return true;
 
@@ -954,9 +954,8 @@ internal static class AssetPoolFixes
         if (__instance == null)
             return true;
 
-        bool flushAll = RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FlushItemPoolsOnRaidExit);
-        bool fixLeaks = RuntimeGate.IsGlobalFeatureOn(Settings.EnableMemoryAndAllocOpt, Settings.FixAssetPoolLeaks);
-        if (!flushAll && !fixLeaks)
+        bool flushAll = RuntimeGate.GateFlushItemPoolsOnRaidExit;
+        if (!flushAll && !RuntimeGate.GateFixAssetPoolLeaks)
             return true;
 
         try

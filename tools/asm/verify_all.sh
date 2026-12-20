@@ -10,6 +10,7 @@ cd "$DIR"
 
 CHECKS=(
     gc_dirty_check.sh
+    mono_gc_collect_a_little_check.sh
     mono_wbarrier_check.sh
     mono_gc_safe_check.sh
     mono_conc_ht_check.sh
@@ -21,7 +22,6 @@ CHECKS=(
     unity_cull_reorder_check.sh
     ujob_wait_check.sh
     ujob_lane_guts_check.sh
-    ujob_worker_spin_check.sh
     find_prop_check.sh
     shader_props_check.sh
     prep_params_check.sh

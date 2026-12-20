@@ -155,7 +155,7 @@ internal static class Program
         Run("Wave 1 BotPhysicsLeak allowlist, IL audit & live PE targets", BotPhysicsLeakTests.Run);
         Run("Wave 2 BotCoverSearch 10k-seed differential fuzz, heap/NaN, visited wraparound & live PE targets", BotCoverSearchTests.Run);
         Run("Wave 3 BotCoreOpt & FrameAllocOpt math + live PE/IL targets", BotCoreOptTests.Run);
-        Run("Wave 5 CombatLoopPolicy, 10k ballistic fuzz & 24 live PE targets", CombatLoopTests.Run);
+        Run("Wave 5 CombatLoopPolicy, 10k ballistic fuzz & live PE targets", CombatLoopTests.Run);
         Run("TripwireMath segment distance (parallel, skew, degenerate)", TripwireMathTests.TestTripwireSegmentDistance);
         Run("TripwireMath enter edge & exit hysteresis", TripwireMathTests.TestTripwireEnterExitHysteresis);
         Run("TripwireMath sweep catches fast crossings", TripwireMathTests.TestTripwireSweepCatchesFastCrossing);
@@ -166,7 +166,6 @@ internal static class Program
         Run("ViewmodelBlendMath restore keeps later writes", ViewmodelBlendMathTests.TestViewmodelBlendRestoreKeepsLaterWrites);
         Run("ViewmodelBlendMath history seeding & teleport reset", ViewmodelBlendMathTests.TestViewmodelBlendHistoryNeedsTwoTicksAndResets);
         Run("ViewmodelBlendMath history restart on step/identity change", ViewmodelBlendMathTests.TestViewmodelBlendRestartsHistoryOnStepOrIdentityChange);
-        Run("RaidGcMath headroom clamp & slice triggers", TestRaidGcMath);
         Run("AssetPoolPolicy AddToken, UnloadPools zombies, retention & safe dispose", TestAssetPoolPolicy);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
         Run("MipStreamingMath budget, UMA, hysteresis, deadband, bias & decal bounds", TestMipStreamingMath);
@@ -191,7 +190,7 @@ internal static class Program
         Run("JobBudgetIlPatcher replaces only the single HasLoopTicks call & matches live game IL", JobBudgetTests.TestJobBudgetIlManipulator);
 #endif
         Run("AudioLoadingMath batch size sentinel, clamp & map-loading gate", BotAndAudioTests.TestAudioBatchSizeMapping);
-        Run("BotSpawnPolicy profile delay constant & missing debug file cache", BotAndAudioTests.TestBotSpawnWaitDecisions);
+        Run("BotSpawnPolicy profile delay constant", BotAndAudioTests.TestBotSpawnWaitDecisions);
 #if HAS_MONOMOD
         Run("BotAudioIlPatcher manipulators fail closed on foreign shapes & match live game IL", BotAndAudioTests.TestBotAudioIlManipulators);
 #endif
@@ -1133,90 +1132,6 @@ internal static class Program
         string physicsSrc = File.ReadAllText(Path.Combine(FindRepoRoot(), "Client", "Systems", "PhysicsFixes.cs"));
         Assert(Regex.Matches(physicsSrc, @"\bTryFindUniTaskTriggerReference\s*\(").Count >= 2,
             "PhysicsFixes must invoke TryFindUniTaskTriggerReference to detect composition-based UniTask trigger consumers");
-    }
-
-    private static void TestRaidGcMath()
-    {
-        Assert(RaidGcMath.ClampHeadroomGb(-5) == 1, "clamp neg");
-        Assert(RaidGcMath.ClampHeadroomGb(0) == 1, "clamp zero");
-        Assert(RaidGcMath.ClampHeadroomGb(4) == 4, "clamp 4");
-        Assert(RaidGcMath.ClampHeadroomGb(99) == 32, "clamp 99");
-
-        // Usable-RAM floor resolution (SPT 4.1.6 25 GB, SPT 4.1.7 int.MaxValue sentinel, custom floors)
-        Assert(RaidGcMath.ResolveMinimumRamGb(0) == RaidGcMath.DefaultMinimumRamGb, "unset 0 falls back to 25 GB");
-        Assert(RaidGcMath.ResolveMinimumRamGb(-1) == RaidGcMath.DefaultMinimumRamGb, "negative falls back to 25 GB");
-        Assert(RaidGcMath.ResolveMinimumRamGb(25) == 25, "SPT 4.1.6 25 GB floor preserved");
-        Assert(RaidGcMath.ResolveMinimumRamGb(48) == 48, "custom 48 GB server floor preserved");
-        Assert(RaidGcMath.ResolveMinimumRamGb(RaidGcMath.MaxPlausibleServerRamFloorGb) == RaidGcMath.MaxPlausibleServerRamFloorGb, "max plausible floor preserved");
-        Assert(RaidGcMath.ResolveMinimumRamGb(RaidGcMath.MaxPlausibleServerRamFloorGb + 1) == RaidGcMath.DefaultMinimumRamGb, "implausibly high floor falls back to 25 GB");
-        Assert(RaidGcMath.ResolveMinimumRamGb(int.MaxValue) == RaidGcMath.DefaultMinimumRamGb, "SPT 4.1.7 int.MaxValue sentinel falls back to 25 GB");
-
-        Assert(!RaidGcMath.HasSufficientRam(15.8f, 25), "16 GB PC blocked on 4.1.6");
-        Assert(!RaidGcMath.HasSufficientRam(15.8f, int.MaxValue), "16 GB PC blocked on 4.1.7");
-        Assert(!RaidGcMath.HasSufficientRam(19.8f, int.MaxValue), "24 GB UMA handheld blocked on 4.1.7");
-        Assert(RaidGcMath.HasSufficientRam(25.0f, int.MaxValue), "exact 25 GB floor allowed on 4.1.7");
-        Assert(RaidGcMath.HasSufficientRam(31.5f, int.MaxValue), "32 GB PC allowed on 4.1.7");
-        Assert(RaidGcMath.HasSufficientRam(63.1f, int.MaxValue), "64 GB PC allowed on 4.1.7");
-        Assert(!RaidGcMath.HasSufficientRam(31.5f, 48), "32 GB PC respects custom 48 GB server floor");
-        Assert(RaidGcMath.HasSufficientRam(63.1f, 0), "64 GB PC allowed if server threshold is 0");
-        Assert(!RaidGcMath.HasSufficientRam(15.8f, 0), "16 GB PC blocked even if server threshold is 0");
-        Assert(!RaidGcMath.HasSufficientRam(float.NaN, 25), "NaN RAM fails closed");
-        Assert(!RaidGcMath.HasSufficientRam(float.PositiveInfinity, 25), "Inf RAM fails closed");
-        Assert(!RaidGcMath.HasSufficientRam(0f, 25), "0 GB RAM fails closed");
-
-        long gb = 1024L * 1024L * 1024L;
-        Assert(!RaidGcMath.ShouldForceSafetyCollect(3L * gb, 0, 4), "below 4 GB");
-        Assert(RaidGcMath.ShouldForceSafetyCollect(4L * gb, 0, 4), "at 4 GB");
-        Assert(RaidGcMath.ShouldForceSafetyCollect(1L * gb, 0, 0), "0 GB clamped to 1 GB");
-
-        long mb = 1024L * 1024L;
-        Assert(!RaidGcMath.ShouldRunInventorySlice(400L * mb, 0, 100.0, 0.0, 512, 45), "growth too small");
-        Assert(!RaidGcMath.ShouldRunInventorySlice(600L * mb, 0, 30.0, 0.0, 512, 45), "cooldown active");
-        Assert(RaidGcMath.ShouldRunInventorySlice(600L * mb, 0, 50.0, 0.0, 512, 45), "slice allowed");
-
-        // Resume cooldown for unfinished incremental inventory cycles
-        Assert(!RaidGcMath.ShouldResumeInventoryCycle(104.0, 100.0, 45), "resume blocked below 5 s");
-        Assert(RaidGcMath.ShouldResumeInventoryCycle(105.0, 100.0, 45), "resume allowed at 5 s despite 45 s new-cycle cooldown");
-        Assert(RaidGcMath.ShouldResumeInventoryCycle(102.0, 100.0, 2), "resume honors smaller configured cooldown");
-        Assert(RaidGcMath.ShouldResumeInventoryCycle(100.0, 100.0, 0), "resume allowed with 0 cooldown");
-        Assert(!RaidGcMath.ShouldResumeInventoryCycle(double.NaN, 100.0, 45), "resume rejects NaN now");
-        Assert(!RaidGcMath.ShouldResumeInventoryCycle(110.0, double.PositiveInfinity, 45), "resume rejects Inf last");
-
-        // In-inventory paced continuation slices (time pacing + low-FPS >= 2-frame gap + 250-slice cap)
-        Assert(RaidGcMath.MaxInventorySlicesPerVisit == 250, "expected 250 max slices per inventory visit");
-        Assert(RaidGcMath.MinInventoryContinuationFrameGap == 2, "expected >= 2-frame gap between continuation slices");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(false, true, 1, 101.0, 100.0, 200, 100), "continuation requires active cycle");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, false, 1, 101.0, 100.0, 200, 100), "continuation requires inventory screen");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.02, 100.0, 105, 100), "continuation respects 50 ms pacing");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 0.05, 0.0, 102, 100), "continuation allowed at exact 50 ms and 2-frame boundary");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.06, 100.0, 105, 100), "continuation allowed past 50 ms");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 100, 100), "continuation blocks same frame even if elapsed >= 50 ms");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 101, 100), "continuation guarantees >= 1 GC-free UI frame on 20 FPS PCs");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 102, 100), "continuation allowed after 2-frame gap on 20 FPS PCs");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, 100.10, 100.0, 10, -1), "unset lastStepFrame (-1) does not block continuation");
-        Assert(RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit - 1, 101.0, 100.0, 200, 100), "continuation allowed below visit cap");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, RaidGcMath.MaxInventorySlicesPerVisit, 101.0, 100.0, 200, 100), "continuation stops at visit cap");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, -1, 101.0, 100.0, 200, 100), "continuation rejects negative slice count");
-        Assert(!RaidGcMath.ShouldStepInventoryContinuation(true, true, 1, double.NaN, 100.0, 200, 100), "continuation rejects NaN now");
-
-        // External GCMode=Enabled recovery (immediate re-pause on cycle completion, bounded re-pause if stuck)
-        Assert(RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: true, consecutiveUnchangedChecks: 0), "repause immediately when GC cycle completes");
-        Assert(!RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: 0), "do not repause on 0 unchanged checks");
-        Assert(!RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: 1), "give external incremental GC one interval before repausing");
-        Assert(RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: RaidGcMath.MaxExternalEnabledChecksBeforeRepause), "repause after stuck unchanged headroom checks");
-        Assert(RaidGcMath.ShouldRepauseAfterExternalEnable(gcCountChanged: false, consecutiveUnchangedChecks: 1, maxUnchangedChecks: 0), "non-positive threshold clamps to 1");
-
-        // Regression guards: MipStreamingFix must not overwrite EFT base static fields, and
-        // RaidGcController must prefix MemoryCollectionPatch.PatchPostfix without global Unpatch.
-        string systemsDir = Path.Combine(FindRepoRoot(), "Client", "Systems");
-        string mipSrc = File.ReadAllText(Path.Combine(systemsDir, "MipStreamingFix.cs"));
-        Assert(!Regex.IsMatch(mipSrc, @"GraphicsSettingsController\.MipStreamingMemoryBudget\s*="),
-            "MipStreamingFix must not overwrite GraphicsSettingsController.MipStreamingMemoryBudget");
-        Assert(!Regex.IsMatch(mipSrc, @"GraphicsSettingsController\.StreamingMipmapsMaxLevelReduction\s*="),
-            "MipStreamingFix must not overwrite GraphicsSettingsController.StreamingMipmapsMaxLevelReduction");
-        string gcSrc = File.ReadAllText(Path.Combine(systemsDir, "RaidGcController.cs"));
-        Assert(!gcSrc.Contains(".Unpatch(", StringComparison.Ordinal),
-            "RaidGcController must not globally Harmony.Unpatch SPT patches");
     }
 
     private static void TestCullerBuildPolicy()
@@ -2498,7 +2413,12 @@ internal static class Program
         VerifyRvaBytes("mono_metadata_type_hash", 0x191450, new byte[] { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41, 0x08 });
         VerifyRvaBytes("mono_metadata_type_equal", 0x192230, new byte[] { 0x45, 0x33, 0xC0, 0xE9, 0x28, 0xFD, 0xFF, 0xFF });
         VerifyRvaBytes("rehash", 0x1B8C70, new byte[] { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10 });
-        Console.WriteLine("       Verified EngineFixesMonoTypeHashSelfTest + all 8 mono-2.0-bdwgc.dll RVA prologues");
+        VerifyRvaBytes("GC_collect_a_little", 0x4E2E6C, new byte[]
+        {
+            0x83, 0x3D, 0x91, 0xB4, 0x26, 0x00, 0x00, 0x75, 0x0A, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xE8, 0x41,
+            0x00, 0x00, 0x00, 0x33, 0xDB,
+        });
+        Console.WriteLine("       Verified EngineFixesMonoTypeHashSelfTest + all 9 mono-2.0-bdwgc.dll RVA prologues/sites");
     }
 
     private static void TestPreloaderConfigParser()
@@ -4052,29 +3972,61 @@ internal static class Program
         string clientDir = Path.Combine(repoRoot, "Client");
         string systemsDir = Path.Combine(clientDir, "Systems");
 
-        // 1. Backlog L41: RaidGcController.Init must defer wrapping SPT.Custom.MemoryCollectionPatch
-        //    until PauseRaidGc + CoordinateInventoryGc are actually enabled.
-        string gcSrc = File.ReadAllText(Path.Combine(systemsDir, "RaidGcController.cs"));
-        Match gcInit = Regex.Match(gcSrc, @"public static void Init\([\s\S]*?\n    \}");
-        Assert(gcInit.Success, "Could not locate RaidGcController.Init");
-        string gcInitCode = Regex.Replace(gcInit.Value, @"//[^\r\n]*", string.Empty);
-        Assert(!gcInitCode.Contains("TryWrapInventoryGc("),
-            "RaidGcController.Init must not eagerly wrap SPT.Custom.MemoryCollectionPatch");
-        Assert(gcSrc.Contains("WantsInventoryGcWrap()"),
-            "RaidGcController must lazily wrap MemoryCollectionPatch via WantsInventoryGcWrap()");
-        Assert(gcSrc.Contains("RaidGcMath.HasSufficientRam(") && gcSrc.Contains("RaidGcMath.ResolveMinimumRamGb("),
-            "RaidGcController must resolve usable-RAM floor via RaidGcMath (guards SPT 4.1.7 int.MaxValue sentinel)");
-        Assert(gcSrc.Contains("nameof(MenuTaskBar.OnScreenChanged)") && gcSrc.Contains("nameof(MenuTaskBarOnScreenChangedPostfix)"),
-            "RaidGcController must fall back to postfixing MenuTaskBar.OnScreenChanged on SPT 4.1.7+ where MemoryCollectionPatch is disabled/stubbed");
-        Assert(gcSrc.Contains("Harmony.GetPatchInfo(menuScreenChanged)"),
-            "RaidGcController must detect active SPT MemoryCollectionPatch via Harmony.GetPatchInfo (no spurious HarmonyX warning)");
-        string botSpawnSrc = File.ReadAllText(Path.Combine(systemsDir, "BotSpawnOpt.cs"));
-        Assert(botSpawnSrc.Contains("SPT.SinglePlayer.Patches.RaidFix.DebugBotDataFileCheckPatch") && botSpawnSrc.Contains("Harmony.GetPatchInfo(load)"),
-            "BotSpawnOpt must yield DebugBotData.Load to active SPT 4.1.7+ DebugBotDataFileCheckPatch via Harmony.GetPatchInfo");
+        // 1. 0.34.0 SPT 4.1.7+ & regression-fix source invariants:
+        string mipSrcGuard = File.ReadAllText(Path.Combine(systemsDir, "MipStreamingFix.cs"));
+        Assert(!Regex.IsMatch(mipSrcGuard, @"GraphicsSettingsController\.MipStreamingMemoryBudget\s*="),
+            "MipStreamingFix must not overwrite GraphicsSettingsController.MipStreamingMemoryBudget");
+        Assert(!Regex.IsMatch(mipSrcGuard, @"GraphicsSettingsController\.StreamingMipmapsMaxLevelReduction\s*="),
+            "MipStreamingFix must not overwrite GraphicsSettingsController.StreamingMipmapsMaxLevelReduction");
+
+        Assert(!File.Exists(Path.Combine(systemsDir, "RaidGcController.cs"))
+            && !File.Exists(Path.Combine(systemsDir, "RaidGcMath.cs")),
+            "RaidGcController and RaidGcMath must stay retired in 0.34.0 (SPT 4.1.7+ keeps GC enabled natively)");
+
+        string monoPatchesSrc = File.ReadAllText(Path.Combine(clientDir, "NativePatches", "MonoRuntimePatches.cs"));
+        Assert(monoPatchesSrc.Contains("GcCollectALittleRva = 0x4E2E6C", StringComparison.Ordinal)
+            && monoPatchesSrc.Contains("GcCollectALittleOriginal", StringComparison.Ordinal)
+            && monoPatchesSrc.Contains("GcCollectALittlePatched", StringComparison.Ordinal),
+            "MonoRuntimePatches must include the 21-byte GC_collect_a_little RVA 0x4E2E6C guard");
+
+        string jobWaitSrc = File.ReadAllText(Path.Combine(clientDir, "NativePatches", "UnityJobWaitPatch.cs"));
+        Assert(jobWaitSrc.Contains("ExpectedPatchCount() => 4;", StringComparison.Ordinal)
+            && !jobWaitSrc.Contains("LaneGutsWorkerSpin", StringComparison.Ordinal)
+            && !jobWaitSrc.Contains("JobWorkerSpinUs", StringComparison.Ordinal),
+            "UnityJobWaitPatch must keep ExpectedPatchCount() => 4 with LaneGutsWorkerSpin retired");
+
+        string settingsSrc = File.ReadAllText(Path.Combine(clientDir, "Config", "Settings.cs"));
+        Assert(Regex.IsMatch(settingsSrc, @"FixDistantShadowResolution\s*=\s*BindAdvanced\(config,\s*SectionCulling,\s*""[^""]+"",\s*false,"),
+            "FixDistantShadowResolution must default to false (opt-in visual upgrade)");
+
+        string dsQualSrc = File.ReadAllText(Path.Combine(systemsDir, "DistantShadowQualityOpt.cs"));
+        Assert(dsQualSrc.Contains("CanUseStratifiedShader", StringComparison.Ordinal),
+            "DistantShadowQualityOpt must guard mask resolution escalation with CanUseStratifiedShader");
+        Match selectMaskMatch = Regex.Match(dsQualSrc, @"internal static Material\? SelectMaskMaterial\([\s\S]*?\r?\n    \}");
+        Assert(selectMaskMatch.Success && !selectMaskMatch.Value.Contains("CopyPropertiesFromMaterial(", StringComparison.Ordinal),
+            "DistantShadowQualityOpt.SelectMaskMaterial must not run CopyPropertiesFromMaterial per frame");
+
+        string glassSrc = File.ReadAllText(Path.Combine(systemsDir, "StreetsGlassCullingOpt.cs"));
+        Assert(glassSrc.Contains("StaticLodCuller.IsPendingBuild", StringComparison.Ordinal)
+            && glassSrc.Contains("ShadowCasterCuller.IsWarmingUp", StringComparison.Ordinal)
+            && glassSrc.Contains("GetSharedMaterials(SharedMaterialsScratch)", StringComparison.Ordinal)
+            && glassSrc.Contains("AllCrossGroups.ToArray()", StringComparison.Ordinal),
+            "StreetsGlassCullingOpt must defer warmup builds, snapshot AllCrossGroups, and reuse SharedMaterialsScratch");
+
+        string jitKeysSrc = File.ReadAllText(Path.Combine(clientDir, "Core", "JitPrewarm", "JitReflectionKeys.cs"));
+        Assert(jitKeysSrc.Contains("\"spt-\"", StringComparison.Ordinal)
+            && jitKeysSrc.Contains("\"Fika.\"", StringComparison.Ordinal)
+            && jitKeysSrc.Contains("TypeInitializer != null", StringComparison.Ordinal),
+            "JitReflectionKeys must skip spt-* and Fika.* declaring types with static constructors");
+
+        string pluginSrc = File.ReadAllText(Path.Combine(clientDir, "Plugin.cs"));
+        Assert(pluginSrc.Contains("nameof(OnGameWorldStartedPostfix)) { priority = Priority.First }", StringComparison.Ordinal)
+            && pluginSrc.Contains("GameStatus.Started", StringComparison.Ordinal)
+            && pluginSrc.Contains("_activeRaidWorldId", StringComparison.Ordinal),
+            "Plugin must patch GameWorld.OnGameStarted at Priority.First, recover GameStatus.Started in Update(), and deduplicate by _activeRaidWorldId");
 
         // 2. Track 1 P2 #1-#3: Plugin.MarkHeadlessSkippedConfigs covers Headless-skipped AudioLoadingBatchSize,
-        //    KeepTransformSyncAfterDeath, and all 14 dependent tuning sliders.
-        string pluginSrc = File.ReadAllText(Path.Combine(clientDir, "Plugin.cs"));
+        //    KeepTransformSyncAfterDeath, and all dependent tuning sliders.
         Match headlessMark = Regex.Match(pluginSrc, @"private static void MarkHeadlessSkippedConfigs\(\)[\s\S]*?\n    \}");
         Assert(headlessMark.Success, "Could not locate Plugin.MarkHeadlessSkippedConfigs");
         string[] requiredHeadlessMarks =
@@ -4104,10 +4056,6 @@ internal static class Program
             "Settings.MipStreamingMaxIoRequests",
             "Settings.MainCameraMipBiasOffset",
             "Settings.OpticCameraMipBiasOffset",
-            "Settings.RaidGcHeadroomGb",
-            "Settings.InventoryGcMinGrowthMb",
-            "Settings.InventoryGcCooldownSec",
-            "Settings.JobWorkerSpinUs",
             "Settings.FixOpticScopeRendering",
             "Settings.FastOpticDepthPrepass",
             "Settings.OptimizeMuzzleUpdates",
@@ -4120,10 +4068,6 @@ internal static class Program
         }
 
         // 2b. Wave A2/A3/D1 source invariants:
-        Assert(gcSrc.Contains("!GarbageCollector.isIncremental", StringComparison.Ordinal)
-            && gcSrc.Contains("InventorySlicesSkipped++", StringComparison.Ordinal),
-            "RaidGcController must suppress SPT inventory STW GC when GCMode == Disabled && !isIncremental");
-
         string nlogSrc = File.ReadAllText(Path.Combine(systemsDir, "NLogTimerCoalesceOpt.cs"));
         string nlogCode = Regex.Replace(nlogSrc, @"//[^\r\n]*", string.Empty);
         Assert(!Regex.IsMatch(nlogCode, @"TimeToSleepBetweenBatches\s*=(?!=)"),
@@ -4173,6 +4117,12 @@ internal static class Program
         Assert(raidSrc.Contains("PlayerOnDeadPrefix", StringComparison.Ordinal)
             && raidSrc.Contains("IsPlayerTrulyDead", StringComparison.Ordinal),
             "RaidFixes must track true death via PlayerOnDeadPrefix / IsPlayerTrulyDead so FIKA Revive downed players are not soft-locked");
+        Assert(raidSrc.Contains("ClientAirDropReturnToPoolPrefix", StringComparison.Ordinal)
+            && raidSrc.Contains("PruneDestroyedTriggerChildren", StringComparison.Ordinal)
+            && raidSrc.Contains("EnvironmentManagerTryFindTriggerFinalizer", StringComparison.Ordinal)
+            && !raidSrc.Contains("IndoorTriggerCheckPrefix", StringComparison.Ordinal)
+            && !raidSrc.Contains("TriggerGroupCheckPrefix", StringComparison.Ordinal),
+            "RaidFixes must guard ClientAirDrop.ReturnToPool and use root pruning/finalizers without per-node Check hooks");
 
         // 5. Same-frame WeaponPrefab LIFO pool safety: DestroyImmediate for Joint/Rigidbody prevents handing a dying
         //    Rigidbody to LootItem.CreateLootWithRigidbody when discarding a corpse's weapon.

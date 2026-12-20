@@ -40,6 +40,7 @@ internal static class StreetsGlassCullingOpt
     private static bool _managerPresent;
     private static bool _hiZPresent;
     private static float _scanAfter;
+    private static float _scanDeadline;
     private static int _auditCursor;
     private static float _nextAuditAt;
     private static int _auditTurn;
@@ -141,8 +142,14 @@ internal static class StreetsGlassCullingOpt
         {
             if (_pending && Time.realtimeSinceStartup >= _scanAfter)
             {
-                _pending = false;
-                _scan = BuildAssociations();
+                // Avoid colliding with StaticLodCuller / ShadowCasterCuller raid-start warmup burst
+                // (capped by _scanDeadline so Streets glass still builds even if a culler warmup is slow).
+                bool cullersWarming = StaticLodCuller.IsPendingBuild || ShadowCasterCuller.IsWarmingUp;
+                if (!cullersWarming || Time.realtimeSinceStartup >= _scanDeadline)
+                {
+                    _pending = false;
+                    _scan = BuildAssociations();
+                }
             }
 
             if (_scan != null)
@@ -301,11 +308,13 @@ internal static class StreetsGlassCullingOpt
 
         Families.Clear();
         ByGroup.Clear();
+        GlassCullingFamily.ClearScratch();
         _auditCursor = 0;
         _nextAuditAt = Time.realtimeSinceStartup + AuditIntervalSec;
         _auditTurn = 0;
         _pending = true;
         _scanAfter = Time.realtimeSinceStartup + 2f;
+        _scanDeadline = _scanAfter + 25f;
     }
 
     private static void Maintain()
@@ -449,8 +458,13 @@ internal static class StreetsGlassCullingOpt
 
         var groups = new HashSet<PerfectCullingBakeGroup>();
         var controllers = new Dictionary<Transform, PerfectCullingCrossSceneGroup>();
-        foreach (PerfectCullingCrossSceneGroup controller in UnityObject.FindObjectsOfType<PerfectCullingCrossSceneGroup>(true))
+        PerfectCullingCrossSceneGroup[] crossGroups =
+            PerfectCullingCrossSceneGroup.AllCrossGroups != null && PerfectCullingCrossSceneGroup.AllCrossGroups.Count > 0
+                ? PerfectCullingCrossSceneGroup.AllCrossGroups.ToArray()
+                : UnityObject.FindObjectsOfType<PerfectCullingCrossSceneGroup>(true);
+        for (int ci = 0; ci < crossGroups.Length; ci++)
         {
+            PerfectCullingCrossSceneGroup controller = crossGroups[ci];
             if (!controller || controller.bakeGroups == null)
                 continue;
 
@@ -673,6 +687,7 @@ internal static class StreetsGlassCullingOpt
             }
         }
 
+        GlassCullingFamily.ClearScratch();
         _log?.LogInfo($"[StreetsGlassCullingOpt] Ready: {attached} glass renderers associated; {suppressed} initially suppressed.");
         if (logDetail && _log != null)
         {
@@ -795,6 +810,7 @@ internal static class StreetsGlassCullingOpt
         internal readonly PerfectCullingBakeGroup[] Owners;
         internal readonly GlassCullingParentScope? Parent;
         private readonly bool[] _forced;
+        private bool[]? _excluded;
         private bool _retired;
         private bool _hasVisibility;
         private bool _lastHidden;
@@ -819,6 +835,10 @@ internal static class StreetsGlassCullingOpt
             _forced = new bool[glass.Length];
         }
 
+        private static readonly List<Material> SharedMaterialsScratch = new(8);
+
+        internal static void ClearScratch() => SharedMaterialsScratch.Clear();
+
         private static bool IsGlassMaterial(Material? material)
         {
             if (!material || !material!.shader)
@@ -835,13 +855,14 @@ internal static class StreetsGlassCullingOpt
             if (!renderer || renderer is not MeshRenderer || renderer!.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
                 return false;
 
-            Material[] materials = renderer.sharedMaterials;
-            if (materials == null || materials.Length == 0)
+            SharedMaterialsScratch.Clear();
+            renderer.GetSharedMaterials(SharedMaterialsScratch);
+            if (SharedMaterialsScratch.Count == 0)
                 return false;
 
-            for (int i = 0; i < materials.Length; i++)
+            for (int i = 0; i < SharedMaterialsScratch.Count; i++)
             {
-                if (!IsGlassMaterial(materials[i]))
+                if (!IsGlassMaterial(SharedMaterialsScratch[i]))
                     return false;
             }
 
@@ -853,13 +874,14 @@ internal static class StreetsGlassCullingOpt
             if (!renderer || renderer!.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
                 return false;
 
-            Material[] materials = renderer.sharedMaterials;
-            if (materials == null || materials.Length == 0)
+            SharedMaterialsScratch.Clear();
+            renderer.GetSharedMaterials(SharedMaterialsScratch);
+            if (SharedMaterialsScratch.Count == 0)
                 return false;
 
-            for (int i = 0; i < materials.Length; i++)
+            for (int i = 0; i < SharedMaterialsScratch.Count; i++)
             {
-                Material mat = materials[i];
+                Material mat = SharedMaterialsScratch[i];
                 if (!mat || !mat.shader || mat.renderQueue > 2500 || IsGlassMaterial(mat))
                     return false;
             }
@@ -872,13 +894,11 @@ internal static class StreetsGlassCullingOpt
             if (!renderer || renderer!.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
                 return false;
 
-            Material[] materials = renderer.sharedMaterials;
-            if (materials == null)
-                return false;
-
-            for (int i = 0; i < materials.Length; i++)
+            SharedMaterialsScratch.Clear();
+            renderer.GetSharedMaterials(SharedMaterialsScratch);
+            for (int i = 0; i < SharedMaterialsScratch.Count; i++)
             {
-                Material mat = materials[i];
+                Material mat = SharedMaterialsScratch[i];
                 if (mat && mat.shader && mat.renderQueue <= 2500 && !IsGlassMaterial(mat))
                     return true;
             }
@@ -963,7 +983,7 @@ internal static class StreetsGlassCullingOpt
             _lastHidden = hidden;
 
             Bounds peerBounds = default;
-            if (hidden && Parent == null && !TryBounds(Peers, Scope, out peerBounds))
+            if (validate && hidden && Parent == null && !TryBounds(Peers, Scope, out peerBounds))
             {
                 Retire();
                 return 0;
@@ -976,17 +996,37 @@ internal static class StreetsGlassCullingOpt
                 if (!glass)
                     continue;
 
-                bool suppress = hidden && glass.transform.IsChildOf(Scope) && glass.gameObject.activeInHierarchy;
-                if (suppress)
+                if (_excluded != null && _excluded[i])
                 {
-                    if (Parent != null)
+                    Release(i);
+                    continue;
+                }
+
+                // On hot PerfectCullingBakeGroup.Toggle flips (validate == false), geometry and parent
+                // enclosure were already verified at build time and are re-checked periodically by Maintain(),
+                // so skip expensive Transform.IsChildOf and Renderer.bounds world-AABB icalls here.
+                bool suppress = hidden && glass.gameObject.activeInHierarchy;
+                if (suppress && validate)
+                {
+                    bool valid = glass.transform.IsChildOf(Scope);
+                    if (valid)
                     {
-                        suppress = Parent.Contains(glass);
+                        if (Parent != null)
+                        {
+                            valid = Parent.Contains(glass);
+                        }
+                        else
+                        {
+                            Bounds glassBounds = glass.bounds;
+                            valid = peerBounds.Contains(glassBounds.min) && peerBounds.Contains(glassBounds.max);
+                        }
                     }
-                    else
+
+                    if (!valid)
                     {
-                        Bounds glassBounds = glass.bounds;
-                        suppress = peerBounds.Contains(glassBounds.min) && peerBounds.Contains(glassBounds.max);
+                        _excluded ??= new bool[Glass.Length];
+                        _excluded[i] = true;
+                        suppress = false;
                     }
                 }
 

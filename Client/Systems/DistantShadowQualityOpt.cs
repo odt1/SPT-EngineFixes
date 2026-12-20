@@ -302,6 +302,20 @@ internal static class DistantShadowQualityOpt
         EmitKeywordDisables(cmdBuf, resState);
     }
 
+    private static bool CanUseStratifiedShader(DistantShadow owner, Material? original)
+    {
+        return owner.EnableDistantShadowPCF
+            && !owner.EnableAdaptiveBias
+            && !owner.EnableMultiviewTiles
+            && !owner.EnablePCFShift
+            && original != null
+            && original.shader != null
+            && original.shader.name == "EFT/DistantShadowComputeMask"
+            && !original.IsKeywordEnabled("ADAPTIVE_DEPTH_BIAS")
+            && !original.IsKeywordEnabled("DISTANT_SHADOW_MULTIPROJECTION")
+            && !original.IsKeywordEnabled("ENABLE_PCF_SHIFT");
+    }
+
     private static void BeforeDistantShadowUpdate(DistantShadow __instance)
     {
         if (!_initialized || __instance == null)
@@ -310,6 +324,22 @@ internal static class DistantShadowQualityOpt
         try
         {
             int requested = IsResolutionActive() ? (int)Settings.DistantShadowResolution.Value : -1;
+
+            // Guard against silent 4x/16x GPU tax: when the user opted into Half/Full WITH stratified
+            // sample reduction (< 25 taps) to keep GPU cost bounded, do not force Half/Full if stratified
+            // sampling is unavailable/failed or this DistantShadow instance must fall back to the 25-tap native shader.
+            if (requested > (int)DistantShadow.ResolutionState.QUARTER
+                && Settings.AdjustDistantShadowFilterSamples.Value
+                && DistantShadowSampleMath.SelectSampleCount(
+                    requested,
+                    Settings.DistantShadowQuarterSamples.Value,
+                    Settings.DistantShadowHalfSamples.Value,
+                    Settings.DistantShadowFullSamples.Value) < 25
+                && (!IsSamplingActive() || !CanUseStratifiedShader(__instance, __instance.ComputeShadowMaskMaterial)))
+            {
+                requested = -1;
+            }
+
             bool overriding = requested >= 0 && requested <= 2;
 
             if (!ResStates.TryGetValue(__instance, out DistantShadowResolutionState? state))
@@ -479,17 +509,9 @@ internal static class DistantShadowQualityOpt
             && _taps != null
             && owner != null
             && original != null
-            && original.shader != null
-            && original.shader.name == "EFT/DistantShadowComputeMask"
             && (int)resolution >= 0
             && (int)resolution <= 2
-            && owner.EnableDistantShadowPCF
-            && !owner.EnableAdaptiveBias
-            && !owner.EnableMultiviewTiles
-            && !owner.EnablePCFShift
-            && !original.IsKeywordEnabled("ADAPTIVE_DEPTH_BIAS")
-            && !original.IsKeywordEnabled("DISTANT_SHADOW_MULTIPROJECTION")
-            && !original.IsKeywordEnabled("ENABLE_PCF_SHIFT"))
+            && CanUseStratifiedShader(owner, original))
         {
             int count = DistantShadowSampleMath.SelectSampleCount(
                 (int)resolution,
@@ -504,6 +526,9 @@ internal static class DistantShadowQualityOpt
                 {
                     if (!ClonedMaterials.TryGetValue(original, out Material? material) || material == null)
                     {
+                        // new Material(original) already copies all serialized properties and local keywords;
+                        // EFT only drives per-frame DistantShadow uniforms via CommandBuffer.SetGlobal*,
+                        // so re-syncing periodically in PruneDeadEntries avoids per-frame material dirtying.
                         material = new Material(original)
                         {
                             shader = _shader,
@@ -512,7 +537,6 @@ internal static class DistantShadowQualityOpt
                         ClonedMaterials[original] = material;
                     }
 
-                    material.CopyPropertiesFromMaterial(original);
                     cb!.SetGlobalInt(_idDsCount, count);
                     cb.SetGlobalVectorArray(_idDsTaps, _taps[count]);
                     CustomMaterialBuffers.Add(cb);
@@ -684,6 +708,8 @@ internal static class DistantShadowQualityOpt
         {
             if (pair.Key == null)
                 DeadMaterials.Add(pair.Key!);
+            else if (pair.Value != null)
+                pair.Value.CopyPropertiesFromMaterial(pair.Key);
         }
         for (int i = 0; i < DeadMaterials.Count; i++)
         {
