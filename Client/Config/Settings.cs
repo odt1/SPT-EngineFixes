@@ -545,7 +545,7 @@ internal static class Settings
         DisableOpticSsr = BindAdvanced(config, SectionRendering,
             "Disable screen-space reflections inside magnified scopes", false,
             "When Screen Space Reflections (SSR) are enabled in Graphics settings, the game runs a second full vanilla SSR pass (5 draws + 7 compute mip dispatches + 2 HDR render textures) inside the small magnified scope camera every frame, even when FTFX has Optic SSR turned off.\n"
-            + "What it changes: Opt-in toggle that disables vanilla SSR strictly on the magnified scope camera (matching native SSR-OFF ambient and water reflection intensity inside the scope) while leaving your main camera reflections untouched, and automatically yields if FTFX Stochastic GGX SSR explicitly enables Optic SSR.\n"
+            + "What it changes: Opt-in toggle that disables vanilla SSR strictly on the magnified scope camera (matching native SSR-OFF ambient reflection intensity inside the scope) while leaving your main camera reflections untouched, and automatically yields if FTFX Stochastic GGX SSR explicitly enables Optic SSR.\n"
             + "Impact: GPU + VRAM while scoped (~0.2 ms GPU, 7 compute dispatches, and ~18.7 MB extra SSR buffers saved).\n"
             + "Safety: High (live-switchable, zero main-camera flicker; trades real-time reflections on glossy surfaces/water inside magnified scopes for cubemap reflections). Default: OFF (opt-in). Recommended: Turn ON if you play with SSR enabled and want extra scoped GPU headroom.",
             67);
