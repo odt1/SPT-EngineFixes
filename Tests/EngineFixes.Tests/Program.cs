@@ -4317,6 +4317,10 @@ internal static class Program
             && opticSrc.Contains("AmbientLightInitAmbientBufferPrefix", StringComparison.Ordinal)
             && opticSrc.Contains("AmbientLightInitAmbientBufferFinalizer", StringComparison.Ordinal)
             && opticSrc.Contains("PropReflectionIntensity", StringComparison.Ordinal)
+            && opticSrc.Contains("PropSsrEnabled", StringComparison.Ordinal)
+            && opticSrc.Contains("OnOpticSsrCameraPreRender", StringComparison.Ordinal)
+            && opticSrc.Contains("OnOpticSsrCameraPostRender", StringComparison.Ordinal)
+            && opticSrc.Contains("RestoreSsrGlobalIfOverridden", StringComparison.Ordinal)
             && prepassMatMatch.Success
             && prepassMatMatch.Value.Contains("ShadowCastingMode.ShadowsOnly", StringComparison.Ordinal)
             && !prepassMatMatch.Value.Contains("forceRenderingOff", StringComparison.Ordinal),

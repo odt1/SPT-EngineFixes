@@ -76,6 +76,7 @@ internal static class OpticFixes
     private static readonly int PropDstBlend = Shader.PropertyToID("_DstBlend");
     private static readonly int PropZBias = Shader.PropertyToID("_ZBias");
     private static readonly int PropReflectionIntensity = Shader.PropertyToID("_ReflectionIntensity");
+    private static readonly int PropSsrEnabled = Shader.PropertyToID("SSRenabled");
 
     // Weakly tracked SSAAPropagator instances so raid teardown never retains strong camera/component refs.
     private static readonly List<WeakReference<SSAAPropagator>> TrackedPropagators = new(4);
@@ -103,6 +104,9 @@ internal static class OpticFixes
     private static bool _lastFastPrepassGate;
     private static bool _lastDisableOpticSsrGate;
     private static bool _opticSsrSuppressedOnCam;
+    private static bool _opticSsrCallbacksSubscribed;
+    private static bool _opticSsrGlobalOverridden;
+    private static float _savedSsrEnabledGlobal;
     private static bool _suppressedBackupOptic;
     private static int _lootLayer = -2;
     private static OpticSight? _suppressingOnDisable;
@@ -279,6 +283,7 @@ internal static class OpticFixes
             }
             else
             {
+                RestoreSsrGlobalIfOverridden();
                 _opticSsrSuppressedOnCam = false;
                 ResetOpticSsrHistorySafe();
             }
@@ -287,6 +292,7 @@ internal static class OpticFixes
 
     public static void OnRaidEnd()
     {
+        RestoreSsrGlobalIfOverridden();
         _suppressedBackupOptic = false;
         _suppressingOnDisable = null;
         _opticSsrSuppressedOnCam = false;
@@ -303,6 +309,13 @@ internal static class OpticFixes
         // Flip _active off first so any refresh calls below execute unmodified vanilla methods
         // even before Harmony.UnpatchSelf() runs during Plugin.OnDestroy().
         _active = false;
+        RestoreSsrGlobalIfOverridden();
+        if (_opticSsrCallbacksSubscribed)
+        {
+            Camera.onPreRender -= OnOpticSsrCameraPreRender;
+            Camera.onPostRender -= OnOpticSsrCameraPostRender;
+            _opticSsrCallbacksSubscribed = false;
+        }
 
         if (_suppressedBackupOptic)
         {
@@ -608,6 +621,13 @@ internal static class OpticFixes
             harmony.Patch(mInitAmbient,
                 prefix: new HarmonyMethod(ambPrefix) { priority = Priority.Last },
                 finalizer: new HarmonyMethod(ambFinalizer) { priority = Priority.First });
+
+            if (!_opticSsrCallbacksSubscribed)
+            {
+                Camera.onPreRender += OnOpticSsrCameraPreRender;
+                Camera.onPostRender += OnOpticSsrCameraPostRender;
+                _opticSsrCallbacksSubscribed = true;
+            }
             return 2;
         }
         catch (Exception ex)
@@ -739,6 +759,52 @@ internal static class OpticFixes
                 block.SetFloat(PropReflectionIntensity, __state);
         }
         return __exception;
+    }
+
+    /// <summary>
+    /// EFT's water shaders read global float "SSRenabled" (&gt; 0.5 ? 0 : 0.25 cubemap fallback).
+    /// Bracket BaseOpticCamera's render pass with SSRenabled = 0f when DisableOpticSsr is active so
+    /// water viewed through a magnified scope retains native SSR-OFF cubemap reflections instead of
+    /// rendering dark, then restore immediately in onPostRender before FPS Camera executes.
+    /// </summary>
+    private static void OnOpticSsrCameraPreRender(Camera cam)
+    {
+        if (!_active || !RuntimeGate.GateDisableOpticSsr || cam == null || !CameraManager.Exist)
+            return;
+
+        Camera? opticCam = CameraManager.Instance?.OpticCameraManager?.Camera;
+        if (opticCam == null || !ReferenceEquals(cam, opticCam))
+            return;
+
+        if (!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, IsFtfxOpticSsrActive()))
+            return;
+
+        float current = Shader.GetGlobalFloat(PropSsrEnabled);
+        if (current > 0.5f)
+        {
+            _savedSsrEnabledGlobal = current;
+            _opticSsrGlobalOverridden = true;
+            Shader.SetGlobalFloat(PropSsrEnabled, 0f);
+        }
+    }
+
+    private static void OnOpticSsrCameraPostRender(Camera cam)
+    {
+        if (!_opticSsrGlobalOverridden || cam == null)
+            return;
+
+        Camera? opticCam = CameraManager.Exist ? CameraManager.Instance?.OpticCameraManager?.Camera : null;
+        if (opticCam == null || ReferenceEquals(cam, opticCam))
+            RestoreSsrGlobalIfOverridden();
+    }
+
+    private static void RestoreSsrGlobalIfOverridden()
+    {
+        if (!_opticSsrGlobalOverridden)
+            return;
+
+        _opticSsrGlobalOverridden = false;
+        Shader.SetGlobalFloat(PropSsrEnabled, _savedSsrEnabledGlobal);
     }
 
     // =========================================================================
