@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
 using BepInEx.Bootstrap;
+using BepInEx.Configuration;
 using BepInEx.Logging;
 using Comfort.Common;
 using Diz.DependencyManager;
@@ -17,6 +18,7 @@ using EngineFixes.Core;
 using HarmonyLib;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.PostProcessing;
 
 namespace EngineFixes.Systems;
 
@@ -52,6 +54,7 @@ namespace EngineFixes.Systems;
 internal static class OpticFixes
 {
     internal const string DerpGuid = "com.Shibatsu.DynamicExternalResolution";
+    internal const string FtfxGuid = "com.rootdarkarchon.fuckthesefx";
 
     private const string PrimaryDepthShaderName = "Custom/DepthWriter";
     private const string InternalColoredShaderName = "Hidden/Internal-Colored";
@@ -97,6 +100,8 @@ internal static class OpticFixes
     // Live toggle transition tracking
     private static bool _lastFixOpticGate;
     private static bool _lastFastPrepassGate;
+    private static bool _lastDisableOpticSsrGate;
+    private static bool _opticSsrSuppressedOnCam;
     private static bool _suppressedBackupOptic;
     private static int _lootLayer = -2;
     private static OpticSight? _suppressingOnDisable;
@@ -109,6 +114,14 @@ internal static class OpticFixes
     private static bool _usingFallbackMaterial;
     private static bool _loggedShaderFailure;
 
+    // D5 BaseOpticCamera SSR suppression state (yields automatically if FTFX Optic SSR is ON)
+    private static bool _ftfxConfigResolved;
+    private static WeakReference<BaseUnityPlugin>? _ftfxPluginRef;
+    private static Func<bool>? _ftfxIsAbBypassedGetter;
+    private static ConfigEntry<bool>? _ftfxSsrEnabledEntry;
+    private static ConfigEntry<bool>? _ftfxOpticSsrEnabledEntry;
+    public static long OpticSsrSkips;
+
     public static void Init(Harmony harmony, ManualLogSource log)
     {
         if (_initialized || RuntimeGate.IsHeadless)
@@ -119,9 +132,11 @@ internal static class OpticFixes
         _log = log;
         _lastFixOpticGate = false;
         _lastFastPrepassGate = false;
+        _lastDisableOpticSsrGate = false;
+        _opticSsrSuppressedOnCam = false;
         _suppressedBackupOptic = false;
 
-        DetectDerpOverlap(out bool yieldOpticScopeRendering, out bool yieldOpticDepthPrepass);
+        DetectDerpOverlap(out bool yieldOpticScopeRendering, out bool yieldOpticDepthPrepass, out bool yieldOpticSsr);
 
         int installedHooks = 0;
         if (yieldOpticScopeRendering)
@@ -142,16 +157,30 @@ internal static class OpticFixes
             installedHooks += InitOpticDepthPrepassHooks(harmony);
         }
 
+        if (yieldOpticSsr)
+        {
+            RuntimeGate.MarkUnavailable(Settings.DisableOpticSsr, "yielded to DERP");
+        }
+        else
+        {
+            _ftfxConfigResolved = false;
+            installedHooks += InitOpticSsrHooks(harmony);
+        }
+
         if (installedHooks > 0 && Settings.DetailedPatchLogging != null && Settings.DetailedPatchLogging.Value)
         {
             log.LogInfo($"[OpticFixes] Installed {installedHooks} optic rendering and depth prepass hooks.");
         }
     }
 
-    private static void DetectDerpOverlap(out bool yieldOpticScopeRendering, out bool yieldOpticDepthPrepass)
+    private static void DetectDerpOverlap(
+        out bool yieldOpticScopeRendering,
+        out bool yieldOpticDepthPrepass,
+        out bool yieldOpticSsr)
     {
         yieldOpticScopeRendering = false;
         yieldOpticDepthPrepass = false;
+        yieldOpticSsr = false;
 
         if (!Chainloader.PluginInfos.TryGetValue(DerpGuid, out PluginInfo? derpInfo))
             return;
@@ -194,6 +223,10 @@ internal static class OpticFixes
             {
                 yieldOpticDepthPrepass = true;
             }
+            else if (string.Equals(name, "ScreenSpaceReflectionsOpticPatch", StringComparison.Ordinal))
+            {
+                yieldOpticSsr = true;
+            }
         }
     }
 
@@ -234,12 +267,28 @@ internal static class OpticFixes
                 RestoreAllTrackedPropagatorsSafe();
             }
         }
+
+        bool nowDisableOpticSsr = RuntimeGate.GateDisableOpticSsr;
+        if (nowDisableOpticSsr != _lastDisableOpticSsrGate)
+        {
+            _lastDisableOpticSsrGate = nowDisableOpticSsr;
+            if (nowDisableOpticSsr)
+            {
+                ReleaseOpticSsrResourcesSafe();
+            }
+            else
+            {
+                _opticSsrSuppressedOnCam = false;
+                ResetOpticSsrHistorySafe();
+            }
+        }
     }
 
     public static void OnRaidEnd()
     {
         _suppressedBackupOptic = false;
         _suppressingOnDisable = null;
+        _opticSsrSuppressedOnCam = false;
         if (_depthMaterial != null)
         {
             SweepTrackedMaterialReferences(_depthMaterial, replacement: null);
@@ -277,6 +326,8 @@ internal static class OpticFixes
         TrackedPropagators.Clear();
         _lastFixOpticGate = false;
         _lastFastPrepassGate = false;
+        _lastDisableOpticSsrGate = false;
+        _opticSsrSuppressedOnCam = false;
         _resolvedShaderName = null;
         _loggedShaderName = null;
         _usingFallbackMaterial = false;
@@ -295,6 +346,11 @@ internal static class OpticFixes
         _lootLayer = -2;
         _suppressingOnDisable = null;
         _loggedRogueOpticBlock = false;
+        _ftfxConfigResolved = false;
+        _ftfxPluginRef = null;
+        _ftfxIsAbBypassedGetter = null;
+        _ftfxSsrEnabledEntry = null;
+        _ftfxOpticSsrEnabledEntry = null;
         _initialized = false;
         _log = null;
     }
@@ -390,6 +446,218 @@ internal static class OpticFixes
         {
             RuntimeGate.Fail(Settings.FastOpticDepthPrepass, ex, nameof(InitOpticDepthPrepassHooks));
             return 0;
+        }
+    }
+
+    private static void EnsureFtfxSsrConfigResolved()
+    {
+        if (_ftfxConfigResolved)
+            return;
+
+        if (!Chainloader.PluginInfos.TryGetValue(FtfxGuid, out PluginInfo? ftfxInfo))
+        {
+            _ftfxConfigResolved = true;
+            return;
+        }
+
+        // Wait until FTFX's Awake() has constructed its Config and bound its SSR entries if
+        // EngineFixes loaded earlier; latch permanently once found or after frame 1.
+        BaseUnityPlugin? inst = ftfxInfo?.Instance;
+        if (inst == null || inst.Config == null)
+            return;
+
+        try
+        {
+            ConfigFile cfg = inst.Config;
+            bool gotEnabled = cfg.TryGetEntry(new ConfigDefinition("4. Stochastic GGX SSR", "Enabled"), out _ftfxSsrEnabledEntry);
+            bool gotOptic = cfg.TryGetEntry(new ConfigDefinition("4. Stochastic GGX SSR", "Optic SSR enabled"), out _ftfxOpticSsrEnabledEntry);
+            if (!gotEnabled && !gotOptic && Time.frameCount <= 1)
+                return;
+
+            _ftfxPluginRef = new WeakReference<BaseUnityPlugin>(inst);
+            PropertyInfo? abProp = AccessTools.Property(inst.GetType(), "IsAbBypassed");
+            if (abProp != null && abProp.PropertyType == typeof(bool) && abProp.GetMethod != null)
+            {
+                MethodInfo getter = abProp.GetMethod;
+                _ftfxIsAbBypassedGetter = getter.IsStatic
+                    ? (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter)
+                    : () => _ftfxPluginRef != null && _ftfxPluginRef.TryGetTarget(out BaseUnityPlugin? p) && p != null && (bool)getter.Invoke(p, null);
+            }
+            _ftfxConfigResolved = true;
+        }
+        catch
+        {
+            _ftfxSsrEnabledEntry = null;
+            _ftfxOpticSsrEnabledEntry = null;
+            _ftfxIsAbBypassedGetter = null;
+            _ftfxConfigResolved = Time.frameCount > 1;
+        }
+    }
+
+    private static bool IsFtfxOpticSsrActive()
+    {
+        EnsureFtfxSsrConfigResolved();
+        if (_ftfxSsrEnabledEntry == null || !_ftfxSsrEnabledEntry.Value
+            || _ftfxOpticSsrEnabledEntry == null || !_ftfxOpticSsrEnabledEntry.Value)
+        {
+            return false;
+        }
+
+        if (_ftfxPluginRef != null)
+        {
+            if (!_ftfxPluginRef.TryGetTarget(out BaseUnityPlugin? inst) || inst == null || !inst.enabled)
+                return false;
+        }
+
+        if (_ftfxIsAbBypassedGetter != null)
+        {
+            try
+            {
+                if (_ftfxIsAbBypassedGetter())
+                    return false;
+            }
+            catch { }
+        }
+
+        return true;
+    }
+
+    private static readonly AccessTools.FieldRef<PostProcessBundle, PostProcessEffectRenderer>? BundleRendererRef =
+        BindBundleRendererRef();
+
+    private static AccessTools.FieldRef<PostProcessBundle, PostProcessEffectRenderer>? BindBundleRendererRef()
+    {
+        try { return AccessTools.FieldRefAccess<PostProcessBundle, PostProcessEffectRenderer>("m_Renderer"); }
+        catch { return null; }
+    }
+
+    private static PostProcessEffectRenderer? GetOpticSsrRendererSafe()
+    {
+        if (BundleRendererRef == null || !CameraManager.Exist)
+            return null;
+
+        Camera? opticCam = CameraManager.Instance?.OpticCameraManager?.Camera;
+        if (opticCam == null)
+            return null;
+
+        PostProcessLayer? layer = opticCam.GetComponent<PostProcessLayer>();
+        if (layer == null)
+            return null;
+
+        PostProcessBundle? bundle = layer.GetBundle<ScreenSpaceReflections>();
+        return bundle != null ? BundleRendererRef(bundle) : null;
+    }
+
+    private static void ReleaseOpticSsrResourcesSafe()
+    {
+        try
+        {
+            PostProcessEffectRenderer? renderer = GetOpticSsrRendererSafe();
+            if (renderer != null)
+            {
+                renderer.Release();
+                renderer.ResetHistory();
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[OpticFixes] ReleaseOpticSsrResources failed: {ex.Message}");
+        }
+    }
+
+    private static void ResetOpticSsrHistorySafe()
+    {
+        try
+        {
+            PostProcessEffectRenderer? renderer = GetOpticSsrRendererSafe();
+            renderer?.ResetHistory();
+        }
+        catch (Exception ex)
+        {
+            _log?.LogWarning($"[OpticFixes] ResetOpticSsrHistory failed: {ex.Message}");
+        }
+    }
+
+    private static int InitOpticSsrHooks(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo? mIsEnabled = AccessTools.Method(
+                typeof(ScreenSpaceReflections),
+                nameof(ScreenSpaceReflections.IsEnabledAndSupported),
+                new[] { typeof(PostProcessRenderContext) });
+            if (mIsEnabled == null)
+            {
+                RuntimeGate.MarkUnavailable(Settings.DisableOpticSsr, "disabled: ScreenSpaceReflections target missing");
+                return 0;
+            }
+
+            MethodInfo prefix = AccessTools.Method(typeof(OpticFixes), nameof(ScreenSpaceReflectionsIsEnabledPrefix))
+                ?? throw new MissingMethodException(typeof(OpticFixes).FullName, nameof(ScreenSpaceReflectionsIsEnabledPrefix));
+            harmony.Patch(mIsEnabled, prefix: new HarmonyMethod(prefix) { priority = Priority.Last });
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.DisableOpticSsr, ex, nameof(InitOpticSsrHooks));
+            return 0;
+        }
+    }
+
+    // =========================================================================
+    // D5: Disable vanilla ScreenSpaceReflections on BaseOpticCamera
+    // =========================================================================
+
+    private static bool ScreenSpaceReflectionsIsEnabledPrefix(
+        ScreenSpaceReflections __instance,
+        PostProcessRenderContext context,
+        ref bool __result,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !_active || !RuntimeGate.GateDisableOpticSsr)
+            return true;
+
+        try
+        {
+            if (__instance == null
+                || __instance.enabled == null
+                || !__instance.enabled.value
+                || context == null
+                || context.camera == null)
+            {
+                return true;
+            }
+
+            Camera? opticCam = CameraManager.Exist ? CameraManager.Instance?.OpticCameraManager?.Camera : null;
+            bool isOpticCam = opticCam != null && ReferenceEquals(context.camera, opticCam);
+            if (!isOpticCam)
+                return true;
+
+            bool ftfxOpticSsrActive = IsFtfxOpticSsrActive();
+            if (!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCam, ftfxOpticSsrActive))
+            {
+                if (_opticSsrSuppressedOnCam)
+                {
+                    _opticSsrSuppressedOnCam = false;
+                    ResetOpticSsrHistorySafe();
+                }
+                return true;
+            }
+
+            if (!_opticSsrSuppressedOnCam)
+            {
+                _opticSsrSuppressedOnCam = true;
+                ReleaseOpticSsrResourcesSafe();
+            }
+
+            __result = false;
+            OpticSsrSkips++;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.DisableOpticSsr, ex, nameof(ScreenSpaceReflectionsIsEnabledPrefix));
+            return true;
         }
     }
 
@@ -955,8 +1223,12 @@ internal static class OpticFixes
     /// </summary>
     private static Material? ResolvePrepassMaterial(Renderer? renderer, Renderer? opticLensRenderer, Material depthMat)
     {
-        if (renderer == null || renderer == opticLensRenderer)
+        if (renderer == null
+            || renderer == opticLensRenderer
+            || renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
+        {
             return null;
+        }
 
         Material? shared = renderer.sharedMaterial;
         if (shared == null)

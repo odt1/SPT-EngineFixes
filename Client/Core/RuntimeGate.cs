@@ -39,11 +39,13 @@ internal static class RuntimeGate
     public static volatile bool GateCacheCloudCommandBuffers;
     public static volatile bool GateOptimizeLightSystems;
     public static volatile bool GateFixAmbientAndSpawnLeaks;
+    public static volatile bool GateOptimizeDeferredDecals;
     public static volatile bool GateTrimIdleGpuPasses;
     public static volatile bool GatePrismExposureScale;
     public static volatile bool GateBloomInputScale;
     public static volatile bool GateFixOpticScopeRendering;
     public static volatile bool GateFastOpticDepthPrepass;
+    public static volatile bool GateDisableOpticSsr;
     public static volatile bool GateOptimizeVolumetricLights;
     public static volatile bool GateFixMipStreaming;
     public static volatile bool GateFastMongoIdParse;
@@ -190,6 +192,7 @@ internal static class RuntimeGate
             GateCacheCloudCommandBuffers = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.CacheCloudCommandBuffers);
             GateOptimizeLightSystems = IsRaidFeatureOn(Settings.EnableCullingAndShadows, Settings.OptimizeLightSystems);
             GateFixAmbientAndSpawnLeaks = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixAmbientAndSpawnLeaks);
+            GateOptimizeDeferredDecals = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.OptimizeDeferredDecals);
             GateTrimIdleGpuPasses = IsRaidFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.TrimIdleGpuPasses);
             GatePrismExposureScale = Settings.PrismExposureResolutionPercent != null
                 && IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.PrismExposureResolutionPercent, Settings.PrismExposureResolutionPercent.Value < 100);
@@ -197,6 +200,7 @@ internal static class RuntimeGate
                 && IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.UltimateBloomInputScalePercent, Settings.UltimateBloomInputScalePercent.Value < 100);
             GateFixOpticScopeRendering = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixOpticScopeRendering);
             GateFastOpticDepthPrepass = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FastOpticDepthPrepass);
+            GateDisableOpticSsr = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.DisableOpticSsr);
             GateOptimizeVolumetricLights = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.OptimizeVolumetricLights);
             GateFixMipStreaming = IsGlobalFeatureOn(Settings.EnableRenderingAndRaidFixes, Settings.FixMipStreaming);
 
@@ -345,11 +349,13 @@ internal static class RuntimeGate
             GateCacheCloudCommandBuffers = false;
             GateOptimizeLightSystems = false;
             GateFixAmbientAndSpawnLeaks = false;
+            GateOptimizeDeferredDecals = false;
             GateTrimIdleGpuPasses = false;
             GatePrismExposureScale = false;
             GateBloomInputScale = false;
             GateFixOpticScopeRendering = false;
             GateFastOpticDepthPrepass = false;
+            GateDisableOpticSsr = false;
             GateOptimizeVolumetricLights = false;
             GateFixMipStreaming = false;
             GateFastMongoIdParse = false;

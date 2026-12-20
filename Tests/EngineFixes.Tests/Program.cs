@@ -167,6 +167,7 @@ internal static class Program
         Run("ViewmodelBlendMath history seeding & teleport reset", ViewmodelBlendMathTests.TestViewmodelBlendHistoryNeedsTwoTicksAndResets);
         Run("ViewmodelBlendMath history restart on step/identity change", ViewmodelBlendMathTests.TestViewmodelBlendRestartsHistoryOnStepOrIdentityChange);
         Run("AssetPoolPolicy AddToken, UnloadPools zombies, retention & safe dispose", TestAssetPoolPolicy);
+        Run("DynamicDecalMath frustum/distance/zoom culling, slot wrap & decal/wet/optic-SSR contracts", TestDynamicDecalAndPassFixes);
         Run("VolumetricLightMath point/spot frustum & cone bounds", TestVolumetricLightMath);
         Run("MipStreamingMath budget, UMA, hysteresis, deadband, bias & decal bounds", TestMipStreamingMath);
         Run("MipStreamingFix IL manipulators preserve async MoveNext catch-leave & lazy hooks", TestMipStreamingIlManipulators);
@@ -3067,8 +3068,41 @@ internal static class Program
         CheckM(asmCSharp, "UltimateBloom", "ForceShadersReload", 0);
         CheckM(asmCSharp, "UltimateBloom", "CachedDownsample", 4);
         CheckM(asmCSharp, "UltimateBloom", "CachedUpsample", 5);
+        CheckM(asmCSharp, "WetRenderer", "ManualOnRenderObject", 1);
+        CheckM(asmCSharp, "WetRenderer", "Update", 0);
+        CheckF(asmCSharp, "WetRenderer", "_cbManager");
+        CheckF(asmCSharp, "WetRenderer", "Intensity");
+        CheckM(asmCSharp, "WetRenderer", "get_WetOffMaskUsed", 0);
+        CheckM(asmCSharp, "CC_Sharpen", "OnRenderImage", 2);
+        CheckF(asmCSharp, "CC_Sharpen", "strength");
+        CheckF(asmCSharp, "CC_Sharpen", "DoDesaturate");
+        CheckM(asmCSharp, "CC_Vintage", "OnRenderImage", 2);
+        CheckF(asmCSharp, "CC_Vintage", "filter");
+        CheckF(asmCSharp, "CC_Vintage", "m_CurrentFilter");
+        CheckF(asmCSharp, "CC_LookupFilter", "lookupTexture");
 
-        // OpticFixes (D1-D4)
+        // DynamicDecalOpt
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "OnPreCullCameraRender", 1);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "OnPreCameraRender", 1);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "Update", 0);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "CreateDynamicDecals", 0);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "DestroyDynamicDecals", 0);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "GetDynamicDecal", 6);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "ClearCamData", 0);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "Clear", 0);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "OnDestroy", 0);
+        CheckF(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "_dynamicDecals");
+        CheckF(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "_maxDynamicDecals");
+        CheckF(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "_currentDynamicDecalIndex");
+        CheckF(asmCSharp, "DeferredDecals.DeferredDecalRenderer", "_cameras");
+        CheckM(asmCSharp, "DynamicDeferredDecalRenderer", "Init", 6);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer+ManagedMesh", "PasteProjectorIntoMiddle", 7);
+        CheckM(asmCSharp, "DeferredDecals.DeferredDecalRenderer+ManagedMesh", "Dispose", 0);
+
+        // OpticFixes (D1-D5)
+        CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.ScreenSpaceReflections", "IsEnabledAndSupported", 1);
+        CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessLayer", "GetBundle", 0);
+        CheckF(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessBundle", "m_Renderer");
         CheckM(asmCSharp, "EFT.Animations.ProceduralWeaponAnimation", "method_1", 0);
         CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "OpticCameraManagerOnCollimatorDisabled", 1);
         CheckM(unityPost, "SSAA", "DisableCollimatorRenderer", 1);
@@ -4066,8 +4100,10 @@ internal static class Program
             "Settings.MipStreamingMaxIoRequests",
             "Settings.MainCameraMipBiasOffset",
             "Settings.OpticCameraMipBiasOffset",
+            "Settings.OptimizeDeferredDecals",
             "Settings.FixOpticScopeRendering",
             "Settings.FastOpticDepthPrepass",
+            "Settings.DisableOpticSsr",
             "Settings.OptimizeMuzzleUpdates",
             "Settings.SkipThirdPersonFovCoroutines",
         };
@@ -4090,8 +4126,19 @@ internal static class Program
             && opticSrc.Contains("DetectDerpOverlap", StringComparison.Ordinal)
             && opticSrc.Contains("SightModVisualControllersInitPostfix", StringComparison.Ordinal)
             && opticSrc.Contains("OpticSightOnEnablePrefix", StringComparison.Ordinal)
-            && opticSrc.Contains("OpticSightOnDisablePrefix", StringComparison.Ordinal),
-            "OpticFixes must enforce BoneRelatesToOptics sibling guard, SetLensCollimator(null), Custom/DepthWriter, DERP overlap yield, and D4 loose-loot OpticSight guards");
+            && opticSrc.Contains("OpticSightOnDisablePrefix", StringComparison.Ordinal)
+            && opticSrc.Contains("ScreenSpaceReflectionsIsEnabledPrefix", StringComparison.Ordinal)
+            && opticSrc.Contains("EnsureFtfxSsrConfigResolved", StringComparison.Ordinal),
+            "OpticFixes must enforce BoneRelatesToOptics sibling guard, SetLensCollimator(null), Custom/DepthWriter, DERP overlap yield, D4 loose-loot OpticSight guards, and D5 Optic SSR suppression");
+        // Verify D5 Optic SSR truth table directly:
+        Assert(OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: false),
+            "D5 must disable vanilla SSR on BaseOpticCamera when FTFX optic SSR is inactive");
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: true),
+            "D5 must yield on BaseOpticCamera when FTFX Stochastic GGX Optic SSR is explicitly enabled");
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: false),
+            "D5 must never disable SSR on MainCamera");
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: true),
+            "D5 must never disable SSR on MainCamera with FTFX active");
         // Verify D4 rogue optic classification truth table directly:
         Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: true, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isAiBotOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
             "D4 must block loose-loot OpticSight on Loot layer");
@@ -4140,6 +4187,138 @@ internal static class Program
         Assert(poolSrc.Contains("DestroyImmediate(joint)", StringComparison.Ordinal)
             && poolSrc.Contains("DestroyImmediate(rb)", StringComparison.Ordinal),
             "AssetPoolFixes.WeaponPrefabReturnToPoolPrefix must DestroyImmediate(joint) and DestroyImmediate(rb)");
+    }
+
+    private static void TestDynamicDecalAndPassFixes()
+    {
+        // 1. Cube bounding radius (conservative circumscribed sphere across arbitrary scales + NaN guard)
+        float unitRadius = DynamicDecalMath.ComputeCubeBoundingRadius(1f, 1f, 1f);
+        Assert(Math.Abs(unitRadius - 0.8660254f) < 1e-4f, $"Unit cube radius expected ~0.8660, got {unitRadius}");
+        Assert(Math.Abs(DynamicDecalMath.ComputeCubeBoundingRadius(-0.3f, 0.5f, -0.3f) - DynamicDecalMath.ComputeCubeBoundingRadius(0.3f, 0.5f, 0.3f)) < 1e-6f,
+            "Negative scales must produce identical circumscribed radius");
+        Assert(DynamicDecalMath.ComputeCubeBoundingRadius(float.NaN, 0f, float.PositiveInfinity) == 0f,
+            "NaN/Infinity scales must safely clamp to 0");
+
+        // 2. Effective cull distance (main camera exact, optic camera zoom-scaled up to 3x)
+        Assert(DynamicDecalMath.ComputeEffectiveCullDistance(60f, isOpticCamera: false, cameraFovDeg: 75f) == 60f,
+            "Main camera must use vanilla _cullDistance verbatim");
+        Assert(DynamicDecalMath.ComputeEffectiveCullDistance(0f, isOpticCamera: false, cameraFovDeg: 75f) == 1f,
+            "Sub-1m cull distances must clamp to 1m");
+        Assert(DynamicDecalMath.ComputeEffectiveCullDistance(float.NaN, isOpticCamera: false, cameraFovDeg: 75f) == 60f,
+            "NaN cull distance must fall back to 60m");
+        Assert(Math.Abs(DynamicDecalMath.ComputeEffectiveCullDistance(60f, isOpticCamera: true, cameraFovDeg: 30f) - 120f) < 1e-4f,
+            "2x optic FOV (30 deg) must scale cull distance by 2x");
+        Assert(Math.Abs(DynamicDecalMath.ComputeEffectiveCullDistance(60f, isOpticCamera: true, cameraFovDeg: 6f) - 180f) < 1e-4f,
+            "High-power optic FOV (6 deg) must cap zoom scale at 3x");
+        Assert(Math.Abs(DynamicDecalMath.ComputeEffectiveCullDistance(60f, isOpticCamera: true, cameraFovDeg: 65f) - 60f) < 1e-4f,
+            "Wide 1x optic FOV must not shrink cull distance below base");
+
+        // 3. Squared-distance + 6-plane frustum sphere test (camera at origin looking down +Z, box [-10..10] x [-10..10] x [0.1..100])
+        float[] boxPlanes =
+        {
+            1f, 0f, 0f, 10f,    // x >= -10
+            -1f, 0f, 0f, 10f,   // x <= 10
+            0f, 1f, 0f, 10f,    // y >= -10
+            0f, -1f, 0f, 10f,   // y <= 10
+            0f, 0f, 1f, -0.1f,  // z >= 0.1 (near)
+            0f, 0f, -1f, 100f,  // z <= 100 (far)
+        };
+        Assert(DynamicDecalMath.IsSphereVisible(0f, 0f, 20f, 0.5f, 0f, 0f, 0f, 60f, boxPlanes),
+            "In-frustum decal at 20m must be visible");
+        Assert(!DynamicDecalMath.IsSphereVisible(0f, 0f, 70f, 0.5f, 0f, 0f, 0f, 60f, boxPlanes),
+            "In-frustum decal at 70m (> 60m + 0.5m) must be distance-culled");
+        Assert(DynamicDecalMath.IsSphereVisible(0f, 0f, 60.4f, 0.5f, 0f, 0f, 0f, 60f, boxPlanes),
+            "Boundary sphere overlapping 60m cull radius must stay visible");
+        Assert(!DynamicDecalMath.IsSphereVisible(0f, 0f, -5f, 0.5f, 0f, 0f, 0f, 60f, boxPlanes),
+            "Decal behind camera must be frustum-culled");
+        Assert(!DynamicDecalMath.IsSphereVisible(12f, 0f, 20f, 0.5f, 0f, 0f, 0f, 60f, boxPlanes),
+            "Decal outside right frustum plane must be culled");
+        Assert(DynamicDecalMath.IsSphereVisible(10.3f, 0f, 20f, 0.5f, 0f, 0f, 0f, 60f, boxPlanes),
+            "Sphere straddling frustum plane within its radius must stay visible");
+
+        // 4. Stationary camera scan skip (FOV-scaled rotation, camera roll, aspect, bufferValid) + visibility set equality + ring-buffer slot index wrap
+        Assert(DynamicDecalMath.ComputeStationaryMinDot(5f) > DynamicDecalMath.ComputeStationaryMinDot(65f),
+            "5 deg magnified optic FOV must enforce tighter stationary angle threshold than 65 deg main FOV");
+        Assert(DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, true, 1f, 2f, 3f, 1.01f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65f, 65f, 1.7778f, 1.7778f),
+            "Stationary camera within 5cm / FOV-scaled rotation with matching decalsGen must skip scan");
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, false, 1f, 2f, 3f, 1f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65f, 65f, 1.7778f, 1.7778f),
+            "Unpopulated/invalid buffer must force scan");
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(true, 5, 5, true, 1f, 2f, 3f, 1f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65f, 65f, 1.7778f, 1.7778f),
+            "Dirty buffer must force scan");
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(false, 6, 5, true, 1f, 2f, 3f, 1f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65f, 65f, 1.7778f, 1.7778f),
+            "Changed decalsGen must force scan");
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, true, 1.1f, 2f, 3f, 1f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65f, 65f, 1.7778f, 1.7778f),
+            "10cm camera move must force scan");
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, true, 1f, 2f, 3f, 1f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65.1f, 65f, 1.7778f, 1.7778f),
+            "0.1 deg FOV change must force scan");
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, true, 1f, 2f, 3f, 1f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65f, 65f, 1.3333f, 1.7778f),
+            "Aspect ratio change must force scan");
+        float rollRad = 1.0f * (MathF.PI / 180f);
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, true, 1f, 2f, 3f, 1f, 2f, 3f, 0f, 0f, 1f, 0f, 0f, 1f, MathF.Sin(rollRad), MathF.Cos(rollRad), 0f, 0f, 1f, 0f, 65f, 65f, 1.7778f, 1.7778f),
+            "Camera roll (up-vector change) must force scan even when forward vector is unchanged");
+        float opticYawRad = 0.2f * (MathF.PI / 180f);
+        Assert(!DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, true, 1f, 2f, 3f, 1f, 2f, 3f, MathF.Sin(opticYawRad), 0f, MathF.Cos(opticYawRad), 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 5f, 5f, 1f, 1f),
+            "0.2 deg yaw at 5 deg optic FOV (4% of viewport) must force scan");
+        Assert(DynamicDecalMath.ShouldSkipCameraScan(false, 5, 5, true, 1f, 2f, 3f, 1f, 2f, 3f, MathF.Sin(opticYawRad), 0f, MathF.Cos(opticYawRad), 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f, 0f, 65f, 65f, 1.7778f, 1.7778f),
+            "0.2 deg yaw at 65 deg main FOV (< 0.57 deg cap) may skip scan");
+        Assert(DynamicDecalMath.VisibleSetsEqual(new[] { 1, 7, 42 }, 3, new[] { 1, 7, 42, 99 }, 3),
+            "Matching prefix of visible indices must be equal");
+        Assert(!DynamicDecalMath.VisibleSetsEqual(new[] { 1, 8, 42 }, 3, new[] { 1, 7, 42 }, 3),
+            "Different visible index must not be equal");
+        Assert(DynamicDecalMath.ResolveLastWrittenSlotIndex(0, 2048) == 2047,
+            "Ring-buffer index 0 after wrap must resolve to slot 2047");
+        Assert(DynamicDecalMath.ResolveLastWrittenSlotIndex(1, 2048) == 0,
+            "Ring-buffer index 1 must resolve to slot 0");
+        Assert(DynamicDecalMath.ResolveLastWrittenSlotIndex(0, 0) == -1,
+            "Empty decal list must return -1");
+
+        // 5. Source invariants for DynamicDecalOpt, RenderPassOpt, OpticFixes D3/D5, Plugin teardown & RuntimeGate reset
+        string repoRoot = FindRepoRoot();
+        string systemsDir = Path.Combine(repoRoot, "Client", "Systems");
+        string decalSrc = File.ReadAllText(Path.Combine(systemsDir, "DynamicDecalOpt.cs"));
+        string decalCode = Regex.Replace(decalSrc, @"//[^\r\n]*", string.Empty);
+        Assert(decalSrc.Contains("priority = Priority.Last", StringComparison.Ordinal)
+            && decalSrc.Contains("bool __runOriginal", StringComparison.Ordinal)
+            && decalSrc.Contains("GetDynamicDecalPostfix", StringComparison.Ordinal)
+            && !decalSrc.Contains("GetDynamicDecalPrefix", StringComparison.Ordinal)
+            && decalSrc.Contains("MaterialPropertyBlock", StringComparison.Ordinal)
+            && decalSrc.Contains("PasteProjectorPrefix", StringComparison.Ordinal)
+            && decalSrc.Contains("DestroyDynamicDecalsPrefix", StringComparison.Ordinal)
+            && decalSrc.Contains("FallbackVanillaClones", StringComparison.Ordinal)
+            && decalSrc.Contains("ReclaimFallbackVanillaClones", StringComparison.Ordinal),
+            "DynamicDecalOpt must keep GetDynamicDecal postfix-only (FumsCustoms transpiler safe), honor __runOriginal at Priority.Last (DERP safe), use MaterialPropertyBlock with fallback clone reclamation, isolate per-renderer UV cleanup, and coalesce PasteProjectorIntoMiddle");
+        Assert(!Regex.IsMatch(decalCode, @"CullingGroupSphereIndex\s*=\s*(i|slotIdx)\b"),
+            "DynamicDecalOpt must NEVER write slot indices > 0 into CullingGroupSphereIndex (vanilla SetMaxDynamicDecals never resizes _dynamicDecalsBoundingSpheres)");
+
+        string pluginSrc = File.ReadAllText(Path.Combine(repoRoot, "Client", "Plugin.cs"));
+        Match onDestroyMatch = Regex.Match(pluginSrc, @"private void OnDestroy\([\s\S]*?\n    \}");
+        Assert(onDestroyMatch.Success && onDestroyMatch.Value.Contains("DynamicDecalOpt.Shutdown", StringComparison.Ordinal),
+            "Plugin.OnDestroy must shut down DynamicDecalOpt");
+
+        string gateSrc = File.ReadAllText(Path.Combine(repoRoot, "Client", "Core", "RuntimeGate.cs"));
+        Match resetAllMatch = Regex.Match(gateSrc, @"public static void ResetAll\([\s\S]*?\n    \}");
+        Assert(resetAllMatch.Success
+            && resetAllMatch.Value.Contains("GateOptimizeDeferredDecals = false;", StringComparison.Ordinal)
+            && resetAllMatch.Value.Contains("GateDisableOpticSsr = false;", StringComparison.Ordinal),
+            "RuntimeGate.ResetAll must clear GateOptimizeDeferredDecals and GateDisableOpticSsr");
+
+        string opticSrc = File.ReadAllText(Path.Combine(systemsDir, "OpticFixes.cs"));
+        Match prepassMatMatch = Regex.Match(opticSrc, @"private static Material\? ResolvePrepassMaterial\([\s\S]*?\n    \}");
+        Assert(opticSrc.Contains("ScreenSpaceReflectionsOpticPatch", StringComparison.Ordinal)
+            && opticSrc.Contains("ReleaseOpticSsrResourcesSafe", StringComparison.Ordinal)
+            && opticSrc.Contains("ResetOpticSsrHistorySafe", StringComparison.Ordinal)
+            && opticSrc.Contains("IsFtfxOpticSsrActive", StringComparison.Ordinal)
+            && prepassMatMatch.Success
+            && prepassMatMatch.Value.Contains("ShadowCastingMode.ShadowsOnly", StringComparison.Ordinal)
+            && !prepassMatMatch.Value.Contains("forceRenderingOff", StringComparison.Ordinal),
+            "OpticFixes must yield DisableOpticSsr to DERP ScreenSpaceReflectionsOpticPatch, release/reset optic SSR RTs on transitions, check FTFX enabled/AB state, and skip ShadowsOnly renderers without stripping forceRenderingOff");
+
+        string rpSrc = File.ReadAllText(Path.Combine(systemsDir, "RenderPassOpt.cs"));
+        Assert(rpSrc.Contains("ShouldSkipDryWetRenderer", StringComparison.Ordinal)
+            && rpSrc.Contains("!wetOffMaskUsed", StringComparison.Ordinal)
+            && rpSrc.Contains("SharpenOnRenderImagePrefix", StringComparison.Ordinal)
+            && rpSrc.Contains("VintageOnRenderImagePrefix", StringComparison.Ordinal),
+            "RenderPassOpt must guard WetRenderer dry-skip with !WetOffMaskUsed (winter snow RT safety) and include Priority.Last FTFX-safe CC_Sharpen/CC_Vintage skips");
     }
 
     private static void TestMipStreamingIlManipulators()

@@ -202,6 +202,7 @@ public sealed class Plugin : BaseUnityPlugin
             RaidFixes.Init(_harmony, Logger);
             if (!isHeadless)
             {
+                DynamicDecalOpt.Init(_harmony, Logger);
                 RenderPassOpt.Init(_harmony, Logger);
                 PostFxScaleOpt.Init(_harmony, Logger);
                 OpticFixes.Init(_harmony, Logger);
@@ -299,6 +300,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(OpticFixes.Shutdown);
             SafeCleanup(PostFxScaleOpt.Shutdown);
             SafeCleanup(RenderPassOpt.Shutdown);
+            SafeCleanup(DynamicDecalOpt.Shutdown);
         }
         SafeCleanup(RaidFixes.Shutdown);
         if (!RuntimeGate.IsHeadless)
@@ -453,11 +455,13 @@ public sealed class Plugin : BaseUnityPlugin
         RuntimeGate.MarkUnavailable(Settings.DistantShadowHalfSamples, reason);
         RuntimeGate.MarkUnavailable(Settings.DistantShadowFullSamples, reason);
         RuntimeGate.MarkUnavailable(Settings.PauseHiddenMenuVideos, reason);
+        RuntimeGate.MarkUnavailable(Settings.OptimizeDeferredDecals, reason);
         RuntimeGate.MarkUnavailable(Settings.TrimIdleGpuPasses, reason);
         RuntimeGate.MarkUnavailable(Settings.PrismExposureResolutionPercent, reason);
         RuntimeGate.MarkUnavailable(Settings.UltimateBloomInputScalePercent, reason);
         RuntimeGate.MarkUnavailable(Settings.FixOpticScopeRendering, reason);
         RuntimeGate.MarkUnavailable(Settings.FastOpticDepthPrepass, reason);
+        RuntimeGate.MarkUnavailable(Settings.DisableOpticSsr, reason);
         RuntimeGate.MarkUnavailable(Settings.OptimizeVolumetricLights, reason);
         RuntimeGate.MarkUnavailable(Settings.FixMipStreaming, reason);
         RuntimeGate.MarkUnavailable(Settings.MipStreamingUseDxgiBudget, reason);
@@ -684,6 +688,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeStaticStep("AreaLightBatchOpt.OnRaidEnd", AreaLightBatchOpt.OnRaidEnd);
             SafeStaticStep("StreetsGlassCullingOpt.OnRaidEnd", StreetsGlassCullingOpt.OnRaidEnd);
             SafeStaticStep("DistantShadowQualityOpt.OnRaidEnd", DistantShadowQualityOpt.OnRaidEnd);
+            SafeStaticStep("DynamicDecalOpt.OnRaidEnd", DynamicDecalOpt.OnRaidEnd);
             SafeStaticStep("RenderPassOpt.OnRaidEnd", RenderPassOpt.OnRaidEnd);
             SafeStaticStep("ViewmodelInterpolation.OnRaidEnd", ViewmodelInterpolation.OnRaidEnd);
             SafeStaticStep("OpticFixes.OnRaidEnd", OpticFixes.OnRaidEnd);
@@ -712,6 +717,7 @@ public sealed class Plugin : BaseUnityPlugin
         SafeStaticStep("RaidFixes.OnRaidEnd", RaidFixes.OnRaidEnd);
         if (!RuntimeGate.IsHeadless)
         {
+            SafeStaticStep("DynamicDecalOpt.OnRaidEnd", DynamicDecalOpt.OnRaidEnd);
             SafeStaticStep("RenderPassOpt.OnRaidEnd", RenderPassOpt.OnRaidEnd);
             SafeStaticStep("OpticFixes.OnRaidEnd", OpticFixes.OnRaidEnd);
             SafeStaticStep("VolumetricLightOpt.OnRaidEnd", VolumetricLightOpt.OnRaidEnd);
@@ -782,6 +788,7 @@ public sealed class Plugin : BaseUnityPlugin
         SafeStaticStep("RaidFixes.Apply", RaidFixes.Apply);
         if (!RuntimeGate.IsHeadless)
         {
+            SafeStaticStep("DynamicDecalOpt.Apply", DynamicDecalOpt.Apply);
             SafeStaticStep("RenderPassOpt.Apply", RenderPassOpt.Apply);
             SafeStaticStep("OpticFixes.Apply", OpticFixes.Apply);
             SafeStaticStep("VolumetricLightOpt.Apply", VolumetricLightOpt.Apply);
@@ -1024,6 +1031,7 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(OpticFixes.Shutdown);
                 SafeCleanup(PostFxScaleOpt.Shutdown);
                 SafeCleanup(RenderPassOpt.Shutdown);
+                SafeCleanup(DynamicDecalOpt.Shutdown);
             }
             SafeCleanup(RaidFixes.Shutdown);
             if (!RuntimeGate.IsHeadless)

@@ -103,11 +103,13 @@ internal static class Settings
     public static ConfigEntry<bool> EnableRenderingAndRaidFixes = null!;
     public static ConfigEntry<bool> PauseHiddenMenuVideos = null!;
     public static ConfigEntry<bool> FixAmbientAndSpawnLeaks = null!;
+    public static ConfigEntry<bool> OptimizeDeferredDecals = null!;
     public static ConfigEntry<bool> TrimIdleGpuPasses = null!;
     public static ConfigEntry<int> PrismExposureResolutionPercent = null!;
     public static ConfigEntry<int> UltimateBloomInputScalePercent = null!;
     public static ConfigEntry<bool> FixOpticScopeRendering = null!;
     public static ConfigEntry<bool> FastOpticDepthPrepass = null!;
+    public static ConfigEntry<bool> DisableOpticSsr = null!;
     public static ConfigEntry<bool> OptimizeVolumetricLights = null!;
     public static ConfigEntry<bool> FixMipStreaming = null!;
     public static ConfigEntry<bool> MipStreamingUseDxgiBudget = null!;
@@ -491,13 +493,21 @@ internal static class Settings
             + "Safety: Lossless bug fixes. Default: ON. Recommended: Keep ON.",
             80);
 
+        OptimizeDeferredDecals = BindAdvanced(config, SectionRendering,
+            "Cull off-screen dynamic decals and fix decal leaks", true,
+            "The game's dynamic bullet-hole and blood decal renderer creates a CullingGroup but never initializes decal indices, distances, or visibility checks, so every dynamic decal ever spawned across the entire map (500 vanilla, up to 2,048 with gore/effects mods) is drawn every frame on both your main camera and magnified scope camera. Each tiled dynamic decal impact also clones a new Material without ever destroying the old one, and empty decal passes still run full-screen normal-buffer copies.\n"
+            + "What it changes: Adds true squared-distance and 6-plane frustum culling per camera (with zoom-scaled range inside magnified scopes), skips empty normal-buffer copies when zero decals are visible, eliminates tiled decal Material leaks via MaterialPropertyBlock, and coalesces multi-hit static decal mesh uploads to once per frame.\n"
+            + "Impact: Huge CPU + GPU + RAM gain in combat-heavy raids and while scoped (cuts thousands of wasted draw calls with identical visible decals).\n"
+            + "Safety: High (matches intended decal draw range; live-switchable, compatible with HollywoodFX, FumsCustoms, and FIKA). Default: ON. Recommended: Keep ON.",
+            74);
+
         TrimIdleGpuPasses = BindAdvanced(config, SectionRendering,
             "Skip inactive screen effects and finished shadow blends", true,
-            "Full-screen post-processing effects (bleeding overlay, death fade, grayscale, infection overlay, heat distortion, zero-aperture depth of field, dry rain overlays, and idle post-process blits) still run full-screen GPU copies and command buffers every frame even when their intensity is zero. Completed distant shadow transitions also kept sampling two shadow maps forever.\n"
-            + "What it changes: Skips inactive fullscreen passes inside the active upscaler chain (retaining native CoC alpha for zero-aperture depth of field), detaches zero-particle distortion and empty command buffers while idle, lazily allocates Prism effects buffers only when needed, caches static decal command buffers with frustum culling, and switches distant shadows to a single lookup once a transition finishes.\n"
+            "Full-screen post-processing effects (bleeding overlay, death fade, grayscale, infection overlay, heat distortion, zero-aperture depth of field, dry rain/surface-wetting overlays, neutral sharpen/vintage filters, and idle post-process blits) still run full-screen GPU copies and command buffers every frame even when their intensity is zero. Completed distant shadow transitions also kept sampling two shadow maps forever.\n"
+            + "What it changes: Skips inactive fullscreen passes inside the active upscaler chain (retaining native CoC alpha for zero-aperture depth of field and respecting third-party sharpen/vintage replacements), detaches dry-weather surface wetting, zero-particle distortion, and empty command buffers while idle, lazily allocates Prism effects buffers only when needed, caches static decal command buffers with frustum culling, and switches distant shadows to a single lookup once a transition finishes.\n"
             + "Impact: CPU + GPU + VRAM (free frame-time and VRAM reduction with zero visual difference).\n"
             + "Safety: Lossless (effects turn on immediately the instant you bleed, rain starts, overheat, etc.). Default: ON. Recommended: Keep ON.",
-            70);
+            72);
 
         PrismExposureResolutionPercent = BindAdvanced(config, SectionRendering,
             "Prism auto exposure resolution (percent)", 66,
@@ -505,7 +515,7 @@ internal static class Settings
             + "What to know: Scene sharpness and tone-mapping resolution are completely unchanged; 100 retains exact native behavior.\n"
             + "Impact: GPU (reduces auto-exposure downsample pixel work by ~56% at 66%).\n"
             + "Safety: High (live-switchable). Default: 66. Recommended: Keep at 66.",
-            69, new AcceptableValueRange<int>(1, 100));
+            71, new AcceptableValueRange<int>(1, 100));
         HideRangePercent(PrismExposureResolutionPercent);
 
         UltimateBloomInputScalePercent = BindAdvanced(config, SectionRendering,
@@ -514,7 +524,7 @@ internal static class Settings
             + "What to know: Lower values soften glow and flares slightly while cutting bloom GPU work by ~75% at 50%; 100 retains the exact original bloom input without a reduced copy.\n"
             + "Impact: GPU (noticeable post-processing savings at 1440p/4K).\n"
             + "Safety: High (live-switchable). Default: 50. Recommended: Keep at 50 (or 100 for exact vanilla bloom).",
-            68, new AcceptableValueRange<int>(25, 100));
+            70, new AcceptableValueRange<int>(25, 100));
         HideRangePercent(UltimateBloomInputScalePercent);
 
         FixOpticScopeRendering = BindAdvanced(config, SectionRendering,
@@ -522,7 +532,7 @@ internal static class Settings
             "Fixes three vanilla magnified-scope bugs: when aiming through a non-magnified backup sight on a hybrid or canted setup, the hidden magnified picture-in-picture camera stayed enabled and kept rendering the whole map a second time off-screen; disabling a collimator sight accidentally cleared the scope lens instead of the collimator, causing intermittent black lenses; and broken scope prefabs shipped with OpticSight enabled (such as the March Tactical 1-8x24) hijacked the off-screen scope camera permanently when spawned as loose loot or on bots while spamming ScopeZoomHandler NullReferenceExceptions every frame.\n"
             + "Impact: Huge CPU + GPU gain when aiming through backup sights or when affected scopes spawn as loot, plus eliminates vanilla black-lens glitches and per-frame scope exception storms.\n"
             + "Safety: Lossless bug fixes (preserves thermal/rangefinder/camera sights like T-12W, MP-155 Ultima, and PAG-17, as well as FIKA Spectator). Default: ON. Recommended: Keep ON.",
-            67);
+            69);
 
         FastOpticDepthPrepass = BindAdvanced(config, SectionRendering,
             "Use minimal 1-pass depth prepass for magnified scopes", true,
@@ -530,14 +540,22 @@ internal static class Settings
             + "What it changes: Draws that depth mask with a minimal depth-only shader instead of full lighting shaders.\n"
             + "Impact: CPU + GPU (cuts ~100+ redundant shaded weapon draws every scoped frame with zero visual difference).\n"
             + "Safety: Lossless (live-switchable, compatible with third-party optic mods). Default: ON. Recommended: Keep ON.",
-            66);
+            68);
+
+        DisableOpticSsr = BindAdvanced(config, SectionRendering,
+            "Disable screen-space reflections inside magnified scopes", true,
+            "When Screen Space Reflections (SSR) are enabled in Graphics settings, the game runs a second full vanilla SSR pass (5 draws + 7 compute mip dispatches + 2 HDR render textures) inside the small magnified scope camera every frame, even when FTFX has Optic SSR turned off.\n"
+            + "What it changes: Disables vanilla SSR strictly on the magnified scope camera while leaving your main camera reflections untouched, and automatically yields if FTFX Stochastic GGX SSR explicitly enables Optic SSR.\n"
+            + "Impact: GPU + VRAM while scoped (eliminates 7 compute dispatches and extra SSR buffers inside scopes).\n"
+            + "Safety: High (live-switchable, zero main-camera flicker; subtle visual reduction on glossy puddles viewed through a scope). Default: ON. Recommended: Keep ON.",
+            67);
 
         OptimizeVolumetricLights = BindAdvanced(config, SectionRendering,
             "Skip unused light beams and fix scope lighting textures", true,
             "Fixes three volumetric light (foggy light shaft) bugs: thermal scopes turn volumetric beams off, yet the renderer still ran the full GPU pass and threw the image away; empty views with no light beams still ran blur passes; and scope cameras allocated unused textures and repeatedly destroyed/recreated shared ones.\n"
             + "Impact: GPU + CPU + VRAM (especially noticeable on thermal scopes and indoor/night maps).\n"
             + "Safety: Lossless (all visible volumetric light shafts look identical). Default: ON. Recommended: Keep ON.",
-            65);
+            66);
 
         FixMipStreaming = BindStandard(config, SectionRendering,
             "Fix and modernize Texture MipStreaming", true,

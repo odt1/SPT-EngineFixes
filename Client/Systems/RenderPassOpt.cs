@@ -185,6 +185,7 @@ internal static class RenderPassOpt
     internal static long DistantShadowOpticSkips;
     internal static long DistantShadowKeywordSkips;
     internal static long BloomHelperSkips;
+    internal static long WetRenderPassesSkipped;
 
     private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
     private static readonly AccessTools.FieldRef<CommandBuffer, IntPtr>? CmdBufPtrRef = BindCmdBufPtr();
@@ -249,6 +250,8 @@ internal static class RenderPassOpt
 
     private static ConditionalWeakTable<CameraNightVision, NightVisionCbState> _nvStates = new();
     private static readonly List<WeakReference<CameraNightVision>> TrackedNightVisions = new(4);
+
+    private static readonly List<WeakReference<WetRenderer>> TrackedWetRenderers = new(2);
 
     private static ConditionalWeakTable<UltimateBloom, BloomCacheState> _bloomStates = new();
 
@@ -454,6 +457,25 @@ internal static class RenderPassOpt
                 _log?.LogWarning($"[RenderPassOpt] Error syncing DistortCameraFX on Apply: {ex.Message}");
             }
         }
+
+        for (int i = TrackedWetRenderers.Count - 1; i >= 0; i--)
+        {
+            if (!TrackedWetRenderers[i].TryGetTarget(out WetRenderer? wet) || !IsUnityAlive(wet))
+            {
+                TrackedWetRenderers.RemoveAt(i);
+                continue;
+            }
+
+            try
+            {
+                if (ShouldSkipDryWetRenderer(wet!.Intensity, WetRenderer.WetOffMaskUsed))
+                    DetachWetBuffers(wet);
+            }
+            catch (Exception ex)
+            {
+                _log?.LogWarning($"[RenderPassOpt] Error syncing WetRenderer on Apply: {ex.Message}");
+            }
+        }
     }
 
     public static void OnRaidEnd()
@@ -463,6 +485,7 @@ internal static class RenderPassOpt
 
         RestoreAllManagedState();
         ActiveSsaaChains.Clear();
+        TrackedWetRenderers.Clear();
         _distortMeta = new ConditionalWeakTable<DistortRenderer, DistortRendererMeta>();
         _bloomStates = new ConditionalWeakTable<UltimateBloom, BloomCacheState>();
     }
@@ -497,6 +520,7 @@ internal static class RenderPassOpt
         TrackedSsaaImpls.Clear();
         TrackedThermals.Clear();
         TrackedNightVisions.Clear();
+        TrackedWetRenderers.Clear();
 
         _distortMeta = new ConditionalWeakTable<DistortRenderer, DistortRendererMeta>();
         _distortStates = new ConditionalWeakTable<DistortCameraFX, DistortFxState>();
@@ -1581,6 +1605,16 @@ internal static class RenderPassOpt
                 if (mScreenWaterRender != null)
                     harmony.Patch(mScreenWaterRender, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(ScreenWaterOnRenderImagePrefix)));
 
+                // Priority.Last + __runOriginal guards ensure full compatibility with FTFX's
+                // RCAS sharpen and vintage filter replacements (which run at Priority.First).
+                MethodInfo? mSharpenRender = AccessTools.Method(typeof(CC_Sharpen), nameof(CC_Sharpen.OnRenderImage), new[] { typeof(RenderTexture), typeof(RenderTexture) });
+                if (mSharpenRender != null)
+                    harmony.Patch(mSharpenRender, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(SharpenOnRenderImagePrefix)) { priority = Priority.Last });
+
+                MethodInfo? mVintageRender = AccessTools.Method(typeof(CC_Vintage), nameof(CC_Vintage.OnRenderImage), new[] { typeof(RenderTexture), typeof(RenderTexture) });
+                if (mVintageRender != null)
+                    harmony.Patch(mVintageRender, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(VintageOnRenderImagePrefix)) { priority = Priority.Last });
+
                 // Neutral status-effect copy skips and zero-aperture DoF disc early exit
                 // (ported from rootdarkarchon's SPT-FuckTheseFX; validated against pinned EFT 40743 MVIDs).
                 if (typeof(DeathFade).Module.ModuleVersionId == ExpectedAssemblyCSharpMvid
@@ -1800,6 +1834,63 @@ internal static class RenderPassOpt
         catch (Exception ex)
         {
             RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "InfectionEffect.OnRenderImage");
+        }
+
+        return true;
+    }
+
+    private static bool SharpenOnRenderImagePrefix(
+        CC_Sharpen __instance,
+        RenderTexture destination,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !IsFeatureActive() || !IsUnityAlive(__instance))
+            return true;
+
+        try
+        {
+            // Match vanilla's exact neutral early-out (strength == 0 && !DoDesaturate) and skip
+            // the full-resolution BlitOrCopy inside the active SSAAPropagator ping-pong chain.
+            if (__instance.strength == 0f
+                && !__instance.DoDesaturate
+                && TrySkipSsaaPropagatorCopy(__instance._ssaaPropagator, destination))
+            {
+                IdentityBlitsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "CC_Sharpen.OnRenderImage");
+        }
+
+        return true;
+    }
+
+    private static bool VintageOnRenderImagePrefix(
+        CC_Vintage __instance,
+        RenderTexture destination,
+        bool __runOriginal)
+    {
+        if (!__runOriginal || !IsFeatureActive() || !IsUnityAlive(__instance))
+            return true;
+
+        try
+        {
+            // Only skip once filter has settled to None (lookupTexture == null); let any
+            // transition frame run vanilla so m_CurrentFilter and lookupTexture update cleanly.
+            if (__instance.filter == CC_Vintage.Filter.None
+                && __instance.m_CurrentFilter == CC_Vintage.Filter.None
+                && __instance.lookupTexture == null
+                && TrySkipSsaaPropagatorCopy(__instance._ssaaPropagator, destination))
+            {
+                IdentityBlitsSkipped++;
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "CC_Vintage.OnRenderImage");
         }
 
         return true;
@@ -2534,6 +2625,21 @@ internal static class RenderPassOpt
         {
             log.LogWarning($"[RenderPassOpt] WaterRendererv2 empty-CB patch skipped: {ex.Message}");
         }
+
+        // 6. WetRenderer: detach "Wetting" BeforeReflections CB when Intensity <= 0 and !WetOffMaskUsed
+        try
+        {
+            MethodInfo? mWetRender = AccessTools.Method(typeof(WetRenderer), nameof(WetRenderer.ManualOnRenderObject), new[] { typeof(Camera) });
+            MethodInfo? mWetUpdate = AccessTools.Method(typeof(WetRenderer), nameof(WetRenderer.Update), Type.EmptyTypes);
+            if (mWetRender != null)
+                harmony.Patch(mWetRender, prefix: new HarmonyMethod(typeof(RenderPassOpt), nameof(WetManualOnRenderObjectPrefix)));
+            if (mWetUpdate != null)
+                harmony.Patch(mWetUpdate, postfix: new HarmonyMethod(typeof(RenderPassOpt), nameof(WetUpdatePostfix)));
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning($"[RenderPassOpt] WetRenderer dry-skip patch skipped: {ex.Message}");
+        }
     }
 
     // --- PostProcessLayer empty CBs ---
@@ -3086,6 +3192,96 @@ internal static class RenderPassOpt
         {
             RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "WaterRendererv2.CameraRender");
             return true;
+        }
+    }
+
+    // --- WetRenderer dry-weather skip ---
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ShouldSkipDryWetRenderer(float intensity, bool wetOffMaskUsed)
+    {
+        // Hidden/Wet outputs o0.w = wet * _SurfaceWetDiffuseColor.a and o1.w = wet * _SurfaceWetSpecColor.a
+        // with Blend SrcAlpha OneMinusSrcAlpha, One OneMinusSrcAlpha, so Intensity <= 0 is an exact
+        // bit-for-bit identity on both GBuffer0 and GBuffer1. When WetOffMaskUsed is true (winter snow),
+        // WetRenderer's CB also releases SnowWetRenderer's temporary _wetOffMask RT, so never skip it.
+        return intensity <= 1e-5f && !wetOffMaskUsed;
+    }
+
+    private static void TrackWetRenderer(WetRenderer wet)
+    {
+        for (int i = TrackedWetRenderers.Count - 1; i >= 0; i--)
+        {
+            if (!TrackedWetRenderers[i].TryGetTarget(out WetRenderer? existing) || !IsUnityAlive(existing))
+            {
+                TrackedWetRenderers.RemoveAt(i);
+                continue;
+            }
+            if (ReferenceEquals(existing, wet))
+                return;
+        }
+        TrackedWetRenderers.Add(new WeakReference<WetRenderer>(wet));
+    }
+
+    private static void DetachWetBuffers(WetRenderer wet)
+    {
+        CommandBufferManager? mgr = wet._cbManager;
+        if (mgr == null || mgr.Cameras == null || mgr.Cameras.Count == 0)
+            return;
+
+        foreach (KeyValuePair<Camera, CommandBuffer> kv in mgr.Cameras)
+        {
+            if (IsUnityAlive(kv.Key) && IsCmdBufAlive(kv.Value))
+                kv.Key.RemoveCommandBuffer(mgr.CameraEvent, kv.Value);
+            if (IsCmdBufAlive(kv.Value))
+                kv.Value.Dispose();
+        }
+        mgr.Cameras.Clear();
+        mgr.SSAAs?.Clear();
+    }
+
+    private static bool WetManualOnRenderObjectPrefix(WetRenderer __instance, bool __runOriginal)
+    {
+        if (!__runOriginal || !IsUnityAlive(__instance))
+            return true;
+
+        try
+        {
+            // Track unconditionally so a live OFF -> ON toggle in Apply() detaches immediately.
+            TrackWetRenderer(__instance);
+            if (!IsFeatureActive())
+                return true;
+
+            if (!ShouldSkipDryWetRenderer(__instance.Intensity, WetRenderer.WetOffMaskUsed))
+                return true;
+
+            DetachWetBuffers(__instance);
+            WetRenderPassesSkipped++;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "WetRenderer.ManualOnRenderObject");
+            return true;
+        }
+    }
+
+    private static void WetUpdatePostfix(WetRenderer __instance)
+    {
+        if (!IsUnityAlive(__instance))
+            return;
+
+        try
+        {
+            TrackWetRenderer(__instance);
+            if (!IsFeatureActive())
+                return;
+
+            if (ShouldSkipDryWetRenderer(__instance.Intensity, WetRenderer.WetOffMaskUsed))
+                DetachWetBuffers(__instance);
+        }
+        catch (Exception ex)
+        {
+            RuntimeGate.Fail(Settings.TrimIdleGpuPasses, ex, "WetRenderer.Update");
         }
     }
 
