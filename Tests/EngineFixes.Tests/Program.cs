@@ -265,6 +265,10 @@ internal static class Program
         Run("Debug-pass source invariants (lazy GC wrap, Headless config parity, gshared safety)", TestDebugPassSourceInvariants);
         Run("BuildVerifier PE TimeDateStamp, SizeOfImage & RSDS parity", TestBuildVerifierPeConstants);
         Run("MetaXRAudioUnity.dll buzz fix invariants & live PE targets", () => MetaXrAudioTests.Run(FindRepoRoot(), ResolveSptPath()));
+        Run("AreaLightBatchPolicy defers ShadowRendererToDraw lights & requests trailing ClearStencil(192)", AreaLightBatchTests.TestShadowRendererDeferredAndTrailingStencilRestore);
+        Run("AreaLightBatchPolicy preserves OrderSeq after swap-remove & restores normal lights first", AreaLightBatchTests.TestOrderSeqStabilityAfterSwapRemoveAndRestore);
+        Run("AreaLightBatchPolicy source-renderer state machine restores in 0 frames without overriding external culls", AreaLightBatchTests.TestSourceRendererStateMachine);
+        Run("AreaLightBatchOpt source invariants (stencil restore, forward restore, no static Unity refs)", () => AreaLightBatchTests.TestAreaLightBatchOptSourceInvariants(FindRepoRoot()));
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
         Run("Folded FTFX optimizations math, embedded shader, live PE contracts & IL manipulators", () => FtfxFoldedOptTests.Run(FindRepoRoot(), ResolveSptPath()));
         Run("DependencyGraph.Token & DLSSWrapper leak fixes + Handbook.CreateNodeTree parity & live IL", () => TokenLeakAndHandbookTests.Run(FindRepoRoot(), ResolveSptPath()));
@@ -3050,6 +3054,10 @@ internal static class Program
         CheckM(asmCSharp, "AreaLight", "OnDisable", 0);
         CheckM(asmCSharp, "AreaLight", "OnDestroy", 0);
         CheckM(asmCSharp, "AreaLight", "PreCull", 1);
+        CheckF(asmCSharp, "AreaLightManager", "ClearStencilShader");
+        CheckF(asmCSharp, "AreaLightManager", "_clearStencilMat");
+        CheckF(asmCSharp, "AreaLightManager", "_quadMesh");
+        CheckM(asmCSharp, "AmbientLight", "GetQuadMesh", 0);
 
         // RenderPassOpt (C3-C5)
         CheckM(asmCSharp, "DistortCameraFX", "DrawRenderers", 2);

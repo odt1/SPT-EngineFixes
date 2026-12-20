@@ -21,6 +21,7 @@
     <Compile Include="..\..\Client\Systems\OpticSightPolicy.cs" Link="Shared\OpticSightPolicy.cs" />
     <Compile Include="..\..\Client\Systems\DynamicDecalMath.cs" Link="Shared\DynamicDecalMath.cs" />
     <Compile Include="..\..\Client\Systems\CombatLoopPolicy.cs" Link="Shared\CombatLoopPolicy.cs" />
+    <Compile Include="..\..\Client\Systems\AreaLightBatchPolicy.cs" Link="Shared\AreaLightBatchPolicy.cs" />
     <Compile Include="..\..\Client\Systems\BotCoverSearchMath.cs" Link="Shared\BotCoverSearchMath.cs" />
     <Compile Include="..\..\Client\Systems\AssetPoolPolicy.cs" Link="Shared\AssetPoolPolicy.cs" />
     <Compile Include="..\..\Client\Systems\VolumetricLightMath.cs" Link="Shared\VolumetricLightMath.cs" />

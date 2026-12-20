@@ -89,7 +89,9 @@ internal static class AreaLightBatchOpt
     {
         public AreaLight Light;
         public int InstanceId;
+        public ulong OrderSeq;
         public bool DetachedFromPreCull;
+        public bool DisabledSourceRenderer;
         public bool BoundsValid;
         public Mesh? CachedCube;
         public Material? LastLutMaterial;
@@ -134,8 +136,12 @@ internal static class AreaLightBatchOpt
         public bool HasCachedRecord;
         public bool CachedIsOptic;
         public bool CachedIsGamma;
+        public bool CachedHasTrailingClearStencil;
         public int CachedCount;
         public LightRenderSnapshot[] CachedSnapshots = Array.Empty<LightRenderSnapshot>();
+        public Material? ClearStencilMat;
+        public Mesh? ClearStencilQuad;
+        public bool OwnsClearStencilAssets;
 
         public CameraBatchState(Camera cam)
         {
@@ -146,6 +152,7 @@ internal static class AreaLightBatchOpt
         public void InvalidateCache()
         {
             HasCachedRecord = false;
+            CachedHasTrailingClearStencil = false;
             if (CachedCount > 0 && CachedSnapshots.Length > 0)
             {
                 Array.Clear(CachedSnapshots, 0, Math.Min(CachedCount, CachedSnapshots.Length));
@@ -161,9 +168,28 @@ internal static class AreaLightBatchOpt
             }
         }
 
+        public void ReleaseClearStencilAssets()
+        {
+            if (OwnsClearStencilAssets)
+            {
+                Material? mat = ClearStencilMat;
+                if (IsUnityAlive(mat))
+                    UnityEngine.Object.Destroy(mat);
+
+                Mesh? quad = ClearStencilQuad;
+                if (IsUnityAlive(quad))
+                    UnityEngine.Object.Destroy(quad);
+            }
+
+            ClearStencilMat = null;
+            ClearStencilQuad = null;
+            OwnsClearStencilAssets = false;
+        }
+
         public void Dispose(bool removeFromCamera)
         {
             InvalidateCache();
+            ReleaseClearStencilAssets();
             CommandBuffer? buf = Buffer;
             Buffer = null;
             if (buf != null)
@@ -187,8 +213,11 @@ internal static class AreaLightBatchOpt
     internal static long CameraBatchesRun;
     internal static long BatchesCacheHit;
     internal static long BatchesRebuilt;
+    internal static long TrailingStencilRestores;
 
     private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
+    private static readonly AccessTools.FieldRef<AreaLightManager, Material?>? AreaLightManagerClearMatRef = BindAreaLightManagerField<Material?>("_clearStencilMat");
+    private static readonly AccessTools.FieldRef<AreaLightManager, Mesh?>? AreaLightManagerQuadMeshRef = BindAreaLightManagerField<Mesh?>("_quadMesh");
     private static readonly Plane[] ScratchPlanes = new Plane[6];
     private static readonly Dictionary<int, int> IndexById = new(64);
     private static readonly Dictionary<int, CameraBatchState> CameraBatches = new(4);
@@ -196,15 +225,20 @@ internal static class AreaLightBatchOpt
 
     private static LightEntry[] _entries = Array.Empty<LightEntry>();
     private static int[] _visibleIndices = Array.Empty<int>();
+    private static AreaLightBatchPolicy.VisibleLightItem[] _visibleNormal = Array.Empty<AreaLightBatchPolicy.VisibleLightItem>();
+    private static AreaLightBatchPolicy.VisibleLightItem[] _visibleShadowRenderer = Array.Empty<AreaLightBatchPolicy.VisibleLightItem>();
     private static int _entryCount;
+    private static ulong _nextOrderSeq;
+    private static bool _orderScrambled;
 
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static bool _active;
     private static bool _preCullSubscribed;
+    private static bool _inPreCull;
     private static int _pruneCounter;
 
-    // Shader property IDs matching AreaLight.SetShaderIDs()
+    // Shader property IDs matching AreaLight.SetShaderIDs() and AreaLightManager.Awake()
     private static int _idLightPos;
     private static int _idLightDir;
     private static int _idLightColor;
@@ -219,12 +253,25 @@ internal static class AreaLightBatchOpt
     private static int _idShadowPlanes;
     private static int _idInvertedShadowPlaneFeather;
     private static int _idInvertedShadowPlanes;
+    private static int _idStencilValue;
 
     private static AccessTools.FieldRef<UnityEngine.Object, IntPtr>? BindCachedPtr()
     {
         try
         {
             return AccessTools.FieldRefAccess<UnityEngine.Object, IntPtr>("m_CachedPtr");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static AccessTools.FieldRef<AreaLightManager, T>? BindAreaLightManagerField<T>(string fieldName)
+    {
+        try
+        {
+            return AccessTools.FieldRefAccess<AreaLightManager, T>(fieldName);
         }
         catch
         {
@@ -282,6 +329,7 @@ internal static class AreaLightBatchOpt
             _idShadowPlanes = Shader.PropertyToID("_ShadowPlanes");
             _idInvertedShadowPlaneFeather = Shader.PropertyToID("_InvertedShadowPlaneFeather");
             _idInvertedShadowPlanes = Shader.PropertyToID("_InvertedShadowPlanes");
+            _idStencilValue = Shader.PropertyToID("_StencilValue");
 
             harmony.Patch(mOnEnable, postfix: new HarmonyMethod(typeof(AreaLightBatchOpt), nameof(AreaLightOnEnablePostfix)));
             harmony.Patch(mOnDisable, postfix: new HarmonyMethod(typeof(AreaLightBatchOpt), nameof(AreaLightOnDisableOrDestroyPostfix)));
@@ -344,7 +392,11 @@ internal static class AreaLightBatchOpt
         if (_entryCount > 0 && _entries.Length > 0)
             Array.Clear(_entries, 0, Math.Min(_entryCount, _entries.Length));
         _entryCount = 0;
+        _nextOrderSeq = 0;
+        _orderScrambled = false;
         _visibleIndices = Array.Empty<int>();
+        _visibleNormal = Array.Empty<AreaLightBatchPolicy.VisibleLightItem>();
+        _visibleShadowRenderer = Array.Empty<AreaLightBatchPolicy.VisibleLightItem>();
         IndexById.Clear();
 
         _initialized = false;
@@ -420,14 +472,79 @@ internal static class AreaLightBatchOpt
 
     private static void RestoreDetachedLightsAndPruneDead()
     {
-        for (int i = _entryCount - 1; i >= 0; i--)
+        if (_entryCount == 0)
+            return;
+
+        // Compact surviving entries forward (preserving relative order) and drop dead Unity objects.
+        int write = 0;
+        for (int i = 0; i < _entryCount; i++)
+        {
+            AreaLight light = _entries[i].Light;
+            if (!IsUnityAlive(light))
+                continue;
+
+            if (write != i)
+                _entries[write] = _entries[i];
+            write++;
+        }
+
+        if (write < _entryCount)
+        {
+            Array.Clear(_entries, write, _entryCount - write);
+            _entryCount = write;
+            IndexById.Clear();
+            for (int i = 0; i < _entryCount; i++)
+                IndexById[_entries[i].InstanceId] = i;
+        }
+
+        if (_entryCount <= 1)
+            _orderScrambled = false;
+
+        if (_entryCount == 0)
+            return;
+
+        EnsureVisibleScratchCapacity(_entryCount);
+        int normalCount = 0;
+        int shadowRendererCount = 0;
+        for (int i = 0; i < _entryCount; i++)
         {
             ref LightEntry entry = ref _entries[i];
             AreaLight light = entry.Light;
-            if (!IsUnityAlive(light))
+            bool isShadowRenderer = AreaLightBatchPolicy.IsShadowRendererLight(
+                light.bool_4,
+                light.bool_3,
+                IsUnityAlive(light.ShadowRendererToDraw),
+                IsUnityAlive(light.ShadowRendererMaterial));
+            var item = new AreaLightBatchPolicy.VisibleLightItem(i, entry.OrderSeq);
+            if (isShadowRenderer)
+                _visibleShadowRenderer[shadowRendererCount++] = item;
+            else
+                _visibleNormal[normalCount++] = item;
+        }
+
+        // Re-subscribe normal AreaLights first in ascending OrderSeq, then ShadowRendererToDraw
+        // AreaLights last in ascending OrderSeq so live toggle-OFF never puts a full-screen
+        // stencil-wiping light ahead of normal AreaLights.
+        int restoreCount = AreaLightBatchPolicy.BuildRestoreOrder(
+            _visibleNormal, normalCount, _visibleShadowRenderer, shadowRendererCount, _visibleIndices);
+
+        for (int r = 0; r < restoreCount; r++)
+        {
+            ref LightEntry entry = ref _entries[_visibleIndices[r]];
+            AreaLight light = entry.Light;
+
+            if (entry.DisabledSourceRenderer)
             {
-                RemoveEntryAt(i);
-                continue;
+                entry.DisabledSourceRenderer = false;
+                try
+                {
+                    if (light.m_Intensity > 0f && light.isActiveAndEnabled && IsUnityAlive(light.m_SourceRenderer))
+                        light.m_SourceRenderer.enabled = true;
+                }
+                catch
+                {
+                    // Best-effort source renderer restore.
+                }
             }
 
             if (entry.DetachedFromPreCull)
@@ -476,6 +593,7 @@ internal static class AreaLightBatchOpt
         {
             Light = light,
             InstanceId = id,
+            OrderSeq = ++_nextOrderSeq,
         };
         IndexById[id] = idx;
         return idx;
@@ -512,9 +630,25 @@ internal static class AreaLightBatchOpt
         {
             _entries[idx] = _entries[last];
             IndexById[_entries[idx].InstanceId] = idx;
+            _orderScrambled = true;
+        }
+        else if (_entryCount <= 1)
+        {
+            _orderScrambled = false;
         }
 
         _entries[last] = default;
+    }
+
+    private static void EnsureVisibleScratchCapacity(int count)
+    {
+        if (_visibleIndices.Length < count)
+        {
+            int nextSize = Math.Max(32, Math.Max(count, _visibleIndices.Length * 2));
+            Array.Resize(ref _visibleIndices, nextSize);
+            Array.Resize(ref _visibleNormal, nextSize);
+            Array.Resize(ref _visibleShadowRenderer, nextSize);
+        }
     }
 
     private static void AreaLightOnEnablePostfix(AreaLight __instance)
@@ -596,9 +730,10 @@ internal static class AreaLightBatchOpt
             return;
         }
 
-        if (!IsUnityAlive(cam))
+        if (!IsUnityAlive(cam) || _inPreCull)
             return;
 
+        _inPreCull = true;
         try
         {
             // Match AreaLight.InsideShadowmapCameraRender()
@@ -633,10 +768,7 @@ internal static class AreaLightBatchOpt
             Frustum6 frustum = Frustum6.FromPlanes(ScratchPlanes);
             bool isGamma = QualitySettings.activeColorSpace == ColorSpace.Gamma;
 
-            if (_visibleIndices.Length < count)
-            {
-                Array.Resize(ref _visibleIndices, Math.Max(32, Math.Max(count, _visibleIndices.Length * 2)));
-            }
+            EnsureVisibleScratchCapacity(count);
 
             CameraBatchState? batch = TryGetCameraBatch(cam, camId);
             bool cacheMatches = batch != null
@@ -645,10 +777,13 @@ internal static class AreaLightBatchOpt
                 && batch.CachedIsOptic == isOptic
                 && batch.CachedIsGamma == isGamma;
 
-            int visibleCount = 0;
+            int normalCount = 0;
+            int shadowRendererCount = 0;
             int culledCount = 0;
 
-            // Pass 1: pure-managed visibility culling + exact steady-state cache comparison (zero CB icalls).
+            // Pass 1A: pure-managed visibility culling + partition normal lights ahead of
+            // ShadowRendererToDraw lights (whose AdvancedLightShadowMesh Pass 0 wipes screen
+            // stencil 192 -> 128 without restoring it).
             for (int i = 0; i < count; i++)
             {
                 ref LightEntry entry = ref _entries[i];
@@ -664,9 +799,29 @@ internal static class AreaLightBatchOpt
                 float intensity = area.m_Intensity;
                 if (intensity <= 0f)
                 {
-                    if (IsUnityAlive(area.m_SourceRenderer) && area.m_SourceRenderer.enabled)
-                        area.m_SourceRenderer.enabled = false;
+                    MeshRenderer? srcRend = area.m_SourceRenderer;
+                    if (IsUnityAlive(srcRend))
+                    {
+                        bool disabledFlag = entry.DisabledSourceRenderer;
+                        AreaLightBatchPolicy.SourceRendererAction act = AreaLightBatchPolicy.EvaluateSourceRenderer(
+                            intensity, lightActiveAndEnabled: false, srcRend!.enabled, ref disabledFlag);
+                        entry.DisabledSourceRenderer = disabledFlag;
+                        if (act == AreaLightBatchPolicy.SourceRendererAction.Disable)
+                            srcRend.enabled = false;
+                    }
                     continue;
+                }
+
+                if (entry.DisabledSourceRenderer)
+                {
+                    MeshRenderer? srcRend = area.m_SourceRenderer;
+                    bool srcAlive = IsUnityAlive(srcRend);
+                    bool disabledFlag = entry.DisabledSourceRenderer;
+                    AreaLightBatchPolicy.SourceRendererAction act = AreaLightBatchPolicy.EvaluateSourceRenderer(
+                        intensity, area.isActiveAndEnabled, srcAlive && srcRend!.enabled, ref disabledFlag);
+                    entry.DisabledSourceRenderer = disabledFlag;
+                    if (act == AreaLightBatchPolicy.SourceRendererAction.Restore && srcAlive)
+                        srcRend!.enabled = true;
                 }
 
                 Color color = area.m_Color;
@@ -703,30 +858,54 @@ internal static class AreaLightBatchOpt
                     entry.LastLutMaterial = proxyMat;
                 }
 
-                _visibleIndices[visibleCount] = i;
+                bool isShadowRenderer = area.bool_3
+                    && IsUnityAlive(area.ShadowRendererToDraw)
+                    && IsUnityAlive(area.ShadowRendererMaterial);
+                var item = new AreaLightBatchPolicy.VisibleLightItem(i, entry.OrderSeq);
+                if (isShadowRenderer)
+                    _visibleShadowRenderer[shadowRendererCount++] = item;
+                else
+                    _visibleNormal[normalCount++] = item;
+            }
 
-                if (cacheMatches)
+            int visibleCount = AreaLightBatchPolicy.FinalizeVisibleOrder(
+                _visibleNormal, normalCount, _visibleShadowRenderer, shadowRendererCount, _orderScrambled, _visibleIndices);
+            bool needTrailingClear = AreaLightBatchPolicy.NeedsTrailingStencilRestore(shadowRendererCount);
+
+            // Pass 1B: exact steady-state cache comparison against final render order.
+            if (visibleCount > 0 && cacheMatches)
+            {
+                if (visibleCount != batch!.CachedCount
+                    || batch.CachedHasTrailingClearStencil != needTrailingClear
+                    || (needTrailingClear && (!IsUnityAlive(batch.ClearStencilMat) || !IsUnityAlive(batch.ClearStencilQuad))))
                 {
-                    if (visibleCount >= batch!.CachedCount
-                        || area.m_Shadows
-                        || area.IsShadowCubeAnimated
-                        || !SnapshotMatches(in batch.CachedSnapshots[visibleCount], entry.InstanceId, area, intensity, color, cube!, proxyMat!))
+                    cacheMatches = false;
+                }
+                else
+                {
+                    for (int v = 0; v < visibleCount; v++)
                     {
-                        cacheMatches = false;
+                        ref LightEntry entry = ref _entries[_visibleIndices[v]];
+                        AreaLight area = entry.Light;
+                        if (area.m_Shadows
+                            || area.IsShadowCubeAnimated
+                            || !SnapshotMatches(in batch.CachedSnapshots[v], entry.InstanceId, area, area.m_Intensity, area.m_Color, area.m_Cube!, area.m_ProxyMaterial!))
+                        {
+                            cacheMatches = false;
+                            break;
+                        }
                     }
                 }
-
-                visibleCount++;
             }
 
             if (visibleCount == 0)
             {
                 DetachCameraBatchIfPresent(cam, camId);
             }
-            else if (cacheMatches && visibleCount == batch!.CachedCount)
+            else if (cacheMatches)
             {
                 // Steady state: exact ordered visible light set and every parameter match the attached CommandBuffer.
-                if (!batch.DepthModeSet)
+                if (!batch!.DepthModeSet)
                 {
                     cam.depthTextureMode |= DepthTextureMode.Depth;
                     batch.DepthModeSet = true;
@@ -854,6 +1033,23 @@ internal static class AreaLightBatchOpt
                     }
                 }
 
+                bool emittedTrailingClear = false;
+                if (needTrailingClear)
+                {
+                    if (TryResolveClearStencil(cam, batch, out Mesh? clearQuad, out Material? clearMat))
+                    {
+                        // Restore screen stencil 128/129 -> 192 after ShadowRendererToDraw lights
+                        // so any TubeLight CommandBuffer executing after this batch still sees 192.
+                        buf.DrawMesh(clearQuad!, Matrix4x4.identity, clearMat!);
+                        emittedTrailingClear = true;
+                        TrailingStencilRestores++;
+                    }
+                    else
+                    {
+                        anyDynamic = true;
+                    }
+                }
+
                 if (anyDynamic)
                 {
                     batch.CachedCount = Math.Max(prevCachedCount, visibleCount);
@@ -867,6 +1063,7 @@ internal static class AreaLightBatchOpt
                     }
                     batch.CachedIsOptic = isOptic;
                     batch.CachedIsGamma = isGamma;
+                    batch.CachedHasTrailingClearStencil = emittedTrailingClear;
                     batch.CachedCount = visibleCount;
                     batch.HasCachedRecord = true;
                 }
@@ -895,6 +1092,72 @@ internal static class AreaLightBatchOpt
             Deactivate(clearDeadLightsOnly: false);
             RuntimeGate.Fail(Settings.OptimizeLightSystems, ex, "AreaLightBatchOpt.OnCameraPreCull");
         }
+        finally
+        {
+            _inPreCull = false;
+        }
+    }
+
+    private static bool TryResolveClearStencil(Camera cam, CameraBatchState batch, out Mesh? quad, out Material? mat)
+    {
+        if (IsUnityAlive(batch.ClearStencilMat) && IsUnityAlive(batch.ClearStencilQuad))
+        {
+            mat = batch.ClearStencilMat;
+            quad = batch.ClearStencilQuad;
+            return true;
+        }
+
+        batch.ReleaseClearStencilAssets();
+
+        AreaLightManager? mgr = cam.GetComponent<AreaLightManager>();
+        if (IsUnityAlive(mgr))
+        {
+            if (AreaLightManagerClearMatRef != null && AreaLightManagerQuadMeshRef != null)
+            {
+                Material? mgrMat = AreaLightManagerClearMatRef(mgr!);
+                Mesh? mgrQuad = AreaLightManagerQuadMeshRef(mgr!);
+                if (IsUnityAlive(mgrMat) && IsUnityAlive(mgrQuad))
+                {
+                    batch.ClearStencilMat = mgrMat;
+                    batch.ClearStencilQuad = mgrQuad;
+                    batch.OwnsClearStencilAssets = false;
+                    mat = mgrMat;
+                    quad = mgrQuad;
+                    return true;
+                }
+            }
+
+            if (IsUnityAlive(mgr!.ClearStencilShader))
+            {
+                return CreateOwnedClearStencilAssets(batch, mgr.ClearStencilShader, out quad, out mat);
+            }
+        }
+
+        Shader? fallbackShader = Shader.Find("Hidden/ClearStencil");
+        if (IsUnityAlive(fallbackShader))
+        {
+            return CreateOwnedClearStencilAssets(batch, fallbackShader!, out quad, out mat);
+        }
+
+        quad = null;
+        mat = null;
+        return false;
+    }
+
+    private static bool CreateOwnedClearStencilAssets(CameraBatchState batch, Shader shader, out Mesh? quad, out Material? mat)
+    {
+        Material createdMat = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+        batch.ClearStencilMat = createdMat;
+        batch.OwnsClearStencilAssets = true;
+        createdMat.SetFloat(_idStencilValue, AreaLightBatchPolicy.StencilBaselineValue);
+
+        Mesh createdQuad = AmbientLight.GetQuadMesh();
+        createdQuad.hideFlags = HideFlags.HideAndDontSave;
+        batch.ClearStencilQuad = createdQuad;
+
+        mat = createdMat;
+        quad = createdQuad;
+        return true;
     }
 
     private static CameraBatchState? TryGetCameraBatch(Camera cam, int camId)
