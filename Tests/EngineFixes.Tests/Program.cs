@@ -3103,6 +3103,12 @@ internal static class Program
         CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.ScreenSpaceReflections", "IsEnabledAndSupported", 1);
         CheckM(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessLayer", "GetBundle", 0);
         CheckF(unityPost, "UnityEngine.Rendering.PostProcessing.PostProcessBundle", "m_Renderer");
+        CheckM(asmCSharp, "AmbientLight", "InitAmbientBuffer", 2);
+        CheckM(asmCSharp, "AmbientLight", "get_IsSSREnable", 0);
+        CheckF(asmCSharp, "AmbientLight", "_screenAmbientBlock");
+        CheckF(asmCSharp, "AmbientLight", "_reflectionWettingFunc");
+        CheckF(asmCSharp, "AmbientLight", "ReflectionIntensity");
+        CheckM(asmCSharp, "RainController", "get_Wetting", 0);
         CheckM(asmCSharp, "EFT.Animations.ProceduralWeaponAnimation", "method_1", 0);
         CheckM(asmCSharp, "EFT.CameraControl.CameraManager", "OpticCameraManagerOnCollimatorDisabled", 1);
         CheckM(unityPost, "SSAA", "DisableCollimatorRenderer", 1);
@@ -4308,10 +4314,13 @@ internal static class Program
             && opticSrc.Contains("ReleaseOpticSsrResourcesSafe", StringComparison.Ordinal)
             && opticSrc.Contains("ResetOpticSsrHistorySafe", StringComparison.Ordinal)
             && opticSrc.Contains("IsFtfxOpticSsrActive", StringComparison.Ordinal)
+            && opticSrc.Contains("AmbientLightInitAmbientBufferPrefix", StringComparison.Ordinal)
+            && opticSrc.Contains("AmbientLightInitAmbientBufferFinalizer", StringComparison.Ordinal)
+            && opticSrc.Contains("PropReflectionIntensity", StringComparison.Ordinal)
             && prepassMatMatch.Success
             && prepassMatMatch.Value.Contains("ShadowCastingMode.ShadowsOnly", StringComparison.Ordinal)
             && !prepassMatMatch.Value.Contains("forceRenderingOff", StringComparison.Ordinal),
-            "OpticFixes must yield DisableOpticSsr to DERP ScreenSpaceReflectionsOpticPatch, release/reset optic SSR RTs on transitions, check FTFX enabled/AB state, and skip ShadowsOnly renderers without stripping forceRenderingOff");
+            "OpticFixes must yield DisableOpticSsr to DERP ScreenSpaceReflectionsOpticPatch, match non-SSR AmbientLight _ReflectionIntensity on BaseOpticCamera, release/reset optic SSR RTs on transitions, check FTFX enabled/AB state, and skip ShadowsOnly renderers without stripping forceRenderingOff");
 
         string rpSrc = File.ReadAllText(Path.Combine(systemsDir, "RenderPassOpt.cs"));
         Assert(rpSrc.Contains("ShouldSkipDryWetRenderer", StringComparison.Ordinal)

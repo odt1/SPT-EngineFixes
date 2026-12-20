@@ -75,6 +75,7 @@ internal static class OpticFixes
     private static readonly int PropSrcBlend = Shader.PropertyToID("_SrcBlend");
     private static readonly int PropDstBlend = Shader.PropertyToID("_DstBlend");
     private static readonly int PropZBias = Shader.PropertyToID("_ZBias");
+    private static readonly int PropReflectionIntensity = Shader.PropertyToID("_ReflectionIntensity");
 
     // Weakly tracked SSAAPropagator instances so raid teardown never retains strong camera/component refs.
     private static readonly List<WeakReference<SSAAPropagator>> TrackedPropagators = new(4);
@@ -586,16 +587,28 @@ internal static class OpticFixes
                 typeof(ScreenSpaceReflections),
                 nameof(ScreenSpaceReflections.IsEnabledAndSupported),
                 new[] { typeof(PostProcessRenderContext) });
-            if (mIsEnabled == null)
+            MethodInfo? mInitAmbient = AccessTools.Method(
+                typeof(AmbientLight),
+                nameof(AmbientLight.InitAmbientBuffer),
+                new[] { typeof(AmbientLight.CamSettings), typeof(Camera) });
+            if (mIsEnabled == null || mInitAmbient == null)
             {
-                RuntimeGate.MarkUnavailable(Settings.DisableOpticSsr, "disabled: ScreenSpaceReflections target missing");
+                RuntimeGate.MarkUnavailable(Settings.DisableOpticSsr, "disabled: ScreenSpaceReflections or AmbientLight target missing");
                 return 0;
             }
 
-            MethodInfo prefix = AccessTools.Method(typeof(OpticFixes), nameof(ScreenSpaceReflectionsIsEnabledPrefix))
+            MethodInfo ssrPrefix = AccessTools.Method(typeof(OpticFixes), nameof(ScreenSpaceReflectionsIsEnabledPrefix))
                 ?? throw new MissingMethodException(typeof(OpticFixes).FullName, nameof(ScreenSpaceReflectionsIsEnabledPrefix));
-            harmony.Patch(mIsEnabled, prefix: new HarmonyMethod(prefix) { priority = Priority.Last });
-            return 1;
+            MethodInfo ambPrefix = AccessTools.Method(typeof(OpticFixes), nameof(AmbientLightInitAmbientBufferPrefix))
+                ?? throw new MissingMethodException(typeof(OpticFixes).FullName, nameof(AmbientLightInitAmbientBufferPrefix));
+            MethodInfo ambFinalizer = AccessTools.Method(typeof(OpticFixes), nameof(AmbientLightInitAmbientBufferFinalizer))
+                ?? throw new MissingMethodException(typeof(OpticFixes).FullName, nameof(AmbientLightInitAmbientBufferFinalizer));
+
+            harmony.Patch(mIsEnabled, prefix: new HarmonyMethod(ssrPrefix) { priority = Priority.Last });
+            harmony.Patch(mInitAmbient,
+                prefix: new HarmonyMethod(ambPrefix) { priority = Priority.Last },
+                finalizer: new HarmonyMethod(ambFinalizer) { priority = Priority.First });
+            return 2;
         }
         catch (Exception ex)
         {
@@ -659,6 +672,73 @@ internal static class OpticFixes
             RuntimeGate.Fail(Settings.DisableOpticSsr, ex, nameof(ScreenSpaceReflectionsIsEnabledPrefix));
             return true;
         }
+    }
+
+    /// <summary>
+    /// Vanilla AmbientLight.method_3() writes _ReflectionIntensity = 1.0 (5x brighter than dry
+    /// ReflectionIntensity = 0.2 and triggering the eq(1.0) branch in Hidden/WriteScreenAmbient)
+    /// whenever the MAIN camera has SSR enabled, expecting vanilla ScreenSpaceReflections Pass 3
+    /// Composite to replace/attenuate it. When DisableOpticSsr suppresses vanilla SSR strictly on
+    /// BaseOpticCamera, record BaseOpticCamera's Custom Ambient CommandBuffer with vanilla's exact
+    /// non-SSR reflection intensity formula so the scope matches native SSR-OFF exposure cleanly.
+    /// </summary>
+    private static void AmbientLightInitAmbientBufferPrefix(
+        AmbientLight __instance,
+        Camera currentCamera,
+        ref float __state,
+        bool __runOriginal)
+    {
+        __state = float.NaN;
+        if (!__runOriginal || !_active || !RuntimeGate.GateDisableOpticSsr)
+            return;
+
+        try
+        {
+            if (__instance == null || currentCamera == null)
+                return;
+
+            Camera? opticCam = CameraManager.Exist ? CameraManager.Instance?.OpticCameraManager?.Camera : null;
+            if (opticCam == null || !ReferenceEquals(currentCamera, opticCam))
+                return;
+
+            if (!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, IsFtfxOpticSsrActive()))
+                return;
+
+            MaterialPropertyBlock? block = __instance._screenAmbientBlock;
+            if (block == null || !__instance.IsSSREnable)
+                return;
+
+            __state = block.GetFloat(PropReflectionIntensity);
+
+            float wetMul = __instance._reflectionWettingFunc != null
+                ? __instance._reflectionWettingFunc.Evaluate(RainController.Wetting)
+                : 1f;
+            float nonSsrIntensity = wetMul * __instance.ReflectionIntensity;
+            // Guard against exact 1.0f sentinel checked by Hidden/WriteScreenAmbient (eq cb0[20].z, 1.0).
+            if (Mathf.Approximately(nonSsrIntensity, 1f))
+                nonSsrIntensity = 0.999f;
+
+            block.SetFloat(PropReflectionIntensity, nonSsrIntensity);
+        }
+        catch (Exception ex)
+        {
+            __state = float.NaN;
+            RuntimeGate.Fail(Settings.DisableOpticSsr, ex, nameof(AmbientLightInitAmbientBufferPrefix));
+        }
+    }
+
+    private static Exception? AmbientLightInitAmbientBufferFinalizer(
+        AmbientLight __instance,
+        float __state,
+        Exception? __exception)
+    {
+        if (!float.IsNaN(__state) && __instance != null)
+        {
+            MaterialPropertyBlock? block = __instance._screenAmbientBlock;
+            if (block != null)
+                block.SetFloat(PropReflectionIntensity, __state);
+        }
+        return __exception;
     }
 
     // =========================================================================
