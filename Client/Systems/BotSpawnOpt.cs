@@ -41,6 +41,9 @@ internal static class BotSpawnOpt
     /// <summary>BepInEx GUID (and Harmony id) of The Bot Loading Freeze Fix 1.1.0, whose spawn zone reuse overlaps the scoped zone lookup.</summary>
     internal const string BotLoadingFreezeFixGuid = "ffloridamann.botloadingfreezefix";
 
+    /// <summary>SPT 4.1.7+ patch type in spt-singleplayer that already skips DebugBotData.Load() unconditionally.</summary>
+    private const string SptDebugBotDataPatchType = "SPT.SinglePlayer.Patches.RaidFix.DebugBotDataFileCheckPatch";
+
     private const string DebugDataFileName = "DebugBotData.txt";
 
     private sealed class ReconciliationWindow
@@ -100,6 +103,7 @@ internal static class BotSpawnOpt
     private static bool _memoryAsyncPatched;
     private static bool _delayPatched;
     private static bool _debugCachePatched;
+    private static bool _debugCacheYielded;
 
     // Live gates, recomputed by Apply() and cleared by a failing handler.
     private static volatile bool _zonesOn;
@@ -123,16 +127,24 @@ internal static class BotSpawnOpt
         _memoryMatched = false;
         _memoryAsyncMatched = false;
         _delayMatched = false;
+        _debugCacheYielded = false;
 
         _zonesPatched = !YieldsSpawnZones() && TryInstall(nameof(InstallSpawnZones), InstallSpawnZones, harmony) && _markerMatched;
         _memoryPatched = TryInstall(nameof(InstallMemoryMeasurement), InstallMemoryMeasurement, harmony) && _memoryMatched;
         _memoryAsyncPatched = TryInstall(nameof(InstallAsyncMemoryMeasurement), InstallAsyncMemoryMeasurement, harmony) && _memoryAsyncMatched;
         _delayPatched = TryInstall(nameof(InstallProfileDelay), InstallProfileDelay, harmony) && _delayMatched;
-        _debugCachePatched = TryInstall(nameof(InstallDebugDataCache), InstallDebugDataCache, harmony);
+        _debugCachePatched = TryInstall(nameof(InstallDebugDataCache), InstallDebugDataCache, harmony) && !_debugCacheYielded;
 
-        // Both parts of RemoveBotSpawnWaits are ours; with neither left the setting does nothing.
-        if (!_delayPatched && !_debugCachePatched)
-            RuntimeGate.MarkUnavailable(Settings.RemoveBotSpawnWaits, "disabled: bot spawn wait targets not found");
+        // RemoveBotSpawnWaits owns the scoped profile preload delay plus the 4.1.6 DebugBotData.txt cache;
+        // if neither part is usable, mark the setting unavailable with the accurate cause.
+        bool delayUsable = _delayPatched && LoadingFixes.ScopeHooksLive;
+        if (!delayUsable && !_debugCachePatched)
+        {
+            string reason = _delayPatched && !LoadingFixes.ScopeHooksLive
+                ? "disabled: loading scope hooks unavailable"
+                : "disabled: bot spawn wait targets not found";
+            RuntimeGate.MarkUnavailable(Settings.RemoveBotSpawnWaits, reason);
+        }
 
         Apply();
 
@@ -171,6 +183,7 @@ internal static class BotSpawnOpt
         _memoryMatched = false;
         _memoryAsyncMatched = false;
         _delayMatched = false;
+        _debugCacheYielded = false;
         _initialized = false;
     }
 
@@ -208,6 +221,34 @@ internal static class BotSpawnOpt
         if (Settings.DetailedPatchLogging.Value)
             _log?.LogInfo($"[BotSpawnOpt] Scoped spawn zone lookup left to {BotLoadingFreezeFixGuid}, which already replaces the same call.");
         return true;
+    }
+
+    /// <summary>
+    /// SPT 4.1.7+ ships <c>SPT.SinglePlayer.Patches.RaidFix.DebugBotDataFileCheckPatch</c>, which already skips
+    /// <c>DebugBotData.Load()</c> unconditionally. Check active Harmony prefixes on <c>DebugBotData.Load()</c>
+    /// (rather than <c>AccessTools.TypeByName</c>) so SPT 4.1.6 logs zero HarmonyX warnings and yielding only
+    /// happens when SPT's patch is genuinely attached and active.
+    /// </summary>
+    private static bool YieldsDebugDataCache(MethodInfo load)
+    {
+        Patches? patchInfo = Harmony.GetPatchInfo(load);
+        if (patchInfo?.Prefixes == null)
+            return false;
+
+        for (int i = 0; i < patchInfo.Prefixes.Count; i++)
+        {
+            if (string.Equals(
+                    patchInfo.Prefixes[i]?.PatchMethod?.DeclaringType?.FullName,
+                    SptDebugBotDataPatchType,
+                    StringComparison.Ordinal))
+            {
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo($"[BotSpawnOpt] DebugBotData.Load skip left to active SPT 4.1.7+ prefix ({SptDebugBotDataPatchType}).");
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // -------------------------------------------------------------------------
@@ -324,6 +365,12 @@ internal static class BotSpawnOpt
             ?? throw new MissingMethodException("static DebugBotData DebugBotData.Load()");
         if (!load.IsStatic || load.ReturnType != typeof(DebugBotData))
             throw new MissingMethodException("static DebugBotData DebugBotData.Load()");
+
+        if (YieldsDebugDataCache(load))
+        {
+            _debugCacheYielded = true;
+            return;
+        }
 
         harmony.Patch(
             load,

@@ -8,6 +8,11 @@ public static class RaidGcMath
 {
     public const int MinHeadroomGb = 1;
     public const int MaxHeadroomGb = 32;
+    public const int DefaultMinimumRamGb = 25;
+    // Server values above this (notably SPT 4.1.7's int.MaxValue sentinel from
+    // PostDbLoadService.KeepGarbageCollectorOnInRaid) disable vanilla raid GC pause rather
+    // than describing a real physical RAM requirement; fall back to EFT's 25 GB floor.
+    public const int MaxPlausibleServerRamFloorGb = 256;
     public const long BytesPerMb = 1024L * 1024L;
     public const long BytesPerGb = 1024L * 1024L * 1024L;
 
@@ -16,6 +21,26 @@ public static class RaidGcMath
     public const int MaxInventorySlicesPerVisit = 250;
     public const int MinInventoryContinuationFrameGap = 2;
     public const int MaxExternalEnabledChecksBeforeRepause = 2;
+
+    /// <summary>
+    /// Resolves the effective usable-RAM floor (in GB) for opt-in raid GC pause.
+    /// Honors plausible server-configured floors (1..256 GB, e.g. EFT/SPT 4.1.6's 25 GB),
+    /// while falling back to EFT's 25 GB floor when unset (&lt;= 0) or set to a sentinel
+    /// such as SPT 4.1.7's int.MaxValue ("keep vanilla GC on in raid").
+    /// </summary>
+    public static int ResolveMinimumRamGb(int serverRequiredGb)
+    {
+        if (serverRequiredGb <= 0 || serverRequiredGb > MaxPlausibleServerRamFloorGb)
+            return DefaultMinimumRamGb;
+        return serverRequiredGb;
+    }
+
+    public static bool HasSufficientRam(float currentMemoryGb, int serverRequiredGb)
+    {
+        if (float.IsNaN(currentMemoryGb) || float.IsInfinity(currentMemoryGb) || currentMemoryGb <= 0f)
+            return false;
+        return currentMemoryGb >= ResolveMinimumRamGb(serverRequiredGb);
+    }
 
     public static int ClampHeadroomGb(int gb)
     {

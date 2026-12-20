@@ -34,6 +34,7 @@ internal static class LoadingFixes
     private static ManualLogSource? _log;
     private static bool _initialized;
     private static volatile bool _hooksLive;
+    internal static bool ScopeHooksLive => _hooksLive;
     private static volatile bool _bootHooksLive;
     private static Type? _spawnLootStateMachine;
     private static Type? _headlessLoadLootStateMachine;
@@ -475,7 +476,8 @@ internal static class LoadingFixes
 
     /// <summary>
     /// The loading scope hooks are unusable: every setting that only acts inside a loading scope is unavailable.
-    /// <see cref="Settings.RemoveBotSpawnWaits"/> stays available because its DebugBotData.txt cache does not need the scope.
+    /// <see cref="Settings.RemoveBotSpawnWaits"/> is decided in <see cref="BotSpawnOpt.Init"/> (it stays available on
+    /// SPT 4.1.6 where our DebugBotData.txt cache is active, and is marked unavailable on SPT 4.1.7+ if scope hooks fail).
     /// </summary>
     private static void MarkScopeUnavailable(string detail)
     {

@@ -870,7 +870,7 @@ internal static class Settings
 
         CoordinateInventoryGc = BindAdvanced(config, SectionMemory,
             "Run small memory cleanups when opening inventory", true,
-            "Only used when Pause memory GC cleanups in raids is ON. When you open your inventory after enough RAM has grown, instead of letting SPT trigger a long full-pause cleanup, this starts a capped 20 ms incremental cleanup slice and finishes any remaining work in tiny 8 ms slices while you stay in your inventory (pausing immediately when you close it).\n"
+            "Only used when Pause memory GC cleanups in raids is ON. When you open your inventory after enough RAM has grown, this starts a capped 20 ms incremental cleanup slice (replacing SPT 4.1.6's full-pause inventory cleanup, or running directly on inventory open in SPT 4.1.7+) and finishes any remaining work in tiny 8 ms slices while you stay in your inventory (pausing immediately when you close it).\n"
             + "Impact: Completes memory cleanups even on large modded heaps while looting so RAM stays below the safety valve without mid-fight stutters or long inventory freezes.\n"
             + "Safety: High. Default: ON. Recommended: Keep ON whenever Raid GC Pause is enabled.",
             75);
@@ -1088,9 +1088,9 @@ internal static class Settings
 
         RemoveBotSpawnWaits = BindAdvanced(config, SectionLoading,
             "Remove bot spawn waits and disk checks", true,
-            "Removes two bot spawn delays: the fixed 500 ms wait between each initial batch of bot profiles while the raid starts (now 1 ms; requests stay in order), and a disk check for a developer-only DebugBotData.txt file on every bot hostility check (1-3 ms per spawn).\n"
+            "Removes two bot spawn delays: the fixed 500 ms wait between each initial batch of bot profiles while the raid starts (now 1 ms; requests stay in order), and on SPT 4.1.6 a disk check for a developer-only DebugBotData.txt file on every bot hostility check (1-3 ms per spawn; SPT 4.1.7+ skips that check natively and EngineFixes yields to it).\n"
             + "Impact: Loading time + CPU (shorter raid start, fewer bot spawn spikes).\n"
-            + "What to know: The missing debug file is remembered until the game restarts or this setting is switched off.\n"
+            + "What to know: On SPT 4.1.6, the missing debug file is remembered until the game restarts or this setting is switched off.\n"
             + "Safety: Lossless. Default: ON. Recommended: Keep ON.",
             65);
 

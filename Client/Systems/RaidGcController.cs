@@ -1,6 +1,9 @@
 using System;
 using System.Reflection;
 using BepInEx.Logging;
+using Comfort.Common;
+using EFT;
+using EFT.UI;
 using EFT.UI.Screens;
 using EngineFixes.Config;
 using EngineFixes.Core;
@@ -12,17 +15,20 @@ namespace EngineFixes.Systems;
 
 /// <summary>
 /// Clean-room raid GC pause controller with automatic heap-growth safety valve (RaidGcMath)
-/// paired with bounded Manual-mode inventory incremental GC coordination prefixing
-/// SPT.Custom's MemoryCollectionPatch.PatchPostfix directly (20 ms opening slice
-/// followed by paced 8 ms continuation slices while Inventory remains open so large 6+ GB
-/// modded heaps complete incremental cycles without mid-fight stutters or global unpatching).
+/// paired with bounded Manual-mode inventory incremental GC coordination (prefixing
+/// SPT.Custom's 1-parameter MemoryCollectionPatch.PatchPostfix on SPT 4.1.6, or postfixing
+/// MenuTaskBar.OnScreenChanged directly on SPT 4.1.7+ where SPT disabled and stubbed
+/// MemoryCollectionPatch; 20 ms opening slice followed by paced 8 ms continuation slices
+/// while Inventory remains open so large 6+ GB modded heaps complete incremental cycles
+/// without mid-fight stutters or global unpatching).
 /// </summary>
 internal static class RaidGcController
 {
     private const ulong InventorySliceBudgetNanoseconds = 20_000_000UL;
     private const ulong InventoryContinuationBudgetNanoseconds = 8_000_000UL;
     private const float HeadroomCheckIntervalSec = 2f;
-    private const string SptPatchSignature = "SPT.Custom.Patches.MemoryCollectionPatch:PatchPostfix";
+    private const string SptMemoryCollectionPatchType = "SPT.Custom.Patches.MemoryCollectionPatch";
+    private const string SptMemoryCollectionPatchMethod = "PatchPostfix";
     private const string InventoryGcHarmonyId = "com.odt.enginefixes.invgc";
 
     public static long SafetyCollectionsRun;
@@ -30,6 +36,7 @@ internal static class RaidGcController
     public static long InventorySlicesRun;
     public static long InventoryCyclesCompleted;
     public static bool InventoryTargetResolved { get; private set; }
+    public static bool WrappedSptMemoryCollectionPatch { get; private set; }
 
     private static ManualLogSource? _log;
     private static bool _initialized;
@@ -43,7 +50,7 @@ internal static class RaidGcController
     private static float _lastHeadroomCheckTime;
     private static int _externalEnabledUnchangedChecks;
 
-    // SPT.Custom MemoryCollectionPatch prefix state
+    // Inventory incremental GC hook state (SPT 4.1.6 MemoryCollectionPatch prefix or 4.1.7+ MenuTaskBar postfix)
     private static bool _inventoryWrapAttempted;
     private static Harmony? _invGcHarmony;
     private static long _invBaselineBytes;
@@ -73,7 +80,7 @@ internal static class RaidGcController
             return;
 
         if (!InventoryTargetResolved
-            && InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid > 0
+            && (IsServerMemorySettingsReady() || RuntimeGate.InRaid)
             && HasSufficientRam()
             && WantsInventoryGcWrap())
         {
@@ -115,7 +122,7 @@ internal static class RaidGcController
         // One-shot check once backend /client/settings populates EFT's RAM floor (25 GB) so a
         // pre-enabled PauseRaidGc config warns and annotates F12 in Main Menu rather than waiting
         // until raid entry.
-        if (!_ramThresholdChecked && InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid > 0)
+        if (!_ramThresholdChecked && IsServerMemorySettingsReady())
         {
             _ramThresholdChecked = true;
             if (IsPauseToggleUserRequested() && !HasSufficientRam())
@@ -251,7 +258,7 @@ internal static class RaidGcController
             NotifyInsufficientRamIfNeeded();
 
         if (!InventoryTargetResolved
-            && InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid > 0
+            && (IsServerMemorySettingsReady() || RuntimeGate.InRaid)
             && sufficientRam
             && WantsInventoryGcWrap())
         {
@@ -309,6 +316,7 @@ internal static class RaidGcController
         _lastGcCount = 0;
         ResetInventoryCycleState();
         _inventoryWrapAttempted = false;
+        WrappedSptMemoryCollectionPatch = false;
         _log = null;
         _initialized = false;
     }
@@ -364,9 +372,17 @@ internal static class RaidGcController
             && !RuntimeGate.IsUnavailable(Settings.CoordinateInventoryGc);
     }
 
+    private static bool IsServerMemorySettingsReady()
+    {
+        return InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid > 0
+            || Singleton<ClientSettingsConfig>.Instantiated;
+    }
+
     private static bool HasSufficientRam()
     {
-        return InGameMemoryManagement.CurrentMemorySize >= InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid;
+        return RaidGcMath.HasSufficientRam(
+            InGameMemoryManagement.CurrentMemorySize,
+            InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid);
     }
 
     private static void NotifyInsufficientRamIfNeeded()
@@ -374,14 +390,15 @@ internal static class RaidGcController
         if (_loggedInsufficientRam || Settings.PauseRaidGc == null)
             return;
 
-        int requiredGb = InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid;
-        if (requiredGb <= 0)
+        if (!IsServerMemorySettingsReady() && !RuntimeGate.InRaid)
             return;
 
+        int rawRequiredGb = InGameMemoryManagement.Settings.GigabytesRequiredToDisableGCDuringRaid;
         float detectedGb = InGameMemoryManagement.CurrentMemorySize;
-        if (detectedGb >= requiredGb)
+        if (RaidGcMath.HasSufficientRam(detectedGb, rawRequiredGb))
             return;
 
+        int requiredGb = RaidGcMath.ResolveMinimumRamGb(rawRequiredGb);
         _loggedInsufficientRam = true;
         string reason = $"requires >= {requiredGb} GB usable RAM (detected {detectedGb:F1} GB)";
         _log?.LogWarning($"[RaidGcController] PauseRaidGc {reason}; keeping normal GC active.");
@@ -395,8 +412,32 @@ internal static class RaidGcController
     }
 
     // =========================================================================
-    // Inventory Incremental GC Coordinator (SPT.Custom.MemoryCollectionPatch)
+    // Inventory Incremental GC Coordinator (SPT 4.1.6 MemoryCollectionPatch / 4.1.7+ MenuTaskBar)
     // =========================================================================
+
+    private static MethodInfo? FindActiveSptMemoryCollectionPostfix(MethodInfo menuScreenChanged)
+    {
+        Patches? patchInfo = Harmony.GetPatchInfo(menuScreenChanged);
+        if (patchInfo?.Postfixes == null)
+            return null;
+
+        for (int i = 0; i < patchInfo.Postfixes.Count; i++)
+        {
+            MethodInfo? method = patchInfo.Postfixes[i]?.PatchMethod;
+            if (method == null)
+                continue;
+            if (!string.Equals(method.Name, SptMemoryCollectionPatchMethod, StringComparison.Ordinal))
+                continue;
+            if (!string.Equals(method.DeclaringType?.FullName, SptMemoryCollectionPatchType, StringComparison.Ordinal))
+                continue;
+
+            ParameterInfo[] parameters = method.GetParameters();
+            if (parameters.Length == 1 && parameters[0].ParameterType == typeof(EEftScreenType))
+                return method;
+        }
+
+        return null;
+    }
 
     private static void TryWrapInventoryGc()
     {
@@ -405,39 +446,68 @@ internal static class RaidGcController
 
         try
         {
-            MethodInfo? sptPostfix = AccessTools.Method(
-                SptPatchSignature,
+            MethodInfo? menuScreenChanged = AccessTools.Method(
+                typeof(MenuTaskBar),
+                nameof(MenuTaskBar.OnScreenChanged),
                 new[] { typeof(EEftScreenType) });
 
-            if (sptPostfix == null)
+            if (menuScreenChanged == null)
             {
                 if (!_inventoryWrapAttempted && Settings.DetailedPatchLogging.Value)
-                    _log?.LogInfo($"[RaidGcController] Inventory GC hook deferred: {SptPatchSignature} not found.");
+                    _log?.LogInfo("[RaidGcController] Inventory GC hook deferred: MenuTaskBar.OnScreenChanged(EEftScreenType) not found.");
                 _inventoryWrapAttempted = true;
                 return;
             }
 
-            MethodInfo? ourPrefix = AccessTools.Method(
+            // Inspect live Harmony postfixes on MenuTaskBar.OnScreenChanged instead of probing
+            // SPT.Custom.Patches.MemoryCollectionPatch directly (avoids spurious HarmonyX warnings on
+            // SPT 4.1.7+ where PatchPostfix has 0 parameters and detects if another mod disabled it on 4.1.6).
+            MethodInfo? sptPostfix = FindActiveSptMemoryCollectionPostfix(menuScreenChanged);
+            if (sptPostfix != null)
+            {
+                MethodInfo? ourPrefix = AccessTools.Method(
+                    typeof(RaidGcController),
+                    nameof(MemoryCollectionPatchPrefix));
+                if (ourPrefix == null)
+                    return;
+
+                Harmony harmony = new Harmony(InventoryGcHarmonyId);
+                harmony.Patch(
+                    sptPostfix,
+                    prefix: new HarmonyMethod(ourPrefix));
+
+                _invGcHarmony = harmony;
+                WrappedSptMemoryCollectionPatch = true;
+                _lastGcCount = GC.CollectionCount(0);
+                InventoryTargetResolved = true;
+                _inventoryWrapAttempted = true;
+
+                if (Settings.DetailedPatchLogging.Value)
+                    _log?.LogInfo("[RaidGcController] Prefixed active SPT.Custom MemoryCollectionPatch.PatchPostfix for 20 ms Manual inventory GC slices.");
+                return;
+            }
+
+            // SPT 4.1.7+ (or SPT 4.1.6 with MemoryCollectionPatch disabled): postfix MenuTaskBar.OnScreenChanged
+            // directly so opt-in PauseRaidGc still gets bounded Manual inventory slices.
+            MethodInfo? ourPostfix = AccessTools.Method(
                 typeof(RaidGcController),
-                nameof(MemoryCollectionPatchPrefix));
-            if (ourPrefix == null)
+                nameof(MenuTaskBarOnScreenChangedPostfix));
+            if (ourPostfix == null)
                 return;
 
-            // Prefix SPT.Custom.Patches.MemoryCollectionPatch.PatchPostfix directly instead of
-            // globally unpatching MenuTaskBar.OnScreenChanged, so other mods that hook or prefix
-            // MemoryCollectionPatch compose cleanly via Harmony priority and __runOriginal.
-            Harmony harmony = new Harmony(InventoryGcHarmonyId);
-            harmony.Patch(
-                sptPostfix,
-                prefix: new HarmonyMethod(ourPrefix));
+            Harmony directHarmony = new Harmony(InventoryGcHarmonyId);
+            directHarmony.Patch(
+                menuScreenChanged,
+                postfix: new HarmonyMethod(ourPostfix));
 
-            _invGcHarmony = harmony;
+            _invGcHarmony = directHarmony;
+            WrappedSptMemoryCollectionPatch = false;
             _lastGcCount = GC.CollectionCount(0);
             InventoryTargetResolved = true;
             _inventoryWrapAttempted = true;
 
             if (Settings.DetailedPatchLogging.Value)
-                _log?.LogInfo("[RaidGcController] Prefixed SPT.Custom MemoryCollectionPatch.PatchPostfix for 20 ms Manual inventory GC slices.");
+                _log?.LogInfo("[RaidGcController] Postfixed MenuTaskBar.OnScreenChanged (SPT 4.1.7+ mode) for 20 ms Manual inventory GC slices.");
         }
         catch (Exception ex)
         {
@@ -453,11 +523,12 @@ internal static class RaidGcController
         }
         catch (Exception ex)
         {
-            _log?.LogWarning($"[RaidGcController] Error unpatching SPT MemoryCollectionPatch prefix on shutdown: {ex.Message}");
+            _log?.LogWarning($"[RaidGcController] Error unpatching inventory GC hook on shutdown: {ex.Message}");
         }
         finally
         {
             _invGcHarmony = null;
+            WrappedSptMemoryCollectionPatch = false;
             InventoryTargetResolved = false;
         }
     }
@@ -604,6 +675,24 @@ internal static class RaidGcController
             return false;
         }
 
+        return HandleInventoryScreenChanged(eftScreenType, isLegacySptWrap: true, nameof(MemoryCollectionPatchPrefix));
+    }
+
+    private static void MenuTaskBarOnScreenChangedPostfix(EEftScreenType eftScreenType)
+    {
+        HandleInventoryScreenChanged(eftScreenType, isLegacySptWrap: false, nameof(MenuTaskBarOnScreenChangedPostfix));
+    }
+
+    /// <summary>
+    /// Shared inventory-open incremental GC handler. Returns true to let a wrapped SPT 4.1.6
+    /// MemoryCollectionPatch run (when EngineFixes is not actively controlling paused raid GC),
+    /// or false when handled/suppressed. Ignored by the SPT 4.1.7+ MenuTaskBar postfix.
+    /// </summary>
+    private static bool HandleInventoryScreenChanged(
+        EEftScreenType eftScreenType,
+        bool isLegacySptWrap,
+        string callerSite)
+    {
         if (eftScreenType != EEftScreenType.Inventory)
         {
             _inInventoryScreen = false;
@@ -642,8 +731,11 @@ internal static class RaidGcController
                 if (!_loggedNonIncrementalGc)
                 {
                     _loggedNonIncrementalGc = true;
+                    string detail = isLegacySptWrap
+                        ? "suppressing SPT inventory GC re-enable"
+                        : "skipping incremental inventory GC slices";
                     _log?.LogInfo(
-                        "[RaidGcController] Non-incremental GC mode detected (e.g. gc-max-time-slice=0 in boot.config); suppressing SPT inventory GC re-enable so PauseRaidGc remains active.");
+                        $"[RaidGcController] Non-incremental GC mode detected (e.g. gc-max-time-slice=0 in boot.config); {detail} so PauseRaidGc remains active.");
                 }
                 return false;
             }
@@ -708,7 +800,7 @@ internal static class RaidGcController
         catch (Exception ex)
         {
             ResetInventoryCycleState();
-            RuntimeGate.Fail(Settings.CoordinateInventoryGc, ex, nameof(MemoryCollectionPatchPrefix));
+            RuntimeGate.Fail(Settings.CoordinateInventoryGc, ex, callerSite);
             return true;
         }
     }

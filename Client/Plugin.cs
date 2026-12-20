@@ -28,6 +28,7 @@ namespace EngineFixes;
 [BepInDependency(BotSpawnOpt.BotLoadingFreezeFixGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(FikaCoreGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(SptCustomGuid, BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency(SptSinglePlayerGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(OpticFixes.DerpGuid, BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency(PhysicsGateOpt.DoorDashGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
@@ -41,6 +42,7 @@ public sealed class Plugin : BaseUnityPlugin
     private const string FikaCoreGuid = "com.fika.core";
     private const string FikaHeadlessGuid = "com.fika.headless";
     private const string SptCustomGuid = "com.SPT.custom";
+    private const string SptSinglePlayerGuid = "com.SPT.singleplayer";
 
     internal static ManualLogSource LogSource { get; private set; } = null!;
 

@@ -1142,6 +1142,28 @@ internal static class Program
         Assert(RaidGcMath.ClampHeadroomGb(4) == 4, "clamp 4");
         Assert(RaidGcMath.ClampHeadroomGb(99) == 32, "clamp 99");
 
+        // Usable-RAM floor resolution (SPT 4.1.6 25 GB, SPT 4.1.7 int.MaxValue sentinel, custom floors)
+        Assert(RaidGcMath.ResolveMinimumRamGb(0) == RaidGcMath.DefaultMinimumRamGb, "unset 0 falls back to 25 GB");
+        Assert(RaidGcMath.ResolveMinimumRamGb(-1) == RaidGcMath.DefaultMinimumRamGb, "negative falls back to 25 GB");
+        Assert(RaidGcMath.ResolveMinimumRamGb(25) == 25, "SPT 4.1.6 25 GB floor preserved");
+        Assert(RaidGcMath.ResolveMinimumRamGb(48) == 48, "custom 48 GB server floor preserved");
+        Assert(RaidGcMath.ResolveMinimumRamGb(RaidGcMath.MaxPlausibleServerRamFloorGb) == RaidGcMath.MaxPlausibleServerRamFloorGb, "max plausible floor preserved");
+        Assert(RaidGcMath.ResolveMinimumRamGb(RaidGcMath.MaxPlausibleServerRamFloorGb + 1) == RaidGcMath.DefaultMinimumRamGb, "implausibly high floor falls back to 25 GB");
+        Assert(RaidGcMath.ResolveMinimumRamGb(int.MaxValue) == RaidGcMath.DefaultMinimumRamGb, "SPT 4.1.7 int.MaxValue sentinel falls back to 25 GB");
+
+        Assert(!RaidGcMath.HasSufficientRam(15.8f, 25), "16 GB PC blocked on 4.1.6");
+        Assert(!RaidGcMath.HasSufficientRam(15.8f, int.MaxValue), "16 GB PC blocked on 4.1.7");
+        Assert(!RaidGcMath.HasSufficientRam(19.8f, int.MaxValue), "24 GB UMA handheld blocked on 4.1.7");
+        Assert(RaidGcMath.HasSufficientRam(25.0f, int.MaxValue), "exact 25 GB floor allowed on 4.1.7");
+        Assert(RaidGcMath.HasSufficientRam(31.5f, int.MaxValue), "32 GB PC allowed on 4.1.7");
+        Assert(RaidGcMath.HasSufficientRam(63.1f, int.MaxValue), "64 GB PC allowed on 4.1.7");
+        Assert(!RaidGcMath.HasSufficientRam(31.5f, 48), "32 GB PC respects custom 48 GB server floor");
+        Assert(RaidGcMath.HasSufficientRam(63.1f, 0), "64 GB PC allowed if server threshold is 0");
+        Assert(!RaidGcMath.HasSufficientRam(15.8f, 0), "16 GB PC blocked even if server threshold is 0");
+        Assert(!RaidGcMath.HasSufficientRam(float.NaN, 25), "NaN RAM fails closed");
+        Assert(!RaidGcMath.HasSufficientRam(float.PositiveInfinity, 25), "Inf RAM fails closed");
+        Assert(!RaidGcMath.HasSufficientRam(0f, 25), "0 GB RAM fails closed");
+
         long gb = 1024L * 1024L * 1024L;
         Assert(!RaidGcMath.ShouldForceSafetyCollect(3L * gb, 0, 4), "below 4 GB");
         Assert(RaidGcMath.ShouldForceSafetyCollect(4L * gb, 0, 4), "at 4 GB");
@@ -2554,6 +2576,31 @@ internal static class Program
             return string.IsNullOrEmpty(ns) ? name : ns + "." + name;
         }
 
+        public bool HasMethod(string typeName, string methodName, int? paramCount = null)
+        {
+            if (!_types.TryGetValue(typeName, out TypeDefinitionHandle h))
+                return false;
+            TypeDefinition td = _mr.GetTypeDefinition(h);
+            foreach (MethodDefinitionHandle mh in td.GetMethods())
+            {
+                MethodDefinition md = _mr.GetMethodDefinition(mh);
+                if (_mr.GetString(md.Name) != methodName)
+                    continue;
+                if (paramCount.HasValue)
+                {
+                    BlobReader sig = _mr.GetBlobReader(md.Signature);
+                    SignatureHeader header = sig.ReadSignatureHeader();
+                    if (header.IsGeneric)
+                        sig.ReadCompressedInteger();
+                    int pCount = sig.ReadCompressedInteger();
+                    if (pCount != paramCount.Value)
+                        continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
         public void RequireMethod(string typeName, string methodName, int? paramCount = null, string[]? paramNames = null)
         {
             Assert(_types.TryGetValue(typeName, out TypeDefinitionHandle h), $"Missing type {typeName} in {Name}");
@@ -2897,7 +2944,11 @@ internal static class Program
         CheckM(asmCSharp, "EFT.Vaulting.VaultingComponent", "DoVaultingTick", 0);
         CheckM(asmCSharp, "EFT.Vaulting.Models.ObstacleCalculatorModel", "CalculateMainObstacle", 1);
         CheckM(asmCSharp, "EFT.Vaulting.Models.ObstacleCalculatorModel", "Clear", 0);
-        CheckM(sptCustom, "SPT.Custom.Patches.MemoryCollectionPatch", "PatchPostfix", 1);
+        CheckM(asmCSharp, "EFT.UI.MenuTaskBar", "OnScreenChanged", 1, new[] { "eftScreenType" });
+        Assert(
+            sptCustom.HasMethod("SPT.Custom.Patches.MemoryCollectionPatch", "PatchPostfix", 1)
+                || sptCustom.HasMethod("SPT.Custom.Patches.MemoryCollectionPatch", "PatchPostfix", 0),
+            "Missing method SPT.Custom.Patches.MemoryCollectionPatch.PatchPostfix(0 or 1 params) in spt-custom.dll");
         CheckF(asmCSharp, "EFT.UI.Screens.EftScreenManager", "_instance");
 
         // AssetPoolFixes (ObjectsFactory.Pools leak & cross-raid retention fixes)
@@ -4011,6 +4062,15 @@ internal static class Program
             "RaidGcController.Init must not eagerly wrap SPT.Custom.MemoryCollectionPatch");
         Assert(gcSrc.Contains("WantsInventoryGcWrap()"),
             "RaidGcController must lazily wrap MemoryCollectionPatch via WantsInventoryGcWrap()");
+        Assert(gcSrc.Contains("RaidGcMath.HasSufficientRam(") && gcSrc.Contains("RaidGcMath.ResolveMinimumRamGb("),
+            "RaidGcController must resolve usable-RAM floor via RaidGcMath (guards SPT 4.1.7 int.MaxValue sentinel)");
+        Assert(gcSrc.Contains("nameof(MenuTaskBar.OnScreenChanged)") && gcSrc.Contains("nameof(MenuTaskBarOnScreenChangedPostfix)"),
+            "RaidGcController must fall back to postfixing MenuTaskBar.OnScreenChanged on SPT 4.1.7+ where MemoryCollectionPatch is disabled/stubbed");
+        Assert(gcSrc.Contains("Harmony.GetPatchInfo(menuScreenChanged)"),
+            "RaidGcController must detect active SPT MemoryCollectionPatch via Harmony.GetPatchInfo (no spurious HarmonyX warning)");
+        string botSpawnSrc = File.ReadAllText(Path.Combine(systemsDir, "BotSpawnOpt.cs"));
+        Assert(botSpawnSrc.Contains("SPT.SinglePlayer.Patches.RaidFix.DebugBotDataFileCheckPatch") && botSpawnSrc.Contains("Harmony.GetPatchInfo(load)"),
+            "BotSpawnOpt must yield DebugBotData.Load to active SPT 4.1.7+ DebugBotDataFileCheckPatch via Harmony.GetPatchInfo");
 
         // 2. Track 1 P2 #1-#3: Plugin.MarkHeadlessSkippedConfigs covers Headless-skipped AudioLoadingBatchSize,
         //    KeepTransformSyncAfterDeath, and all 14 dependent tuning sliders.

@@ -20,7 +20,7 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <SptVersion>4.1.6</SptVersion>
+    <SptVersion>4.1.7</SptVersion>
 
     <SptPath Condition="'$(SptPath)' == '' and '$(SPT_PATH)' != ''">$(SPT_PATH)</SptPath>
     <SptPath Condition="'$(SptPath)' == ''">C:\Games\SPT</SptPath>
