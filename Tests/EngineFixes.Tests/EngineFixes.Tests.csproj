@@ -31,6 +31,7 @@
     <Compile Include="..\..\Client\Systems\JobBudgetMath.cs" Link="Shared\JobBudgetMath.cs" />
     <Compile Include="..\..\Client\Systems\AudioLoadingMath.cs" Link="Shared\AudioLoadingMath.cs" />
     <Compile Include="..\..\Client\Systems\BotSpawnPolicy.cs" Link="Shared\BotSpawnPolicy.cs" />
+    <Compile Include="..\..\Client\Systems\ItemDatabasePolicy.cs" Link="Shared\ItemDatabasePolicy.cs" />
     <Compile Include="..\..\Client\Systems\FrameCapPolicy.cs" Link="Shared\FrameCapPolicy.cs" />
     <Compile Include="..\..\Client\Systems\SceneSchedulePolicy.cs" Link="Shared\SceneSchedulePolicy.cs" />
     <Compile Include="..\..\Client\Core\LoadingScopeCore.cs" Link="Shared\LoadingScopeCore.cs" />

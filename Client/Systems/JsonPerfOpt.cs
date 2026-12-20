@@ -106,6 +106,8 @@ internal static class JsonPerfOpt
     private static readonly object _liveSlicesLock = new();
     private static readonly List<WeakReference<UnparsedData>> _liveSlices = new();
 
+    internal static bool ParseResponseHooked => _envelopePatched;
+
     public static void Init(Harmony harmony, ManualLogSource log)
     {
         if (_initialized)
@@ -526,9 +528,15 @@ internal static class JsonPerfOpt
     // 2. Zero-DOM JsonResponse Envelope Slicing
     // -------------------------------------------------------------------------
 
-    private static void ParseResponseToTextPostfix(string? __result)
+    private static void ParseResponseToTextPostfix(BackendRequestParams? __0, string? __result)
     {
-        if (!_envelopeOn || string.IsNullOrEmpty(__result) || __result!.Length < 32)
+        if (string.IsNullOrEmpty(__result))
+            return;
+
+        if (__0 != null && string.Equals(__0.BackendMethod, "/client/items", StringComparison.Ordinal))
+            ItemDatabaseOpt.ObserveVanillaItemsResponse(__result);
+
+        if (!_envelopeOn || __result!.Length < 32)
             return;
 
         _taggedResponses.GetValue(__result, static _ => EnvelopeTagInstance);

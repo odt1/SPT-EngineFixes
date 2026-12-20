@@ -228,6 +228,7 @@ public sealed class Plugin : BaseUnityPlugin
             BundleLoadOpt.Init(_harmony, Logger);
             SceneLoadOpt.Init(_harmony, Logger);
             BotSpawnOpt.Init(_harmony, Logger);
+            ItemDatabaseOpt.Init(_harmony, Logger);
             if (!isHeadless)
             {
                 JobBudgetOpt.Init(_harmony, Logger);
@@ -274,6 +275,7 @@ public sealed class Plugin : BaseUnityPlugin
             SafeCleanup(AudioLoadingOpt.Shutdown);
             SafeCleanup(JobBudgetOpt.Shutdown);
         }
+        SafeCleanup(ItemDatabaseOpt.Shutdown);
         SafeCleanup(BotSpawnOpt.Shutdown);
         SafeCleanup(SceneLoadOpt.Shutdown);
         SafeCleanup(BundleLoadOpt.Shutdown);
@@ -807,6 +809,7 @@ public sealed class Plugin : BaseUnityPlugin
         SafeStaticStep("LoadingFixes.Apply", LoadingFixes.Apply);
         SafeStaticStep("BundleLoadOpt.Apply", BundleLoadOpt.Apply);
         SafeStaticStep("BotSpawnOpt.Apply", BotSpawnOpt.Apply);
+        SafeStaticStep("ItemDatabaseOpt.Apply", ItemDatabaseOpt.Apply);
         if (!RuntimeGate.IsHeadless)
         {
             SafeStaticStep("AudioLoadingOpt.Apply", AudioLoadingOpt.Apply);
@@ -901,6 +904,17 @@ public sealed class Plugin : BaseUnityPlugin
             return;
 
         CheckFuckTheseFxCompatibility();
+        CheckSptSpeedupsCompatibility();
+    }
+
+    private void CheckSptSpeedupsCompatibility()
+    {
+        ItemDatabaseOpt.CheckAndYieldToSpeedups();
+        BotSpawnOpt.CheckAndYieldSinglePassToSpeedups();
+        if (Chainloader.PluginInfos.ContainsKey(ItemDatabaseOpt.SptSpeedupsGuid) && Settings.DetailedPatchLogging.Value)
+        {
+            Logger.LogInfo("[Plugin] Detected SPT Speedups (com.kaz.speedups); yielding item database reuse and single-pass memory cleanup to it.");
+        }
     }
 
     private void CheckFuckTheseFxCompatibility()
@@ -1002,6 +1016,7 @@ public sealed class Plugin : BaseUnityPlugin
                 SafeCleanup(AudioLoadingOpt.Shutdown);
                 SafeCleanup(JobBudgetOpt.Shutdown);
             }
+            SafeCleanup(ItemDatabaseOpt.Shutdown);
             SafeCleanup(BotSpawnOpt.Shutdown);
             SafeCleanup(SceneLoadOpt.Shutdown);
             SafeCleanup(BundleLoadOpt.Shutdown);
