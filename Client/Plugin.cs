@@ -148,7 +148,7 @@ public sealed class Plugin : BaseUnityPlugin
                 || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null;
             RuntimeGate.SetEnvironment(fikaInstalled, isHeadless);
 
-            BuildVerifier.Probe(Logger);
+            BuildVerifier.Probe(Logger, probeMetaXrAudio: !isHeadless);
             NativeBridge.Init(Logger);
             NativePatchEngine.Init(Logger);
             if (!isHeadless)

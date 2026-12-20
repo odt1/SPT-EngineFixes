@@ -76,6 +76,14 @@ internal static class MetaXrAudioTests
             && pluginSrc.Contains("BuildVerifier.MetaXrAudioMatched", StringComparison.Ordinal),
             "Plugin.cs missing MetaXrAudioPatches Init/Apply/ReconcilePostBatch/Shutdown/Unavailable wiring");
 
+        // Verify BuildVerifier.cs stays Preloader-compatible (no RuntimeGate / UnityEngine references)
+        // and Plugin.cs disables MetaXR probing on Headless.
+        string buildVerifierSrc = File.ReadAllText(Path.Combine(repoRoot, "Client", "Core", "BuildVerifier.cs"));
+        Assert(!buildVerifierSrc.Contains("RuntimeGate", StringComparison.Ordinal),
+            "BuildVerifier.cs is linked into EngineFixes.Preloader and must not reference RuntimeGate");
+        Assert(pluginSrc.Contains("BuildVerifier.Probe(Logger, probeMetaXrAudio: !isHeadless);", StringComparison.Ordinal),
+            "Plugin.cs must pass probeMetaXrAudio: !isHeadless to BuildVerifier.Probe");
+
         // Verify MetaXrAudioPatches uses global gating (active in Menu, Hideout, and Raid - fixes Hideout Cat too!)
         // and stays strictly dormant on FIKA Headless.
         Assert(patchSrc.Contains("RuntimeGate.IsHeadless", StringComparison.Ordinal)

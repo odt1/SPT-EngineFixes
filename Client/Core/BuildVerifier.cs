@@ -51,7 +51,7 @@ internal static class BuildVerifier
     public static string? MetaXrAudioPdbId { get; private set; }
     public static bool MetaXrAudioMatched { get; private set; }
 
-    public static void Probe(ManualLogSource log)
+    public static void Probe(ManualLogSource log, bool probeMetaXrAudio = true)
     {
         UnityPlayerBase = GetModuleHandleW("UnityPlayer.dll");
         if (UnityPlayerBase != IntPtr.Zero && TryReadInMemoryRsds(UnityPlayerBase, out string? uId, out uint uSize, out uint uStamp))
@@ -93,7 +93,7 @@ internal static class BuildVerifier
             log.LogWarning("[BuildVerifier] mono-2.0-bdwgc.dll RSDS header not found; Mono native patches disabled.");
         }
 
-        if (RuntimeGate.IsHeadless)
+        if (!probeMetaXrAudio)
         {
             MetaXrAudioBase = IntPtr.Zero;
             MetaXrAudioImageSize = 0;
