@@ -268,6 +268,7 @@ internal static class Program
         Run("AreaLightBatchPolicy defers ShadowRendererToDraw lights & requests trailing ClearStencil(192)", AreaLightBatchTests.TestShadowRendererDeferredAndTrailingStencilRestore);
         Run("AreaLightBatchPolicy preserves OrderSeq after swap-remove & restores normal lights first", AreaLightBatchTests.TestOrderSeqStabilityAfterSwapRemoveAndRestore);
         Run("AreaLightBatchPolicy source-renderer state machine restores in 0 frames without overriding external culls", AreaLightBatchTests.TestSourceRendererStateMachine);
+        Run("AreaLightBatchPolicy NaN-safe float cache equality prevents degenerate matrix rebuild storms", AreaLightBatchTests.TestNanSafeCacheFloatEquality);
         Run("AreaLightBatchOpt source invariants (stencil restore, forward restore, no static Unity refs)", () => AreaLightBatchTests.TestAreaLightBatchOptSourceInvariants(FindRepoRoot()));
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
         Run("Folded FTFX optimizations math, embedded shader, live PE contracts & IL manipulators", () => FtfxFoldedOptTests.Run(FindRepoRoot(), ResolveSptPath()));

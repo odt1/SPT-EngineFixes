@@ -1224,18 +1224,39 @@ internal static class AreaLightBatchOpt
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool MatrixEquals(in Matrix4x4 a, in Matrix4x4 b)
     {
-        return a.m00 == b.m00 && a.m01 == b.m01 && a.m02 == b.m02 && a.m03 == b.m03
-            && a.m10 == b.m10 && a.m11 == b.m11 && a.m12 == b.m12 && a.m13 == b.m13
-            && a.m20 == b.m20 && a.m21 == b.m21 && a.m22 == b.m22 && a.m23 == b.m23;
+        return AreaLightBatchPolicy.FloatEquals(a.m00, b.m00)
+            && AreaLightBatchPolicy.FloatEquals(a.m01, b.m01)
+            && AreaLightBatchPolicy.FloatEquals(a.m02, b.m02)
+            && AreaLightBatchPolicy.FloatEquals(a.m03, b.m03)
+            && AreaLightBatchPolicy.FloatEquals(a.m10, b.m10)
+            && AreaLightBatchPolicy.FloatEquals(a.m11, b.m11)
+            && AreaLightBatchPolicy.FloatEquals(a.m12, b.m12)
+            && AreaLightBatchPolicy.FloatEquals(a.m13, b.m13)
+            && AreaLightBatchPolicy.FloatEquals(a.m20, b.m20)
+            && AreaLightBatchPolicy.FloatEquals(a.m21, b.m21)
+            && AreaLightBatchPolicy.FloatEquals(a.m22, b.m22)
+            && AreaLightBatchPolicy.FloatEquals(a.m23, b.m23);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool MatrixEqualsFull(in Matrix4x4 a, in Matrix4x4 b)
     {
-        return a.m00 == b.m00 && a.m01 == b.m01 && a.m02 == b.m02 && a.m03 == b.m03
-            && a.m10 == b.m10 && a.m11 == b.m11 && a.m12 == b.m12 && a.m13 == b.m13
-            && a.m20 == b.m20 && a.m21 == b.m21 && a.m22 == b.m22 && a.m23 == b.m23
-            && a.m30 == b.m30 && a.m31 == b.m31 && a.m32 == b.m32 && a.m33 == b.m33;
+        return AreaLightBatchPolicy.FloatEquals(a.m00, b.m00)
+            && AreaLightBatchPolicy.FloatEquals(a.m01, b.m01)
+            && AreaLightBatchPolicy.FloatEquals(a.m02, b.m02)
+            && AreaLightBatchPolicy.FloatEquals(a.m03, b.m03)
+            && AreaLightBatchPolicy.FloatEquals(a.m10, b.m10)
+            && AreaLightBatchPolicy.FloatEquals(a.m11, b.m11)
+            && AreaLightBatchPolicy.FloatEquals(a.m12, b.m12)
+            && AreaLightBatchPolicy.FloatEquals(a.m13, b.m13)
+            && AreaLightBatchPolicy.FloatEquals(a.m20, b.m20)
+            && AreaLightBatchPolicy.FloatEquals(a.m21, b.m21)
+            && AreaLightBatchPolicy.FloatEquals(a.m22, b.m22)
+            && AreaLightBatchPolicy.FloatEquals(a.m23, b.m23)
+            && AreaLightBatchPolicy.FloatEquals(a.m30, b.m30)
+            && AreaLightBatchPolicy.FloatEquals(a.m31, b.m31)
+            && AreaLightBatchPolicy.FloatEquals(a.m32, b.m32)
+            && AreaLightBatchPolicy.FloatEquals(a.m33, b.m33);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1286,11 +1307,14 @@ internal static class AreaLightBatchOpt
         uint flagsAndPass = BuildFlagsAndPass(area);
         if (snap.InstanceId != instanceId
             || snap.FlagsAndPass != flagsAndPass
-            || snap.Intensity != intensity
-            || snap.Color.r != color.r || snap.Color.g != color.g || snap.Color.b != color.b || snap.Color.a != color.a
-            || snap.SpecularScale != area.m_SpecularScale
-            || snap.Hardness != area.m_Hardness
-            || snap.AtanFov != area._atanFov
+            || !AreaLightBatchPolicy.FloatEquals(snap.Intensity, intensity)
+            || !AreaLightBatchPolicy.FloatEquals(snap.Color.r, color.r)
+            || !AreaLightBatchPolicy.FloatEquals(snap.Color.g, color.g)
+            || !AreaLightBatchPolicy.FloatEquals(snap.Color.b, color.b)
+            || !AreaLightBatchPolicy.FloatEquals(snap.Color.a, color.a)
+            || !AreaLightBatchPolicy.FloatEquals(snap.SpecularScale, area.m_SpecularScale)
+            || !AreaLightBatchPolicy.FloatEquals(snap.Hardness, area.m_Hardness)
+            || !AreaLightBatchPolicy.FloatEquals(snap.AtanFov, area._atanFov)
             || !ReferenceEquals(snap.Cube, cube)
             || !ReferenceEquals(snap.ProxyMaterial, proxyMat))
         {
@@ -1299,8 +1323,12 @@ internal static class AreaLightBatchOpt
 
         Vector3 pos = area.vector3_3;
         Vector3 dir = area.vector3_4;
-        if (snap.LightPos.x != pos.x || snap.LightPos.y != pos.y || snap.LightPos.z != pos.z
-            || snap.LightDir.x != dir.x || snap.LightDir.y != dir.y || snap.LightDir.z != dir.z)
+        if (!AreaLightBatchPolicy.FloatEquals(snap.LightPos.x, pos.x)
+            || !AreaLightBatchPolicy.FloatEquals(snap.LightPos.y, pos.y)
+            || !AreaLightBatchPolicy.FloatEquals(snap.LightPos.z, pos.z)
+            || !AreaLightBatchPolicy.FloatEquals(snap.LightDir.x, dir.x)
+            || !AreaLightBatchPolicy.FloatEquals(snap.LightDir.y, dir.y)
+            || !AreaLightBatchPolicy.FloatEquals(snap.LightDir.z, dir.z))
         {
             return false;
         }
@@ -1315,7 +1343,7 @@ internal static class AreaLightBatchOpt
 
         if (area.bool_1)
         {
-            if (snap.ShadowFeather != area.ShadowFeather
+            if (!AreaLightBatchPolicy.FloatEquals(snap.ShadowFeather, area.ShadowFeather)
                 || !ReferenceEquals(snap.ShadowCubePlanesRef, area._shadowCubePlanes)
                 || snap.ShadowPlanesHash != HashVector4Array(area._shadowCubePlanes))
             {
@@ -1325,7 +1353,7 @@ internal static class AreaLightBatchOpt
 
         if (area.bool_2)
         {
-            if (snap.InvertedShadowFeather != area.InvertedShadowFeather
+            if (!AreaLightBatchPolicy.FloatEquals(snap.InvertedShadowFeather, area.InvertedShadowFeather)
                 || !ReferenceEquals(snap.InvertedShadowCubePlanesRef, area._invertedShadowCubePlanes)
                 || snap.InvertedShadowPlanesHash != HashVector4Array(area._invertedShadowCubePlanes))
             {

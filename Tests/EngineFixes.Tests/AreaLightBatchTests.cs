@@ -177,6 +177,28 @@ internal static class AreaLightBatchTests
     }
 
     /// <summary>
+    /// Verifies NaN-safe float cache equality so degenerate vanilla AreaLight matrices
+    /// (such as Labs Hangar AreaLight (57) and negative (172), whose matrix4x4_3 row 2 is NaN)
+    /// match steady-state cached CommandBuffers instead of rebuilding 100% of frames.
+    /// </summary>
+    public static void TestNanSafeCacheFloatEquality()
+    {
+        float posQuietNan = BitConverter.Int32BitsToSingle(0x7FC00000);
+        float negQuietNan = BitConverter.Int32BitsToSingle(unchecked((int)0xFFC00001));
+
+        Assert(AreaLightBatchPolicy.FloatEquals(1.25f, 1.25f), "Equal finite floats must match");
+        Assert(!AreaLightBatchPolicy.FloatEquals(1.25f, 1.5f), "Different finite floats must not match");
+        Assert(AreaLightBatchPolicy.FloatEquals(0f, -0f), "+0f and -0f must match");
+        Assert(AreaLightBatchPolicy.FloatEquals(float.PositiveInfinity, float.PositiveInfinity), "+Inf == +Inf must match");
+        Assert(!AreaLightBatchPolicy.FloatEquals(float.PositiveInfinity, float.NegativeInfinity), "+Inf != -Inf");
+        Assert(AreaLightBatchPolicy.FloatEquals(float.NaN, float.NaN), "NaN == NaN must match for steady-state cache");
+        Assert(AreaLightBatchPolicy.FloatEquals(posQuietNan, negQuietNan), "Distinct quiet NaN payloads must match");
+        Assert(!AreaLightBatchPolicy.FloatEquals(float.NaN, 0f), "NaN must not match 0f");
+        Assert(!AreaLightBatchPolicy.FloatEquals(0f, float.NaN), "0f must not match NaN");
+        Assert(!AreaLightBatchPolicy.FloatEquals(float.NaN, float.PositiveInfinity), "NaN must not match +Inf");
+    }
+
+    /// <summary>
     /// Source invariants guarding against regressions in AreaLightBatchOpt.cs:
     /// no reverse-order PreCull restoration, trailing ClearStencil(192) present, owned fallback
     /// ClearStencil assets disposed on CameraBatchState.Dispose, and zero static Unity refs.
@@ -201,6 +223,8 @@ internal static class AreaLightBatchTests
             "CameraBatchState.Dispose must release any owned fallback ClearStencil Material/Mesh");
         Assert(src.Contains("CachedHasTrailingClearStencil", StringComparison.Ordinal),
             "Steady-state cache key must include trailing ClearStencil state");
+        Assert(src.Contains("AreaLightBatchPolicy.FloatEquals", StringComparison.Ordinal),
+            "MatrixEqualsFull and SnapshotMatches must use NaN-safe AreaLightBatchPolicy.FloatEquals");
         Assert(src.Contains("_inPreCull", StringComparison.Ordinal),
             "OnCameraPreCull must guard static scratch buffers against re-entrant Camera.onPreCull callbacks");
         Assert(!Regex.IsMatch(src, @"(?:private|internal|public)\s+static\s+(?:readonly\s+)?(?:Material|Mesh|Shader|Camera|AreaLightManager)\??\s+[A-Za-z_]"),

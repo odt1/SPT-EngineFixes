@@ -108,6 +108,19 @@ internal static class AreaLightBatchPolicy
     internal static bool NeedsTrailingStencilRestore(int shadowRendererCount) => shadowRendererCount > 0;
 
     /// <summary>
+    /// NaN-safe float equality for steady-state CommandBuffer cache matching.
+    /// Treats matching finite/infinite values as equal (+0 == -0) and treats NaN == NaN as equal
+    /// so degenerate vanilla matrices (e.g. AreaLight.matrix4x4_3 row 2 = NaN on non-shadowed
+    /// lights such as Labs Hangar AreaLight (57) and negative (172)) do not force 100% per-frame
+    /// CommandBuffer rebuilds.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool FloatEquals(float a, float b)
+    {
+        return a == b || (float.IsNaN(a) && float.IsNaN(b));
+    }
+
+    /// <summary>
     /// Classifies whether an AreaLight will execute DrawRenderer(ShadowRendererToDraw, ShadowRendererMaterial).
     /// Before AreaLight.CalculateDefaultValues() runs (defaultsInitialized == false), bool_3 has not been
     /// populated yet, so live renderer + material presence determines classification.
