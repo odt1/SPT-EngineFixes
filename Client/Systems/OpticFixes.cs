@@ -725,7 +725,30 @@ internal static class OpticFixes
         ref bool __result,
         bool __runOriginal)
     {
-        if (!__runOriginal || !_active || !RuntimeGate.GateDisableOpticSsr)
+        if (!__runOriginal)
+        {
+            // A higher-priority mod (e.g. ReflectSix re-enabled mid-ADS) already took over this camera;
+            // clear our prior suppression state once so re-enabling vanilla SSR later resets history cleanly.
+            if (_opticSsrSuppressedOnCam)
+            {
+                try
+                {
+                    Camera? opticCam = CameraManager.Exist ? CameraManager.Instance?.OpticCameraManager?.Camera : null;
+                    if (opticCam != null && context != null && ReferenceEquals(context.camera, opticCam))
+                    {
+                        _opticSsrSuppressedOnCam = false;
+                        ResetOpticSsrHistorySafe();
+                    }
+                }
+                catch
+                {
+                    _opticSsrSuppressedOnCam = false;
+                }
+            }
+            return true;
+        }
+
+        if (!_active || !RuntimeGate.GateDisableOpticSsr)
             return true;
 
         try
