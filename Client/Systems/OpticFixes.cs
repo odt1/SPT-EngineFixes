@@ -55,6 +55,7 @@ internal static class OpticFixes
 {
     internal const string DerpGuid = "com.Shibatsu.DynamicExternalResolution";
     internal const string FtfxGuid = "com.rootdarkarchon.fuckthesefx";
+    internal const string ReflectSixGuid = "com.matsix.reflectsix";
 
     private const string PrimaryDepthShaderName = "Custom/DepthWriter";
     private const string InternalColoredShaderName = "Hidden/Internal-Colored";
@@ -115,13 +116,23 @@ internal static class OpticFixes
     private static bool _usingFallbackMaterial;
     private static bool _loggedShaderFailure;
 
-    // D5 BaseOpticCamera SSR suppression state (yields automatically if FTFX Optic SSR is ON)
+    // D5 BaseOpticCamera SSR suppression state (yields automatically if FTFX or ReflectSix Optic SSR is ON)
+    private static bool _chainloaderComplete;
     private static bool _ftfxConfigResolved;
     private static WeakReference<BaseUnityPlugin>? _ftfxPluginRef;
     private static Func<bool>? _ftfxIsAbBypassedGetter;
     private static ConfigEntry<bool>? _ftfxSsrEnabledEntry;
     private static ConfigEntry<bool>? _ftfxOpticSsrEnabledEntry;
+    private static bool _reflectSixConfigResolved;
+    private static WeakReference<BaseUnityPlugin>? _reflectSixPluginRef;
+    private static ConfigEntry<bool>? _reflectSixEnabledEntry;
+    private static ConfigEntry<bool>? _reflectSixScopeReflEntry;
     public static long OpticSsrSkips;
+
+    internal static void NotifyChainloaderComplete()
+    {
+        _chainloaderComplete = true;
+    }
 
     public static void Init(Harmony harmony, ManualLogSource log)
     {
@@ -164,7 +175,9 @@ internal static class OpticFixes
         }
         else
         {
+            _chainloaderComplete = false;
             _ftfxConfigResolved = false;
+            _reflectSixConfigResolved = false;
             installedHooks += InitOpticSsrHooks(harmony);
         }
 
@@ -275,7 +288,8 @@ internal static class OpticFixes
             _lastDisableOpticSsrGate = nowDisableOpticSsr;
             if (nowDisableOpticSsr)
             {
-                if (!IsFtfxOpticSsrActive())
+                Camera? opticCam = CameraManager.Exist ? CameraManager.Instance?.OpticCameraManager?.Camera : null;
+                if (opticCam != null && !IsFtfxOpticSsrActive() && !IsReflectSixOpticSsrActive(opticCam))
                     ReleaseOpticSsrResourcesSafe();
             }
             else
@@ -353,11 +367,16 @@ internal static class OpticFixes
         _lootLayer = -2;
         _suppressingOnDisable = null;
         _loggedRogueOpticBlock = false;
+        _chainloaderComplete = false;
         _ftfxConfigResolved = false;
         _ftfxPluginRef = null;
         _ftfxIsAbBypassedGetter = null;
         _ftfxSsrEnabledEntry = null;
         _ftfxOpticSsrEnabledEntry = null;
+        _reflectSixConfigResolved = false;
+        _reflectSixPluginRef = null;
+        _reflectSixEnabledEntry = null;
+        _reflectSixScopeReflEntry = null;
         _initialized = false;
         _log = null;
     }
@@ -463,12 +482,14 @@ internal static class OpticFixes
 
         if (!Chainloader.PluginInfos.TryGetValue(FtfxGuid, out PluginInfo? ftfxInfo))
         {
-            _ftfxConfigResolved = true;
+            if (_chainloaderComplete)
+                _ftfxConfigResolved = true;
             return;
         }
 
         // Wait until FTFX's Awake() has constructed its Config and bound its SSR entries if
-        // EngineFixes loaded earlier; latch permanently once found or after frame 1.
+        // EngineFixes loaded earlier; latch permanently only after Plugin.Start() confirms
+        // BepInEx Chainloader has finished Awake() for all plugins.
         BaseUnityPlugin? inst = ftfxInfo?.Instance;
         if (inst == null || inst.Config == null)
             return;
@@ -478,7 +499,7 @@ internal static class OpticFixes
             ConfigFile cfg = inst.Config;
             bool gotEnabled = cfg.TryGetEntry(new ConfigDefinition("4. Stochastic GGX SSR", "Enabled"), out _ftfxSsrEnabledEntry);
             bool gotOptic = cfg.TryGetEntry(new ConfigDefinition("4. Stochastic GGX SSR", "Optic SSR enabled"), out _ftfxOpticSsrEnabledEntry);
-            if (!gotEnabled && !gotOptic && Time.frameCount <= 1)
+            if ((!gotEnabled || !gotOptic) && !_chainloaderComplete)
                 return;
 
             _ftfxPluginRef = new WeakReference<BaseUnityPlugin>(inst);
@@ -497,7 +518,7 @@ internal static class OpticFixes
             _ftfxSsrEnabledEntry = null;
             _ftfxOpticSsrEnabledEntry = null;
             _ftfxIsAbBypassedGetter = null;
-            _ftfxConfigResolved = Time.frameCount > 1;
+            _ftfxConfigResolved = _chainloaderComplete;
         }
     }
 
@@ -527,6 +548,77 @@ internal static class OpticFixes
         }
 
         return true;
+    }
+
+    private static void EnsureReflectSixConfigResolved()
+    {
+        if (_reflectSixConfigResolved)
+            return;
+
+        if (!Chainloader.PluginInfos.TryGetValue(ReflectSixGuid, out PluginInfo? rsInfo))
+        {
+            if (_chainloaderComplete)
+                _reflectSixConfigResolved = true;
+            return;
+        }
+
+        // Wait until ReflectSix's Awake() binds its General config entries if EngineFixes loaded earlier;
+        // latch permanently only after Plugin.Start() confirms BepInEx Chainloader has finished Awake().
+        BaseUnityPlugin? inst = rsInfo?.Instance;
+        if (inst == null || inst.Config == null)
+            return;
+
+        try
+        {
+            ConfigFile cfg = inst.Config;
+            bool gotEnabled = cfg.TryGetEntry(new ConfigDefinition("General", "Enabled"), out _reflectSixEnabledEntry);
+            bool gotScope = cfg.TryGetEntry(new ConfigDefinition("General", "Reflections In Scopes"), out _reflectSixScopeReflEntry);
+            if ((!gotEnabled || !gotScope) && !_chainloaderComplete)
+                return;
+
+            _reflectSixPluginRef = new WeakReference<BaseUnityPlugin>(inst);
+            _reflectSixConfigResolved = true;
+        }
+        catch
+        {
+            _reflectSixEnabledEntry = null;
+            _reflectSixScopeReflEntry = null;
+            _reflectSixPluginRef = null;
+            _reflectSixConfigResolved = _chainloaderComplete;
+        }
+    }
+
+    /// <summary>
+    /// Mirrors ReflectSix's SsrRenderer.ScopeActive(cam): yields whenever ReflectSix is enabled
+    /// with "Reflections In Scopes" ON and the optic camera is not running an active ThermalVision,
+    /// so AmbientLightInitAmbientBufferPrefix never under-draws cubemap reflection against
+    /// ReflectSix's _SsrGameReflInt subtraction.
+    /// </summary>
+    private static bool IsReflectSixOpticSsrActive(Camera? opticCam)
+    {
+        EnsureReflectSixConfigResolved();
+        if (_reflectSixEnabledEntry == null || !_reflectSixEnabledEntry.Value
+            || _reflectSixScopeReflEntry == null || !_reflectSixScopeReflEntry.Value)
+        {
+            return false;
+        }
+
+        if (_reflectSixPluginRef != null)
+        {
+            if (!_reflectSixPluginRef.TryGetTarget(out BaseUnityPlugin? inst) || inst == null || !inst.enabled)
+                return false;
+        }
+
+        if (opticCam == null)
+            return true;
+
+        OpticCameraManager? ocm = CameraManager.Exist ? CameraManager.Instance?.OpticCameraManager : null;
+        ThermalVision? tv = ocm != null && ReferenceEquals(opticCam, ocm.Camera)
+            ? ocm._thermalVision
+            : opticCam.GetComponent<ThermalVision>();
+
+        // ReflectSix skips thermal sights (tv != null && tv.enabled && tv.On), allowing DisableOpticSsr there.
+        return tv == null || !tv.enabled || !tv.On;
     }
 
     private static readonly AccessTools.FieldRef<PostProcessBundle, PostProcessEffectRenderer>? BundleRendererRef =
@@ -653,7 +745,8 @@ internal static class OpticFixes
                 return true;
 
             bool ftfxOpticSsrActive = IsFtfxOpticSsrActive();
-            if (!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCam, ftfxOpticSsrActive))
+            bool reflectSixOpticSsrActive = IsReflectSixOpticSsrActive(opticCam);
+            if (!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCam, ftfxOpticSsrActive, reflectSixOpticSsrActive))
             {
                 if (_opticSsrSuppressedOnCam)
                 {
@@ -707,8 +800,13 @@ internal static class OpticFixes
             if (opticCam == null || !ReferenceEquals(currentCamera, opticCam))
                 return;
 
-            if (!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, IsFtfxOpticSsrActive()))
+            if (!OpticSightPolicy.ShouldDisableOpticSsr(
+                isOpticCamera: true,
+                IsFtfxOpticSsrActive(),
+                IsReflectSixOpticSsrActive(opticCam)))
+            {
                 return;
+            }
 
             MaterialPropertyBlock? block = __instance._screenAmbientBlock;
             if (block == null || !__instance.IsSSREnable)

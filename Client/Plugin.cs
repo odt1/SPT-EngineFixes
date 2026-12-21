@@ -926,6 +926,9 @@ public sealed class Plugin : BaseUnityPlugin
         if (_abortedForConflict || !_initialized)
             return;
 
+        if (!RuntimeGate.IsHeadless)
+            OpticFixes.NotifyChainloaderComplete();
+
         CheckFuckTheseFxCompatibility();
         CheckSptSpeedupsCompatibility();
     }

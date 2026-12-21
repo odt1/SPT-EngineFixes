@@ -36,10 +36,14 @@ internal static class OpticSightPolicy
     /// <summary>
     /// Decides whether vanilla Unity PostProcessing v2 ScreenSpaceReflections should be suppressed
     /// on the active camera. Only targets the magnified BaseOpticCamera and yields whenever a
-    /// third-party SSR replacement (such as FTFX Stochastic GGX SSR) explicitly enables optic SSR.
+    /// third-party SSR replacement (such as FTFX Stochastic GGX SSR or ReflectSix Reflections In
+    /// Scopes) actively handles optic SSR on that camera.
     /// </summary>
-    internal static bool ShouldDisableOpticSsr(bool isOpticCamera, bool ftfxOpticSsrActive)
+    internal static bool ShouldDisableOpticSsr(
+        bool isOpticCamera,
+        bool ftfxOpticSsrActive,
+        bool reflectSixOpticSsrActive = false)
     {
-        return isOpticCamera && !ftfxOpticSsrActive;
+        return isOpticCamera && !ftfxOpticSsrActive && !reflectSixOpticSsrActive;
     }
 }

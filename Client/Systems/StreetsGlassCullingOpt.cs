@@ -836,6 +836,8 @@ internal static class StreetsGlassCullingOpt
         }
 
         private static readonly List<Material> SharedMaterialsScratch = new(8);
+        private static readonly int PropFogSixGlass = Shader.PropertyToID("_FogSixGlass");
+        private static readonly int PropTraceSixGameGlassCanary = Shader.PropertyToID("_GISixGameGlassCanary");
 
         internal static void ClearScratch() => SharedMaterialsScratch.Clear();
 
@@ -845,9 +847,11 @@ internal static class StreetsGlassCullingOpt
                 return false;
 
             string name = material.shader.name;
-            // Recognizes both native Streets glass and FogSix's validated glass port across in-place swaps.
+            // Recognizes native Streets glass, FogSix's validated glass port, and TraceSix 1.2.0's
+            // GiGameGlassShading port (swapped exclusively from those two shaders) across in-place swaps.
             return name == "Global Fog/Transparent Reflective Specular"
-                || (name == "FogSix/Glass/Transparent Reflective Specular" && material.HasProperty("_FogSixGlass"));
+                || (name == "FogSix/Glass/Transparent Reflective Specular" && material.HasProperty(PropFogSixGlass))
+                || material.HasProperty(PropTraceSixGameGlassCanary);
         }
 
         internal static bool IsGlass(Renderer? renderer)

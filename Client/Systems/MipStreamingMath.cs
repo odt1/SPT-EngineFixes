@@ -23,6 +23,7 @@ internal static class MipStreamingMath
     public const float MaxDxgiVramCeilingFraction = 0.88f;
     public const float DxgiReserveFraction = 0.12f;
     public const float DxgiMinReserveMb = 768f;
+    public const float MaxEffectiveDxgiReserveFraction = 0.60f;
     public const float DxgiMinSaneFraction = 0.20f;
     public const int DxgiSanityMinVramMb = 3584;
     public const float UmaDedicatedThresholdMb = 4096f;
@@ -310,7 +311,7 @@ internal static class MipStreamingMath
         float baseVram;
         if (isUma)
         {
-            float reserve = Math.Max(DxgiMinReserveMb, safeDxgiBudget * DxgiReserveFraction);
+            float reserve = ComputeEffectiveDxgiReserveMb(safeDxgiBudget, safeDxgiUsage, safeCurrentTex);
             float dxgiSafeCeiling = Math.Max(
                 MinBudgetMb,
                 Math.Min(safeDxgiBudget - reserve, safeDxgiBudget * UmaDxgiCeilingFraction));
@@ -324,7 +325,7 @@ internal static class MipStreamingMath
             float ramCeiling = Math.Max(MinBudgetMb, systemRamMb * UmaSystemRamCapFraction);
             if (safeDxgiBudget > 0f)
             {
-                float reserve = Math.Max(DxgiMinReserveMb, safeDxgiBudget * DxgiReserveFraction);
+                float reserve = ComputeEffectiveDxgiReserveMb(safeDxgiBudget, safeDxgiUsage, safeCurrentTex);
                 float dxgiSafeCeiling = Math.Max(
                     MinBudgetMb,
                     Math.Min(safeDxgiBudget - reserve, safeDxgiBudget * UmaDxgiCeilingFraction));
@@ -340,7 +341,7 @@ internal static class MipStreamingMath
         }
         else if (safeDxgiBudget > 0f)
         {
-            float reserve = Math.Max(DxgiMinReserveMb, safeDxgiBudget * DxgiReserveFraction);
+            float reserve = ComputeEffectiveDxgiReserveMb(safeDxgiBudget, safeDxgiUsage, safeCurrentTex);
             float dxgiSafeCeiling = Math.Max(MinBudgetMb, safeDxgiBudget - reserve);
             ceiling = gpuVramMb > 0
                 ? Math.Min(Math.Max(MinBudgetMb, gpuVramMb * MaxDxgiVramCeilingFraction), dxgiSafeCeiling)
@@ -393,6 +394,78 @@ internal static class MipStreamingMath
         float finalBudget = Clamp(target, MinBudgetMb, MaxBudgetMb);
         isLowHeadroom = safeNonStream > 0f && (finalBudget - safeNonStream) < LowHeadroomThresholdMb;
         return finalBudget;
+    }
+
+    /// <summary>
+    /// Computes the effective DXGI local VRAM reserve for non-texture in-process allocations.
+    /// Baseline is max(768 MB, 12% of DXGI budget). When live DXGI Local.CurrentUsage exceeds
+    /// Unity's currentTextureMemory by more than that baseline (e.g. external D3D12 raytracing
+    /// heaps from TraceSixRT.dll or heavy 3D RenderTextures), raises the reserve to match the
+    /// observed non-texture usage (capped at 60% of DXGI budget) so Unity textures do not
+    /// oversubscribe WDDM on 8-12 GB GPUs. Because streaming texture uploads raise both
+    /// dxgiLocalUsageMb and currentTextureMb equally, the difference is fixed-point stable.
+    /// </summary>
+    public static float ComputeEffectiveDxgiReserveMb(
+        float dxgiLocalBudgetMb,
+        float dxgiLocalUsageMb,
+        float currentTextureMb)
+    {
+        float safeBudget = SanitizePositive(dxgiLocalBudgetMb);
+        float baseReserve = Math.Max(DxgiMinReserveMb, safeBudget * DxgiReserveFraction);
+        float safeUsage = SanitizePositive(dxgiLocalUsageMb);
+        float safeCurrent = SanitizePositive(currentTextureMb);
+        if (safeUsage > 0f && safeCurrent > 0f && safeUsage > safeCurrent)
+        {
+            float nonTextureLocalMb = safeUsage - safeCurrent;
+            if (nonTextureLocalMb > baseReserve)
+            {
+                float maxReserve = Math.Max(baseReserve, safeBudget * MaxEffectiveDxgiReserveFraction);
+                return Math.Min(nonTextureLocalMb, maxReserve);
+            }
+        }
+
+        return baseReserve;
+    }
+
+    /// <summary>
+    /// Two-sample persistence filter for in-process external non-texture local VRAM
+    /// (dxgiLocalUsageMb - currentTextureMb). Prevents single-tick D3D11/WDDM staging or scene-load
+    /// spikes from transiently dropping the texture ceiling on 6-8 GB GPUs while confirming steady
+    /// allocations (such as TraceSixRT.dll D3D12 heaps) within 1-2 seconds. When dxgiLocalUsageMb
+    /// is at or below currentTextureMb, returns dxgiLocalUsageMb unmodified so WDDM dormant-texture
+    /// relief works identically.
+    /// </summary>
+    public static float FilterExternalNonTextureUsageMb(
+        float dxgiLocalUsageMb,
+        float currentTextureMb,
+        ref float prevNonTextureMb,
+        ref bool hasPrevNonTexture)
+    {
+        float safeUsage = SanitizePositive(dxgiLocalUsageMb);
+        float safeCurrent = SanitizePositive(currentTextureMb);
+        if (safeUsage <= 0f || safeCurrent <= 0f || safeUsage <= safeCurrent)
+        {
+            prevNonTextureMb = 0f;
+            hasPrevNonTexture = false;
+            return safeUsage;
+        }
+
+        float curNonTex = safeUsage - safeCurrent;
+        if (!hasPrevNonTexture)
+        {
+            prevNonTextureMb = curNonTex;
+            hasPrevNonTexture = true;
+            return safeCurrent;
+        }
+
+        float confirmedNonTex = Math.Min(prevNonTextureMb, curNonTex);
+        prevNonTextureMb = curNonTex;
+        return safeCurrent + confirmedNonTex;
+    }
+
+    private static float SanitizePositive(float value)
+    {
+        return float.IsNaN(value) || float.IsInfinity(value) || value <= 0f ? 0f : value;
     }
 
     /// <summary>

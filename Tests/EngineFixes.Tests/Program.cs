@@ -269,6 +269,7 @@ internal static class Program
         Run("AreaLightBatchPolicy preserves OrderSeq after swap-remove & restores normal lights first", AreaLightBatchTests.TestOrderSeqStabilityAfterSwapRemoveAndRestore);
         Run("AreaLightBatchPolicy source-renderer state machine restores in 0 frames without overriding external culls", AreaLightBatchTests.TestSourceRendererStateMachine);
         Run("AreaLightBatchPolicy NaN-safe float cache equality prevents degenerate matrix rebuild storms", AreaLightBatchTests.TestNanSafeCacheFloatEquality);
+        Run("AreaLightBatchPolicy ClearStencil anchor keeps batch ahead of foreign AfterImageEffectsOpaque buffers", AreaLightBatchTests.TestClearStencilAnchorOrdering);
         Run("AreaLightBatchOpt source invariants (stencil restore, forward restore, no static Unity refs)", () => AreaLightBatchTests.TestAreaLightBatchOptSourceInvariants(FindRepoRoot()));
         Run("Reflection preflight against Assembly-CSharp.dll", TestReflectionPreflight);
         Run("Folded FTFX optimizations math, embedded shader, live PE contracts & IL manipulators", () => FtfxFoldedOptTests.Run(FindRepoRoot(), ResolveSptPath()));
@@ -3935,6 +3936,125 @@ internal static class Program
             out _, out bool rejDormant);
         Assert(rejDormant && Math.Abs(b16RejDormant - 16384f * 0.80f) < 1e-1f,
             $"rejected DXGI budget disables dormant relief and caps at 80% VRAM (got {b16RejDormant:F1})");
+
+        // 15. External in-process non-texture local VRAM deduction (e.g. TraceSixRT.dll D3D12 heaps + 3D RTs)
+        // Normal usage within baseline reserve (nonTex = 500 <= 894) -> unchanged baseline reserve
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(7450f, 5000f, 4500f) - 894f) < 1e-2f,
+            "normal non-texture usage within 12% reserve keeps exact baseline");
+        // Missing usage or currentTex -> unchanged baseline reserve
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(7450f, 0f, 4500f) - 894f) < 1e-2f,
+            "zero usage keeps exact baseline reserve");
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(7450f, 5000f, 0f) - 894f) < 1e-2f,
+            "zero currentTextureMb keeps exact baseline reserve");
+
+        // 8 GB GPU with TraceSixRT (~1.6 GB non-texture local VRAM: dxgiUsage=6100, currentTex=4500 -> nonTex=1600 > 894)
+        // Effective ceiling = 7450 - 1600 = 5850 MB (textures + non-texture local stay <= 7450 MB WDDM budget)
+        float b8TraceSix = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 8192, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 5400f, vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 7450f, dxgiDedicatedVramMb: 8192f, systemRamMb: 32768,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 16000f,
+            dxgiLocalUsageMb: 6100f, currentTextureMb: 4500f,
+            out bool low8TraceSix, out _);
+        Assert(Math.Abs(b8TraceSix - 5850f) < 1e-1f && low8TraceSix,
+            $"8 GB GPU with 1.6 GB TraceSixRT D3D12 tightens ceiling to 5850 MB (got {b8TraceSix:F1}, low={low8TraceSix})");
+
+        // Fixed-point stability: uploading +400 MB streaming textures raises BOTH dxgiUsage and currentTex by +400 MB
+        float b8TraceSixAfterUpload = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 8192, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 5400f, vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 7450f, dxgiDedicatedVramMb: 8192f, systemRamMb: 32768,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 16000f,
+            dxgiLocalUsageMb: 6100f + 400f, currentTextureMb: 4500f + 400f,
+            out _, out _);
+        Assert(Math.Abs(b8TraceSixAfterUpload - b8TraceSix) < 1e-3f,
+            $"external non-texture deduction must be fixed-point invariant to streaming uploads ({b8TraceSix:F1} vs {b8TraceSixAfterUpload:F1})");
+
+        // 12 GB GPU with TraceSixRT (2.5 GB non-texture local VRAM: dxgiUsage=8000, currentTex=5500 -> ceiling = 11300 - 2500 = 8800)
+        float b12TraceSix = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 12288, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 8000f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 11300f, dxgiDedicatedVramMb: 12288f, systemRamMb: 32768,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 16000f,
+            dxgiLocalUsageMb: 8000f, currentTextureMb: 5500f,
+            out bool low12TraceSix, out _);
+        Assert(Math.Abs(b12TraceSix - 8800f) < 1e-1f && !low12TraceSix,
+            $"12 GB GPU with 2.5 GB TraceSixRT tightens ceiling to 8800 MB (got {b12TraceSix:F1}, low={low12TraceSix})");
+
+        // Extreme driver counter spike capped at 60% effective reserve (leaves >= 40% of DXGI budget for textures)
+        float cappedRes = MipStreamingMath.ComputeEffectiveDxgiReserveMb(8000f, 7900f, 500f);
+        Assert(Math.Abs(cappedRes - 8000f * MipStreamingMath.MaxEffectiveDxgiReserveFraction) < 1e-2f,
+            $"extreme non-texture spike caps reserve at 60% of DXGI budget (got {cappedRes:F1})");
+
+        // NaN / +/-Infinity / negative inputs sanitize cleanly to baseline reserve
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(7450f, float.NaN, 4500f) - 894f) < 1e-2f,
+            "NaN usage keeps exact baseline reserve");
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(7450f, float.PositiveInfinity, 4500f) - 894f) < 1e-2f,
+            "+Inf usage keeps exact baseline reserve");
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(7450f, -100f, 4500f) - 894f) < 1e-2f,
+            "negative usage keeps exact baseline reserve");
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(7450f, 6100f, float.NegativeInfinity) - 894f) < 1e-2f,
+            "-Inf currentTextureMb keeps exact baseline reserve");
+
+        // Mutual exclusion with dormant-texture relief: when currentTex > dxgiUsage, reserve stays baseline
+        Assert(Math.Abs(MipStreamingMath.ComputeEffectiveDxgiReserveMb(15209f, 6800f, 13300f) - (15209f * 0.12f)) < 1e-2f,
+            "dormant-texture state (currentTex > dxgiUsage) keeps baseline reserve");
+
+        // 6 GB GPU with 1.4 GB external non-texture local VRAM (dxgiBudget=5300, nonTex=1400 > 768 -> ceiling=3900)
+        float b6TraceSix = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 6144, vramBudgetPercent: 55, explicitBudgetMb: 0,
+            nonStreamingMb: 4200f, vanillaMapBudgetMb: 1500f,
+            dxgiLocalBudgetMb: 5300f, dxgiDedicatedVramMb: 6144f, systemRamMb: 16384,
+            isWine: false, gpuVendorId: MipStreamingMath.NvidiaVendorId, dxgiNonLocalBudgetMb: 8192f,
+            dxgiLocalUsageMb: 4400f, currentTextureMb: 3000f,
+            out bool low6TraceSix, out _);
+        Assert(Math.Abs(b6TraceSix - 3900f) < 1e-1f && low6TraceSix,
+            $"6 GB GPU with 1.4 GB external non-texture VRAM tightens ceiling to 3900 MB (got {b6TraceSix:F1}, low={low6TraceSix})");
+
+        // UMA & Wine-unified GPUs also respect excess non-texture reserve
+        float bUmaExt = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 512, vramBudgetPercent: 80, explicitBudgetMb: 0,
+            nonStreamingMb: 5000f, vanillaMapBudgetMb: 1900f,
+            dxgiLocalBudgetMb: 7200f, dxgiDedicatedVramMb: 512f, systemRamMb: 16384,
+            isWine: false, gpuVendorId: 0x1002, dxgiNonLocalBudgetMb: 0f,
+            dxgiLocalUsageMb: 5000f, currentTextureMb: 3000f,
+            out bool lowUmaExt, out _);
+        Assert(Math.Abs(bUmaExt - 5200f) < 1e-1f && lowUmaExt,
+            $"UMA GPU with 2.0 GB external non-texture VRAM tightens ceiling to 5200 MB (got {bUmaExt:F1}, low={lowUmaExt})");
+
+        float bWineExt = MipStreamingMath.ComputeMemoryBudgetMb(
+            gpuVramMb: 13000, vramBudgetPercent: 80, explicitBudgetMb: 0,
+            nonStreamingMb: 7000f, vanillaMapBudgetMb: 3350f,
+            dxgiLocalBudgetMb: 10000f, dxgiDedicatedVramMb: 13000f, systemRamMb: 16384,
+            isWine: true, gpuVendorId: 0x1002, dxgiNonLocalBudgetMb: 0f,
+            dxgiLocalUsageMb: 7500f, currentTextureMb: 4500f,
+            out bool lowWineExt, out _);
+        Assert(Math.Abs(bWineExt - 7000f) < 1e-1f && lowWineExt,
+            $"Wine unified GPU with 3.0 GB external non-texture VRAM tightens ceiling to 7000 MB (got {bWineExt:F1}, low={lowWineExt})");
+
+        // 2-tick persistence filter: rejects single-tick scene-load spikes, confirms sustained TraceSixRT in 2 ticks,
+        // and passes dormant-texture (usage <= currentTex) through untouched
+        {
+            float prev = 0f;
+            bool hasPrev = false;
+            // Tick 1 transient spike (+2100 MB non-texture) -> suppressed to currentTex (4500)
+            float f1 = MipStreamingMath.FilterExternalNonTextureUsageMb(6600f, 4500f, ref prev, ref hasPrev);
+            Assert(Math.Abs(f1 - 4500f) < 1e-2f && hasPrev && Math.Abs(prev - 2100f) < 1e-2f,
+                $"single-tick transient spike suppressed (got {f1:F1})");
+            // Tick 2 drops back to +500 MB -> confirmed = min(2100, 500) = 500 (within baseline reserve)
+            float f2 = MipStreamingMath.FilterExternalNonTextureUsageMb(5000f, 4500f, ref prev, ref hasPrev);
+            Assert(Math.Abs(f2 - 5000f) < 1e-2f && Math.Abs(prev - 500f) < 1e-2f,
+                $"rebounding tick confirms min(2100, 500)=500 MB (got {f2:F1})");
+            // Sustained TraceSixRT (+1600 MB across 2 ticks): tick 3 confirms min(500, 1600)=500, tick 4 confirms 1600
+            float f3 = MipStreamingMath.FilterExternalNonTextureUsageMb(6100f, 4500f, ref prev, ref hasPrev);
+            Assert(Math.Abs(f3 - 5000f) < 1e-2f, $"first TraceSixRT tick waits for confirmation (got {f3:F1})");
+            float f4 = MipStreamingMath.FilterExternalNonTextureUsageMb(6100f, 4500f, ref prev, ref hasPrev);
+            Assert(Math.Abs(f4 - 6100f) < 1e-2f, $"second TraceSixRT tick confirms sustained +1600 MB (got {f4:F1})");
+            // Dormant-texture state (usage < currentTex) passes raw usage untouched and resets filter state
+            float fDorm = MipStreamingMath.FilterExternalNonTextureUsageMb(4000f, 8000f, ref prev, ref hasPrev);
+            Assert(Math.Abs(fDorm - 4000f) < 1e-2f && !hasPrev && prev == 0f,
+                $"dormant state passes raw usage untouched and resets filter (got {fDorm:F1})");
+        }
     }
 
     private static void TestAssetPoolPolicy()
@@ -4182,17 +4302,35 @@ internal static class Program
             && opticSrc.Contains("OpticSightOnEnablePrefix", StringComparison.Ordinal)
             && opticSrc.Contains("OpticSightOnDisablePrefix", StringComparison.Ordinal)
             && opticSrc.Contains("ScreenSpaceReflectionsIsEnabledPrefix", StringComparison.Ordinal)
-            && opticSrc.Contains("EnsureFtfxSsrConfigResolved", StringComparison.Ordinal),
-            "OpticFixes must enforce BoneRelatesToOptics sibling guard, SetLensCollimator(null), Custom/DepthWriter, DERP overlap yield, D4 loose-loot OpticSight guards, and D5 Optic SSR suppression");
-        // Verify D5 Optic SSR truth table directly:
-        Assert(OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: false),
-            "D5 must disable vanilla SSR on BaseOpticCamera when FTFX optic SSR is inactive");
-        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: true),
+            && opticSrc.Contains("EnsureFtfxSsrConfigResolved", StringComparison.Ordinal)
+            && opticSrc.Contains("ReflectSixGuid", StringComparison.Ordinal)
+            && opticSrc.Contains("EnsureReflectSixConfigResolved", StringComparison.Ordinal)
+            && opticSrc.Contains("IsReflectSixOpticSsrActive", StringComparison.Ordinal)
+            && opticSrc.Contains("NotifyChainloaderComplete", StringComparison.Ordinal),
+            "OpticFixes must enforce BoneRelatesToOptics sibling guard, SetLensCollimator(null), Custom/DepthWriter, DERP overlap yield, D4 loose-loot OpticSight guards, and D5 Optic SSR suppression with FTFX + ReflectSix yields gated on chainloader completion");
+        // Verify D5 Optic SSR truth table directly (FTFX + ReflectSix):
+        Assert(OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: false, reflectSixOpticSsrActive: false),
+            "D5 must disable vanilla SSR on BaseOpticCamera when both FTFX and ReflectSix optic SSR are inactive");
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: true, reflectSixOpticSsrActive: false),
             "D5 must yield on BaseOpticCamera when FTFX Stochastic GGX Optic SSR is explicitly enabled");
-        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: false),
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: false, reflectSixOpticSsrActive: true),
+            "D5 must yield on BaseOpticCamera when ReflectSix Reflections In Scopes is active");
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: true, ftfxOpticSsrActive: true, reflectSixOpticSsrActive: true),
+            "D5 must yield on BaseOpticCamera when both FTFX and ReflectSix optic SSR are active");
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: false, reflectSixOpticSsrActive: false),
             "D5 must never disable SSR on MainCamera");
-        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: true),
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: true, reflectSixOpticSsrActive: false),
             "D5 must never disable SSR on MainCamera with FTFX active");
+        Assert(!OpticSightPolicy.ShouldDisableOpticSsr(isOpticCamera: false, ftfxOpticSsrActive: false, reflectSixOpticSsrActive: true),
+            "D5 must never disable SSR on MainCamera with ReflectSix active");
+
+        // Verify Matsix TraceSix compatibility invariants in StreetsGlassCullingOpt and ShadowCasterCuller:
+        string streetsGlassSrc = File.ReadAllText(Path.Combine(systemsDir, "StreetsGlassCullingOpt.cs"));
+        Assert(streetsGlassSrc.Contains("_GISixGameGlassCanary", StringComparison.Ordinal),
+            "StreetsGlassCullingOpt must recognize TraceSix 1.2.0 GiGameGlassShading via _GISixGameGlassCanary");
+        string shadowCullerSrc = File.ReadAllText(Path.Combine(systemsDir, "ShadowCasterCuller.cs"));
+        Assert(shadowCullerSrc.Contains("HideFlags.DontSave", StringComparison.Ordinal),
+            "ShadowCasterCuller must skip runtime HideFlags.DontSave shadow helpers (e.g. TraceSix Sun Mask Caster)");
         // Verify D4 rogue optic classification truth table directly:
         Assert(OpticSightPolicy.ShouldBlockOpticSightEnable(isLootLayer: true, hasWeaponModPoolParent: false, hasWeaponPrefabParent: false, isNonLocalPlayerOwned: false, isAdjustableOptic: false, hasInitializedZoomHandler: true),
             "D4 must block loose-loot OpticSight on Loot layer");

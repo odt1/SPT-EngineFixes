@@ -199,6 +199,43 @@ internal static class AreaLightBatchTests
     }
 
     /// <summary>
+    /// Verifies ClearStencil anchor detection at CameraEvent.AfterImageEffectsOpaque so
+    /// "AreaLights (Batched)" always inserts immediately after "ClearStencil For AreaLight"
+    /// and ahead of foreign buffers such as TraceSix's GiGlassCamera.
+    /// </summary>
+    public static void TestClearStencilAnchorOrdering()
+    {
+        Assert(AreaLightBatchPolicy.FindClearStencilAnchorIndex(null) == -1, "null array -> -1");
+        Assert(AreaLightBatchPolicy.FindClearStencilAnchorIndex(Array.Empty<string?>()) == -1, "empty array -> -1");
+
+        Assert(AreaLightBatchPolicy.FindClearStencilAnchorIndex(new[]
+        {
+            "ClearStencil For AreaLight",
+            "TraceSix Glass: The Picture Behind, Then The Glass",
+        }) == 0, "anchor must be index 0 before TraceSix Glass");
+
+        Assert(AreaLightBatchPolicy.FindClearStencilAnchorIndex(new[]
+        {
+            "Other",
+            "ClearStencil For AreaLight",
+            "TubeLight (1)",
+            "TraceSix Glass: The Picture Behind, Then The Glass",
+        }) == 1, "anchor must land right after ClearStencil before TubeLight and TraceSix Glass");
+
+        Assert(AreaLightBatchPolicy.FindClearStencilAnchorIndex(new[]
+        {
+            "TraceSix Glass: The Picture Behind, Then The Glass",
+        }) == -1, "missing ClearStencil returns -1 so batch inserts at index 0 before TraceSix Glass");
+
+        Assert(AreaLightBatchPolicy.FindClearStencilAnchorIndex(new[]
+        {
+            "ClearStencil For AreaLight",
+            "ClearStencil For AreaLight",
+            "TraceSix Glass: The Picture Behind, Then The Glass",
+        }) == 1, "duplicate ClearStencil anchors at last occurrence");
+    }
+
+    /// <summary>
     /// Source invariants guarding against regressions in AreaLightBatchOpt.cs:
     /// no reverse-order PreCull restoration, trailing ClearStencil(192) present, owned fallback
     /// ClearStencil assets disposed on CameraBatchState.Dispose, and zero static Unity refs.
@@ -225,6 +262,12 @@ internal static class AreaLightBatchTests
             "Steady-state cache key must include trailing ClearStencil state");
         Assert(src.Contains("AreaLightBatchPolicy.FloatEquals", StringComparison.Ordinal),
             "MatrixEqualsFull and SnapshotMatches must use NaN-safe AreaLightBatchPolicy.FloatEquals");
+        Assert(src.Contains("AttachBatchAfterClearStencil", StringComparison.Ordinal)
+            && src.Contains("CmdBufPtrRef", StringComparison.Ordinal)
+            && src.Contains("AreaLightBatchPolicy.FindClearStencilAnchorIndex", StringComparison.Ordinal)
+            && src.Contains("ClearCameraBatchIfPresent", StringComparison.Ordinal)
+            && !src.Contains("DetachCameraBatchIfPresent", StringComparison.Ordinal),
+            "AreaLightBatchOpt must insert after ClearStencil For AreaLight using native m_Ptr identity and clear in place on 0 visible lights so foreign AfterImageEffectsOpaque buffers (TraceSix GiGlassCamera) never invert order");
         Assert(src.Contains("_inPreCull", StringComparison.Ordinal),
             "OnCameraPreCull must guard static scratch buffers against re-entrant Camera.onPreCull callbacks");
         Assert(!Regex.IsMatch(src, @"(?:private|internal|public)\s+static\s+(?:readonly\s+)?(?:Material|Mesh|Shader|Camera|AreaLightManager)\??\s+[A-Za-z_]"),

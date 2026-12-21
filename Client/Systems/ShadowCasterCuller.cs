@@ -852,7 +852,7 @@ internal static class ShadowCasterCuller
         if (cache.TryGetValue(tr, out bool cached))
             return cached;
 
-        if (!IsLevelObject(tr))
+        if (!IsLevelObject(tr) || (tr.gameObject.hideFlags & HideFlags.DontSave) != 0)
         {
             cache[tr] = true;
             return true;
@@ -1198,6 +1198,7 @@ internal static class ShadowCasterCuller
             if (gameSwitched.Contains(r)) continue;
             GameObject go = r.gameObject;
             if (!go.activeInHierarchy) continue;
+            if ((go.hideFlags & HideFlags.DontSave) != 0 || (r.hideFlags & HideFlags.DontSave) != 0) continue;
             int layer = go.layer;
             if ((skipLayers & (1 << layer)) != 0) continue;
             if (IsDynamicTransform(r.transform, moving, tempComponents)) continue;

@@ -24,6 +24,7 @@ namespace EngineFixes.Systems;
 internal static class AreaLightBatchPolicy
 {
     internal const float StencilBaselineValue = 192f;
+    internal const string ClearStencilCommandBufferName = "ClearStencil For AreaLight";
 
     internal enum SourceRendererAction : byte
     {
@@ -118,6 +119,27 @@ internal static class AreaLightBatchPolicy
     internal static bool FloatEquals(float a, float b)
     {
         return a == b || (float.IsNaN(a) && float.IsNaN(b));
+    }
+
+    /// <summary>
+    /// Returns the last index of vanilla AreaLightManager's "ClearStencil For AreaLight"
+    /// CommandBuffer at CameraEvent.AfterImageEffectsOpaque, or -1 if absent.
+    /// AreaLightBatchOpt inserts "AreaLights (Batched)" immediately after this anchor so it
+    /// always executes after stencil clearing and before foreign AfterImageEffectsOpaque passes
+    /// (such as TraceSix's GiGlassCamera) even when attached mid-raid.
+    /// </summary>
+    internal static int FindClearStencilAnchorIndex(string?[]? bufferNames)
+    {
+        if (bufferNames == null || bufferNames.Length == 0)
+            return -1;
+
+        int anchor = -1;
+        for (int i = 0; i < bufferNames.Length; i++)
+        {
+            if (string.Equals(bufferNames[i], ClearStencilCommandBufferName, StringComparison.Ordinal))
+                anchor = i;
+        }
+        return anchor;
     }
 
     /// <summary>

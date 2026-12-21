@@ -266,6 +266,10 @@ internal static class MipStreamingFix
     private static float _lastDxgiLocalUsageMb;
     private static float _lastDxgiLocalBudgetMb;
     private static float _lastDxgiNonLocalUsageMb;
+    private static float _prevExternalNonTexVramMb;
+    private static float _lastConfirmedExternalNonTexMb;
+    private static float _lastExternalNonTexSampleTime = -10f;
+    private static bool _hasPrevExternalNonTexVram;
     private static float _lastStreamingHeadroomMb;
     private static float _lastAppliedBudgetMb;
     private static bool _hasAppliedBudget;
@@ -332,6 +336,10 @@ internal static class MipStreamingFix
         _lastDxgiLocalUsageMb = 0f;
         _lastDxgiLocalBudgetMb = 0f;
         _lastDxgiNonLocalUsageMb = 0f;
+        _prevExternalNonTexVramMb = 0f;
+        _lastConfirmedExternalNonTexMb = 0f;
+        _lastExternalNonTexSampleTime = -10f;
+        _hasPrevExternalNonTexVram = false;
         _lastStreamingHeadroomMb = 0f;
         _lastAppliedBudgetMb = 0f;
         _hasAppliedBudget = false;
@@ -903,6 +911,10 @@ internal static class MipStreamingFix
         _lastBudgetReconcileTime = 0f;
         _lastGpuDrivenScanTime = 0f;
         _loggedLowHeadroomThisRaid = false;
+        _prevExternalNonTexVramMb = 0f;
+        _lastConfirmedExternalNonTexMb = 0f;
+        _lastExternalNonTexSampleTime = -10f;
+        _hasPrevExternalNonTexVram = false;
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
         if (IsActiveAndStreaming() && EnsureActivePatchesInstalled())
@@ -938,6 +950,10 @@ internal static class MipStreamingFix
         _hasAppliedCameraBias = false;
         _loggedLowHeadroomThisRaid = false;
         _isLowHeadroom = false;
+        _prevExternalNonTexVramMb = 0f;
+        _lastConfirmedExternalNonTexMb = 0f;
+        _lastExternalNonTexSampleTime = -10f;
+        _hasPrevExternalNonTexVram = false;
         _gpuDrivenDirty = false;
         _suppressedIconBiasDeltaCount = 0;
         CachedQuadTreeTexIds.Clear();
@@ -1013,6 +1029,10 @@ internal static class MipStreamingFix
         _activeIconRenderCount = 0;
         _lastAppliedBudgetMb = 0f;
         _hasAppliedBudget = false;
+        _prevExternalNonTexVramMb = 0f;
+        _lastConfirmedExternalNonTexMb = 0f;
+        _lastExternalNonTexSampleTime = -10f;
+        _hasPrevExternalNonTexVram = false;
         _lastHandsControllerId = 0;
         _lastHandsRootId = 0;
         _hasAppliedCameraBias = false;
@@ -1086,7 +1106,33 @@ internal static class MipStreamingFix
             _lastDxgiLocalUsageMb = 0f;
             _lastDxgiLocalBudgetMb = 0f;
             _lastDxgiNonLocalUsageMb = 0f;
+            _prevExternalNonTexVramMb = 0f;
+            _hasPrevExternalNonTexVram = false;
             _lastDxgiBudgetRejected = false;
+        }
+
+        float filteredDxgiUsageMb;
+        float nowSample = Time.unscaledTime;
+        if (_hasPrevExternalNonTexVram
+            && _lastDxgiLocalUsageMb > currentTexMb
+            && currentTexMb > 0f
+            && (nowSample - _lastExternalNonTexSampleTime) < 0.5f)
+        {
+            // Keep the 2-tick persistence filter spaced >= 0.5s apart so same-frame raid-start bursts
+            // (OnRaidStart + Apply + Tick) cannot collapse two ticks into a single frame.
+            filteredDxgiUsageMb = currentTexMb + _lastConfirmedExternalNonTexMb;
+        }
+        else
+        {
+            filteredDxgiUsageMb = MipStreamingMath.FilterExternalNonTextureUsageMb(
+                _lastDxgiLocalUsageMb,
+                currentTexMb,
+                ref _prevExternalNonTexVramMb,
+                ref _hasPrevExternalNonTexVram);
+            _lastConfirmedExternalNonTexMb = _hasPrevExternalNonTexVram && filteredDxgiUsageMb > currentTexMb
+                ? filteredDxgiUsageMb - currentTexMb
+                : 0f;
+            _lastExternalNonTexSampleTime = nowSample;
         }
 
         float budgetMb = MipStreamingMath.ComputeMemoryBudgetMb(
@@ -1101,7 +1147,7 @@ internal static class MipStreamingFix
             NativeBridge.IsWine,
             SystemInfo.graphicsDeviceVendorID,
             dxgiNonLocalBudgetMb,
-            _lastDxgiLocalUsageMb,
+            filteredDxgiUsageMb,
             currentTexMb,
             out _,
             out bool dxgiBudgetRejected);
@@ -1261,6 +1307,10 @@ internal static class MipStreamingFix
         _hasAppliedCameraBias = false;
         _hasAppliedBudget = false;
         _lastAppliedBudgetMb = 0f;
+        _prevExternalNonTexVramMb = 0f;
+        _lastConfirmedExternalNonTexMb = 0f;
+        _lastExternalNonTexSampleTime = -10f;
+        _hasPrevExternalNonTexVram = false;
         if (Volatile.Read(ref _activeIconRenderCount) <= 0)
             _suppressedIconBiasDeltaCount = 0;
         try

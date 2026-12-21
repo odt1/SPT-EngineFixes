@@ -216,6 +216,7 @@ internal static class AreaLightBatchOpt
     internal static long TrailingStencilRestores;
 
     private static readonly AccessTools.FieldRef<UnityEngine.Object, IntPtr>? CachedPtrRef = BindCachedPtr();
+    private static readonly AccessTools.FieldRef<CommandBuffer, IntPtr>? CmdBufPtrRef = BindCmdBufPtr();
     private static readonly AccessTools.FieldRef<AreaLightManager, Material?>? AreaLightManagerClearMatRef = BindAreaLightManagerField<Material?>("_clearStencilMat");
     private static readonly AccessTools.FieldRef<AreaLightManager, Mesh?>? AreaLightManagerQuadMeshRef = BindAreaLightManagerField<Mesh?>("_quadMesh");
     private static readonly Plane[] ScratchPlanes = new Plane[6];
@@ -265,6 +266,26 @@ internal static class AreaLightBatchOpt
         {
             return null;
         }
+    }
+
+    private static AccessTools.FieldRef<CommandBuffer, IntPtr>? BindCmdBufPtr()
+    {
+        try
+        {
+            return AccessTools.FieldRefAccess<CommandBuffer, IntPtr>("m_Ptr");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static IntPtr GetCmdBufPtr(CommandBuffer? buf)
+    {
+        if (buf == null || CmdBufPtrRef == null)
+            return IntPtr.Zero;
+        return CmdBufPtrRef(buf);
     }
 
     private static AccessTools.FieldRef<AreaLightManager, T>? BindAreaLightManagerField<T>(string fieldName)
@@ -756,7 +777,7 @@ internal static class AreaLightBatchOpt
             int count = _entryCount;
             if (count == 0)
             {
-                DetachCameraBatchIfPresent(cam, camId);
+                ClearCameraBatchIfPresent(camId);
                 return;
             }
 
@@ -900,7 +921,7 @@ internal static class AreaLightBatchOpt
 
             if (visibleCount == 0)
             {
-                DetachCameraBatchIfPresent(cam, camId);
+                ClearCameraBatchIfPresent(camId);
             }
             else if (cacheMatches)
             {
@@ -1070,7 +1091,7 @@ internal static class AreaLightBatchOpt
 
                 if (!batch.Attached)
                 {
-                    cam.AddCommandBuffer(AreaLightEvent, buf);
+                    AttachBatchAfterClearStencil(cam, buf);
                     batch.Attached = true;
                 }
 
@@ -1185,17 +1206,113 @@ internal static class AreaLightBatchOpt
         return state;
     }
 
-    private static void DetachCameraBatchIfPresent(Camera cam, int camId)
+    /// <summary>
+    /// Attaches "AreaLights (Batched)" immediately after AreaLightManager's "ClearStencil For AreaLight"
+    /// at CameraEvent.AfterImageEffectsOpaque, preserving relative order of any trailing buffers
+    /// (e.g. TubeLights or TraceSix GiGlassCamera) so AreaLights never invert after glass capture.
+    /// Uses native CommandBuffer.m_Ptr identity (GetCommandBuffers returns fresh managed wrappers),
+    /// protects any pre-anchor duplicate occurrences, and guarantees trailing buffers re-attach via finally.
+    /// Runs once per camera on initial attach (zero per-frame overhead).
+    /// </summary>
+    private static void AttachBatchAfterClearStencil(Camera cam, CommandBuffer buf)
+    {
+        CommandBuffer[] existing = cam.GetCommandBuffers(AreaLightEvent);
+        if (existing == null || existing.Length == 0)
+        {
+            cam.AddCommandBuffer(AreaLightEvent, buf);
+            return;
+        }
+
+        IntPtr bufPtr = GetCmdBufPtr(buf);
+        string?[] names = new string?[existing.Length];
+        for (int i = 0; i < existing.Length; i++)
+            names[i] = existing[i]?.name;
+
+        int anchorIdx = AreaLightBatchPolicy.FindClearStencilAnchorIndex(names);
+        int trailingStart = anchorIdx + 1;
+
+        // Deduplicate buf if it is already attached on this camera (checked by native m_Ptr because
+        // Camera.GetCommandBuffers allocates new managed wrapper instances on each call).
+        bool alreadyPresent = false;
+        for (int i = 0; i < existing.Length; i++)
+        {
+            CommandBuffer cb = existing[i];
+            if (cb == null)
+                continue;
+            if (ReferenceEquals(cb, buf) || (bufPtr != IntPtr.Zero && GetCmdBufPtr(cb) == bufPtr))
+            {
+                alreadyPresent = true;
+                break;
+            }
+        }
+
+        if (alreadyPresent)
+            cam.RemoveCommandBuffer(AreaLightEvent, buf);
+
+        if (trailingStart >= existing.Length)
+        {
+            cam.AddCommandBuffer(AreaLightEvent, buf);
+            return;
+        }
+
+        // Camera.RemoveCommandBuffer removes every occurrence of a native RenderingCommandBuffer*,
+        // so track any native pointers present at <= anchorIdx to avoid deleting pre-anchor buffers.
+        HashSet<IntPtr>? preAnchorPtrs = null;
+        if (anchorIdx >= 0 && CmdBufPtrRef != null)
+        {
+            preAnchorPtrs = new HashSet<IntPtr>();
+            for (int i = 0; i <= anchorIdx; i++)
+            {
+                IntPtr p = GetCmdBufPtr(existing[i]);
+                if (p != IntPtr.Zero)
+                    preAnchorPtrs.Add(p);
+            }
+        }
+
+        var trailing = new List<CommandBuffer>(existing.Length - trailingStart);
+        for (int i = trailingStart; i < existing.Length; i++)
+        {
+            CommandBuffer cb = existing[i];
+            if (cb == null)
+                continue;
+
+            IntPtr cbPtr = GetCmdBufPtr(cb);
+            if (ReferenceEquals(cb, buf) || (bufPtr != IntPtr.Zero && cbPtr == bufPtr))
+                continue;
+            if (preAnchorPtrs != null && cbPtr != IntPtr.Zero && preAnchorPtrs.Contains(cbPtr))
+                continue;
+
+            cam.RemoveCommandBuffer(AreaLightEvent, cb);
+            trailing.Add(cb);
+        }
+
+        try
+        {
+            cam.AddCommandBuffer(AreaLightEvent, buf);
+        }
+        finally
+        {
+            for (int i = 0; i < trailing.Count; i++)
+            {
+                cam.AddCommandBuffer(AreaLightEvent, trailing[i]);
+            }
+        }
+    }
+
+    private static void ClearCameraBatchIfPresent(int camId)
     {
         if (!CameraBatches.TryGetValue(camId, out CameraBatchState? existing))
             return;
 
+        if (!existing.HasCachedRecord && (existing.Buffer == null || existing.Buffer.sizeInBytes == 0))
+            return;
+
         existing.InvalidateCache();
-        if (existing.Attached && existing.Buffer != null)
+        if (existing.Buffer != null && existing.Buffer.sizeInBytes > 0)
         {
+            // Keep the 0-byte buffer pinned in its AfterImageEffectsOpaque slot ahead of foreign
+            // passes (e.g. TraceSix GiGlassCamera) instead of detaching and re-appending at tail.
             existing.Buffer.Clear();
-            cam.RemoveCommandBuffer(AreaLightEvent, existing.Buffer);
-            existing.Attached = false;
         }
     }
 
